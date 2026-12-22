@@ -1,0 +1,13 @@
+[workspace]
+members = ["crates/bajang-core", "crates/bajang-ui"]
+resolver = "2"
+
+[patch.crates-io]
+# gpui-macros 0.3.0 uses str::trim_prefix, which is unstable on this
+# toolchain (rustc 1.98.1); the vendored copy uses stable strip_prefix.
+gpui-macros = { path = "vendor/gpui-macros" }
+# gpui 0.3.0 itself needs std::mem::DropGuard (unstable on this toolchain);
+# the vendored copy ships a stable shim.
+gpui = { path = "vendor/gpui" }
+# gpui_platform_linux 0.3.0 uses str::trim_prefix, which is unstable on rustc 1.98.1.
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
