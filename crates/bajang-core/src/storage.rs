@@ -4,7 +4,8 @@
 //! saves are verified by reading back; corrupt data errors without wiping.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Write;
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -109,12 +110,34 @@ impl StorageBackend for FileBackend {
 
     fn set(&self, key: &str, payload: &str) -> Result<(), StorageError> {
         fs::create_dir_all(&self.root).map_err(|_| StorageError::WriteFailed)?;
-        let tmp = self.path_for(key);
-        fs::write(&tmp, payload).map_err(|err| match err.kind() {
-            std::io::ErrorKind::StorageFull => StorageError::QuotaExceeded,
-            _ => StorageError::WriteFailed,
-        })?;
-        Ok(())
+        let live = self.path_for(key);
+        // Write to a sibling temp file, fsync, read-back verify, then atomically
+        // rename over the live file so a failed/partial write cannot truncate
+        // existing journal data.
+        let tmp = self
+            .root
+            .join(format!(".{key}.json.{}.tmp", std::process::id()));
+        let result = (|| -> Result<(), StorageError> {
+            let map_io_err = |err: std::io::Error| match err.kind() {
+                std::io::ErrorKind::StorageFull => StorageError::QuotaExceeded,
+                _ => StorageError::WriteFailed,
+            };
+            let mut file = fs::File::create(&tmp).map_err(map_io_err)?;
+            file.write_all(payload.as_bytes()).map_err(map_io_err)?;
+            file.flush().map_err(|_| StorageError::WriteFailed)?;
+            file.sync_all().map_err(|_| StorageError::WriteFailed)?;
+            drop(file);
+            let read_back = fs::read_to_string(&tmp).map_err(|_| StorageError::VerifyFailed)?;
+            if read_back != payload {
+                return Err(StorageError::VerifyFailed);
+            }
+            fs::rename(&tmp, &live).map_err(map_io_err)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
     }
 
     fn remove(&self, key: &str) -> Result<(), StorageError> {
@@ -165,7 +188,9 @@ impl JournalStore {
             Some(raw) => raw,
             None => return Ok(Vec::new()),
         };
-        if raw.trim().is_empty() {
+        // JS parity: only a truly empty string means "no journal"; whitespace-only
+        // content fails JSON.parse and is treated as corrupt.
+        if raw.is_empty() {
             return Ok(Vec::new());
         }
         let payload: JournalPayload = serde_json::from_str(&raw).map_err(|_| StorageError::Corrupt)?;
@@ -355,6 +380,20 @@ mod tests {
 
         // The corrupt bytes are still on disk — load did not wipe the file.
         assert_eq!(fs::read(&path).unwrap(), garbage);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whitespace_only_content_is_corrupt() {
+        let dir = temp_dir("whitespace");
+        let path = dir.join(format!("{JOURNAL_STORAGE_KEY}.json"));
+        fs::write(&path, "   \t\n ").unwrap();
+
+        let err = JournalStore::open(&dir).load().unwrap_err();
+        assert_eq!(err.code(), "STORAGE_CORRUPT");
+        // Corrupt content is left untouched, not silently replaced by empty.
+        assert_eq!(fs::read_to_string(&path).unwrap(), "   \t\n ");
 
         let _ = fs::remove_dir_all(&dir);
     }

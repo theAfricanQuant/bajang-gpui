@@ -148,11 +148,11 @@ pub fn validate_practice_draft(r_input: &str, adherence: &str, note: &str) -> Re
         }
     };
     if adherence != "yes" && adherence != "no" {
-        errors.adherence = Some("Choose whether you followed the rules or broke them.".into());
+        errors.adherence = Some("Select whether you followed or broke your practice rule.".into());
     }
     let trimmed_note = note.trim().to_string();
     if trimmed_note.chars().count() > MAX_NOTE_LENGTH {
-        errors.note = Some(format!("Keep notes under {MAX_NOTE_LENGTH} characters."));
+        errors.note = Some(format!("Keep optional notes at {MAX_NOTE_LENGTH} characters or fewer."));
     }
     if !errors.is_empty() {
         return Err(errors);
@@ -268,11 +268,17 @@ mod tests {
     fn draft_validation_matches_js() {
         let bad_adherence = validate_practice_draft("+1.0R", "maybe", "");
         assert!(bad_adherence.is_err());
-        assert!(bad_adherence.unwrap_err().adherence.is_some());
+        assert_eq!(
+            bad_adherence.unwrap_err().adherence.as_deref(),
+            Some("Select whether you followed or broke your practice rule.")
+        );
 
         let long_note = validate_practice_draft("+1.0R", "yes", &"x".repeat(241));
         assert!(long_note.is_err());
-        assert!(long_note.unwrap_err().note.is_some());
+        assert_eq!(
+            long_note.unwrap_err().note.as_deref(),
+            Some("Keep optional notes at 240 characters or fewer.")
+        );
 
         let good = validate_practice_draft("+1.25R", "no", "  Entered one bar early.  ").unwrap();
         assert_eq!(

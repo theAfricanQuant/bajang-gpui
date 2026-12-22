@@ -91,6 +91,17 @@ pub fn make_study_key(market_id: &str, setup_id: &str, session_id: &str, window_
 /// Port of `measureIb12`: bars are (high, low) pairs in integer source price
 /// units; the first 12 bars form the IB, later bars are the evaluation window.
 pub fn measure_ib12(bars: &[(i64, i64)], price_digits: u32) -> IbMeasurement {
+    if bars.len() < IB_BARS {
+        // Not enough bars for a complete 12-bar initial balance: exclude instead of panicking.
+        return IbMeasurement {
+            ib_high: 0.0,
+            ib_low: 0.0,
+            post_high: 0.0,
+            post_low: 0.0,
+            outcome: Outcome::Excluded,
+            reached_half_ib_ext: false,
+        };
+    }
     let ib_bars = &bars[..IB_BARS];
     let later_bars = &bars[IB_BARS..];
     let ib_high = ib_bars.iter().map(|b| b.0).max().unwrap_or(i64::MIN);
@@ -435,6 +446,17 @@ mod tests {
         let first = &study.sessions[0];
         assert_eq!((first.ib_high.unwrap(), first.ib_low.unwrap(), first.post_high.unwrap(), first.post_low.unwrap()), (4053.715, 4035.165, 4058.015, 4018.915));
         assert_eq!(first.outcome, Outcome::DoubleBreak);
+    }
+
+    #[test]
+    fn fewer_than_twelve_bars_excludes_without_panicking() {
+        let bars = vec![(4_100_000, 4_099_996); 5];
+        let m = measure_ib12(&bars, 3);
+        assert_eq!(m.outcome, Outcome::Excluded);
+        assert!(!m.reached_half_ib_ext);
+
+        let empty = measure_ib12(&[], 3);
+        assert_eq!(empty.outcome, Outcome::Excluded);
     }
 
     #[test]
