@@ -1,19 +1,28 @@
-/// Add two market prices, the smallest unit of bajang-core logic.
-pub fn add_prices(a: f64, b: f64) -> f64 {
-    a + b
-}
+//! bajang-core: domain logic ported from bajang-replay (see SPEC.md).
 
-/// The app's display name, shared by core and UI.
+pub mod studies;
+pub mod storage;
+pub mod validation;
+
 pub fn app_name() -> &'static str {
     "Bajang"
 }
 
+pub fn add_prices(a: f64, b: f64) -> f64 {
+    a + b
+}
+
 #[cfg(test)]
 mod tests {
-    use super::add_prices;
+    use super::*;
 
     #[test]
     fn adds_prices() {
-        assert_eq!(add_prices(2.5, 3.25), 5.75);
+        assert_eq!(add_prices(1.5, 2.25), 3.75);
+    }
+
+    #[test]
+    fn app_name_is_bajang() {
+        assert_eq!(app_name(), "Bajang");
     }
 }
