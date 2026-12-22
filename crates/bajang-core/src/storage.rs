@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -83,6 +84,10 @@ pub trait StorageBackend {
     fn remove(&self, key: &str) -> Result<(), StorageError>;
 }
 
+/// Monotonic counter for unique temp filenames in `FileBackend::set`, so
+/// concurrent saves within one process never collide on the same temp path.
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 /// Real backend: one JSON file per key inside a directory.
 pub struct FileBackend {
     root: PathBuf,
@@ -113,16 +118,28 @@ impl StorageBackend for FileBackend {
         let live = self.path_for(key);
         // Write to a sibling temp file, fsync, read-back verify, then atomically
         // rename over the live file so a failed/partial write cannot truncate
-        // existing journal data.
-        let tmp = self
-            .root
-            .join(format!(".{key}.json.{}.tmp", std::process::id()));
+        // existing journal data. The PID alone is not enough: concurrent saves
+        // in the same process would collide on one temp path, so a monotonic
+        // counter makes each temp filename unique per save.
+        let tmp = self.root.join(format!(
+            ".{key}.json.{}.{}.tmp",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Tracks whether *this* save created the temp file; on error we only
+        // remove it then, never a file another concurrent writer owns.
+        let mut created = false;
         let result = (|| -> Result<(), StorageError> {
             let map_io_err = |err: std::io::Error| match err.kind() {
                 std::io::ErrorKind::StorageFull => StorageError::QuotaExceeded,
                 _ => StorageError::WriteFailed,
             };
-            let mut file = fs::File::create(&tmp).map_err(map_io_err)?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(map_io_err)?;
+            created = true;
             file.write_all(payload.as_bytes()).map_err(map_io_err)?;
             file.flush().map_err(|_| StorageError::WriteFailed)?;
             file.sync_all().map_err(|_| StorageError::WriteFailed)?;
@@ -134,7 +151,7 @@ impl StorageBackend for FileBackend {
             fs::rename(&tmp, &live).map_err(map_io_err)?;
             Ok(())
         })();
-        if result.is_err() {
+        if result.is_err() && created {
             let _ = fs::remove_file(&tmp);
         }
         result
