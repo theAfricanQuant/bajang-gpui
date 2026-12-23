@@ -9,6 +9,15 @@ use gpui::*;
 
 use crate::theme::{c, DOWN_FG, UP_FG};
 
+pub const MIN_IB_BARS: usize = 1;
+pub const MAX_IB_BARS: usize = 25;
+pub const DEFAULT_IB_BARS: usize = IB_BARS;
+
+/// Clamps an IB bar count to the supported `1..=25` range.
+pub fn clamp_ib_bars(n: usize) -> usize {
+    n.clamp(MIN_IB_BARS, MAX_IB_BARS)
+}
+
 // ---------------------------------------------------------------- toggles ---
 
 /// Live visibility toggles for each IB12 overlay layer on the active study.
@@ -403,20 +412,23 @@ fn compute_fixture_overlays(study: &Study, bars: &[Bar], is_illustrative: bool) 
     }
 }
 
-/// Computes IB12 overlays for `study` over `bars` at `timeframe`.
+/// Computes IB overlays for `study` over `bars` at `timeframe` using the first
+/// `ib_bars` bars (clamped to `1..=25`) of each session.
 ///
 /// - When `is_offline_fixture` is true or `study` is illustrative (June), builds
 ///   overlays cleanly from the study's `SessionRow` fixture data.
 /// - On non-5m live timeframes, returns no overlays with an explanatory chip.
-/// - On live 5m bars, locates each UTC session window (`08:00` London, `13:30`
-///   New York), calls `bajang_core::studies::measure_ib12`, and detects first
-///   upside/downside break candles.
+/// - On live 5m bars, locates each DST-aware UTC session window, delegates to
+///   `bajang_core::studies::measure_ib12` when `ib_bars == 12` with post-IB bars,
+///   and uses the same integer-unit rules for all other `ib_bars` values.
 pub fn compute_overlays(
     study: &Study,
     timeframe: Timeframe,
     bars: &[Bar],
     is_offline_fixture: bool,
+    ib_bars: usize,
 ) -> OverlayComputation {
+    let ib_bars = clamp_ib_bars(ib_bars);
     let is_illustrative = study.provenance_kind == "illustrative";
 
     if is_illustrative || is_offline_fixture {
@@ -426,15 +438,15 @@ pub fn compute_overlays(
     if timeframe != Timeframe::M5 {
         return OverlayComputation {
             overlays: Vec::new(),
-            status_chip: Some("IB12 overlays use 5m bars".to_string()),
+            status_chip: Some(format!("IB{ib_bars} overlays use 5m bars")),
             is_illustrative: false,
         };
     }
 
-    if bars.len() < IB_BARS {
+    if bars.len() < ib_bars {
         return OverlayComputation {
             overlays: Vec::new(),
-            status_chip: Some("Need 12+ 5m bars for IB12".to_string()),
+            status_chip: Some(format!("Need {ib_bars}+ 5m bars for IB{ib_bars}")),
             is_illustrative: false,
         };
     }
@@ -483,7 +495,7 @@ pub fn compute_overlays(
         };
 
         let session_len = run_end - ib_start_idx;
-        if session_len < IB_BARS {
+        if session_len < ib_bars {
             saw_partial_session = true;
             continue;
         }
@@ -497,30 +509,53 @@ pub fn compute_overlays(
             .map(|b| (to_price_units(b.high, scale), to_price_units(b.low, scale)))
             .collect();
 
-        // Guard against `measure_ib12` integer overflow when `later_bars` is empty
-        // (exactly 12 bars): `post_high = i64::MIN` would underflow `post_high - ib_high`.
-        let (ib_high, ib_low, outcome, reached_half_ib_ext) = if pairs.len() > IB_BARS {
-            let m = measure_ib12(&pairs, digits);
-            (m.ib_high, m.ib_low, m.outcome, m.reached_half_ib_ext)
-        } else {
-            let ib_h_u = pairs[..IB_BARS].iter().map(|p| p.0).max().unwrap_or(0);
-            let ib_l_u = pairs[..IB_BARS].iter().map(|p| p.1).min().unwrap_or(0);
-            (
-                ib_h_u as f64 / scale,
-                ib_l_u as f64 / scale,
-                Outcome::NoBreak,
-                false,
-            )
-        };
-
-        let ib_high_u = pairs[..IB_BARS].iter().map(|p| p.0).max().unwrap_or(0);
-        let ib_low_u = pairs[..IB_BARS].iter().map(|p| p.1).min().unwrap_or(0);
+        let ib_high_u = pairs[..ib_bars].iter().map(|p| p.0).max().unwrap_or(0);
+        let ib_low_u = pairs[..ib_bars].iter().map(|p| p.1).min().unwrap_or(0);
         let (half_ext_up, half_ext_down) = half_extensions_from_units(ib_high_u, ib_low_u, scale);
+
+        // When ib_bars == 12 with non-empty post-IB bars, delegate directly to
+        // `bajang_core::studies::measure_ib12` to preserve 100% parity.
+        // For all other ib_bars (or empty post-IB bars), use the exact same
+        // integer-unit rules without triggering `measure_ib12`'s empty-later underflow.
+        let (ib_high, ib_low, outcome, reached_half_ib_ext) =
+            if ib_bars == IB_BARS && pairs.len() > IB_BARS {
+                let m = measure_ib12(&pairs, digits);
+                (m.ib_high, m.ib_low, m.outcome, m.reached_half_ib_ext)
+            } else if pairs.len() == ib_bars {
+                (
+                    ib_high_u as f64 / scale,
+                    ib_low_u as f64 / scale,
+                    Outcome::NoBreak,
+                    false,
+                )
+            } else {
+                let later = &pairs[ib_bars..];
+                let post_high_u = later.iter().map(|p| p.0).max().unwrap_or(ib_high_u);
+                let post_low_u = later.iter().map(|p| p.1).min().unwrap_or(ib_low_u);
+                let broke_up = post_high_u > ib_high_u;
+                let broke_down = post_low_u < ib_low_u;
+                let outcome = match (broke_up, broke_down) {
+                    (false, false) => Outcome::NoBreak,
+                    (true, false) => Outcome::SingleUp,
+                    (false, true) => Outcome::SingleDown,
+                    (true, true) => Outcome::DoubleBreak,
+                };
+                let width = (ib_high_u as i128) - (ib_low_u as i128);
+                let up_reach = (post_high_u as i128) - (ib_high_u as i128);
+                let dn_reach = (ib_low_u as i128) - (post_low_u as i128);
+                let reached_half_ib_ext = 2 * up_reach.max(dn_reach) >= width;
+                (
+                    ib_high_u as f64 / scale,
+                    ib_low_u as f64 / scale,
+                    outcome,
+                    reached_half_ib_ext,
+                )
+            };
 
         let mut first_break_up_idx = None;
         let mut first_break_down_idx = None;
-        for (offset, &(high_u, low_u)) in pairs[IB_BARS..].iter().enumerate() {
-            let abs_idx = ib_start_idx + IB_BARS + offset;
+        for (offset, &(high_u, low_u)) in pairs[ib_bars..].iter().enumerate() {
+            let abs_idx = ib_start_idx + ib_bars + offset;
             if first_break_up_idx.is_none() && high_u > ib_high_u {
                 first_break_up_idx = Some(abs_idx);
             }
@@ -537,7 +572,7 @@ pub fn compute_overlays(
             study_label: style.short_name,
             is_fixture: false,
             ib_start_idx,
-            ib_end_idx: ib_start_idx + IB_BARS,
+            ib_end_idx: ib_start_idx + ib_bars,
             session_end_idx: run_end,
             ib_high,
             ib_low,
@@ -556,7 +591,7 @@ pub fn compute_overlays(
             .unwrap_or_default();
         if saw_partial_session {
             Some(format!(
-                "{} {local_label}{utc_suffix} has <12 IB bars",
+                "{} {local_label}{utc_suffix} has <{ib_bars} IB bars",
                 style.short_name
             ))
         } else {
@@ -580,11 +615,13 @@ pub fn compute_overlays(
 pub fn format_header_badge(
     study: &Study,
     computation: &OverlayComputation,
+    ib_bars: usize,
     format_price_fn: impl Fn(f64) -> String,
 ) -> String {
+    let ib_bars = clamp_ib_bars(ib_bars);
     let style = study_style(study);
     let Some(ov) = computation.latest() else {
-        return format!("{} IB12", style.short_name);
+        return format!("{} IB{ib_bars}", style.short_name);
     };
     let outcome_label = match ov.outcome {
         Outcome::SingleUp => "Single Up",
@@ -594,7 +631,7 @@ pub fn format_header_badge(
         Outcome::Excluded => "Excluded",
     };
     format!(
-        "{} IB12 · H {} · L {} · {}",
+        "{} IB{ib_bars} · H {} · L {} · {}",
         style.short_name,
         format_price_fn(ov.ib_high),
         format_price_fn(ov.ib_low),
@@ -932,7 +969,7 @@ mod tests {
             .collect();
         let expected = measure_ib12(&pairs, study.price_digits);
 
-        let comp = compute_overlays(&study, Timeframe::M5, &bars, false);
+        let comp = compute_overlays(&study, Timeframe::M5, &bars, false, DEFAULT_IB_BARS);
         assert_eq!(comp.overlays.len(), 1);
         assert!(!comp.is_illustrative);
         assert!(comp.status_chip.is_none());
@@ -966,13 +1003,13 @@ mod tests {
         let london = august_london_study();
         let ny = august_new_york_study();
 
-        let london_comp = compute_overlays(&london, Timeframe::M5, &bars, false);
+        let london_comp = compute_overlays(&london, Timeframe::M5, &bars, false, DEFAULT_IB_BARS);
         assert_eq!(london_comp.overlays.len(), 1);
         assert_eq!(london_comp.overlays[0].ib_start_idx, 0);
         assert!((london_comp.overlays[0].ib_high - 3610.0).abs() < 1e-9);
         assert_eq!(london_comp.overlays[0].outcome, Outcome::SingleUp);
 
-        let ny_comp = compute_overlays(&ny, Timeframe::M5, &bars, false);
+        let ny_comp = compute_overlays(&ny, Timeframe::M5, &bars, false, DEFAULT_IB_BARS);
         assert_eq!(ny_comp.overlays.len(), 1);
         assert_eq!(ny_comp.overlays[0].ib_start_idx, 13);
         assert!((ny_comp.overlays[0].ib_high - 3650.0).abs() < 1e-9);
@@ -992,7 +1029,7 @@ mod tests {
             90.0,
             &[(99.0, 91.0), (102.0, 95.0), (106.0, 99.0)],
         );
-        let up_ov = &compute_overlays(&study, Timeframe::M5, &up_bars, false).overlays[0];
+        let up_ov = &compute_overlays(&study, Timeframe::M5, &up_bars, false, DEFAULT_IB_BARS).overlays[0];
         assert_eq!(up_ov.outcome, Outcome::SingleUp);
         assert_eq!(up_ov.first_break_up_idx, Some(IB_BARS + 1));
         assert_eq!(up_ov.first_break_down_idx, None);
@@ -1006,7 +1043,7 @@ mod tests {
             90.0,
             &[(99.0, 90.0), (98.0, 88.5)],
         );
-        let dn_ov = &compute_overlays(&study, Timeframe::M5, &dn_bars, false).overlays[0];
+        let dn_ov = &compute_overlays(&study, Timeframe::M5, &dn_bars, false, DEFAULT_IB_BARS).overlays[0];
         assert_eq!(dn_ov.outcome, Outcome::SingleDown);
         assert_eq!(dn_ov.first_break_up_idx, None);
         assert_eq!(dn_ov.first_break_down_idx, Some(IB_BARS + 1));
@@ -1020,7 +1057,7 @@ mod tests {
             90.0,
             &[(101.0, 92.0), (99.0, 91.0), (97.0, 87.0)],
         );
-        let db_ov = &compute_overlays(&study, Timeframe::M5, &db_bars, false).overlays[0];
+        let db_ov = &compute_overlays(&study, Timeframe::M5, &db_bars, false, DEFAULT_IB_BARS).overlays[0];
         assert_eq!(db_ov.outcome, Outcome::DoubleBreak);
         assert_eq!(db_ov.first_break_up_idx, Some(IB_BARS));
         assert_eq!(db_ov.first_break_down_idx, Some(IB_BARS + 2));
@@ -1034,7 +1071,7 @@ mod tests {
             90.0,
             &[(100.0, 90.0), (99.5, 90.5)],
         );
-        let nb_ov = &compute_overlays(&study, Timeframe::M5, &nb_bars, false).overlays[0];
+        let nb_ov = &compute_overlays(&study, Timeframe::M5, &nb_bars, false, DEFAULT_IB_BARS).overlays[0];
         assert_eq!(nb_ov.outcome, Outcome::NoBreak);
         assert_eq!(nb_ov.first_break_up_idx, None);
         assert_eq!(nb_ov.first_break_down_idx, None);
@@ -1046,31 +1083,31 @@ mod tests {
         let june = june_study();
 
         // Empty bars
-        let empty = compute_overlays(&london, Timeframe::M5, &[], false);
+        let empty = compute_overlays(&london, Timeframe::M5, &[], false, DEFAULT_IB_BARS);
         assert!(empty.overlays.is_empty());
         assert!(empty.status_chip.is_some());
 
         // Short (< 12 bars)
         let short_bars = build_session_bars(0, 7, 0, 100.0, 90.0, &[])[..7].to_vec();
-        let short = compute_overlays(&london, Timeframe::M5, &short_bars, false);
+        let short = compute_overlays(&london, Timeframe::M5, &short_bars, false, DEFAULT_IB_BARS);
         assert!(short.overlays.is_empty());
         assert!(short.status_chip.is_some());
 
         // Exact 12 bars (0 post-IB bars) must not overflow in measure_ib12
         let exact12 = build_session_bars(0, 7, 0, 100.0, 90.0, &[]);
         assert_eq!(exact12.len(), IB_BARS);
-        let ex_comp = compute_overlays(&london, Timeframe::M5, &exact12, false);
+        let ex_comp = compute_overlays(&london, Timeframe::M5, &exact12, false, DEFAULT_IB_BARS);
         assert_eq!(ex_comp.overlays.len(), 1);
         assert_eq!(ex_comp.overlays[0].outcome, Outcome::NoBreak);
 
         // Non-5m timeframe
         let full = build_session_bars(0, 7, 0, 100.0, 90.0, &[(105.0, 95.0)]);
-        let h1 = compute_overlays(&london, Timeframe::H1, &full, false);
+        let h1 = compute_overlays(&london, Timeframe::H1, &full, false, DEFAULT_IB_BARS);
         assert!(h1.overlays.is_empty());
         assert_eq!(h1.status_chip.as_deref(), Some("IB12 overlays use 5m bars"));
 
         // June (Illustrative) always produces labeled illustrative overlay
-        let june_comp = compute_overlays(&june, Timeframe::M5, &full, false);
+        let june_comp = compute_overlays(&june, Timeframe::M5, &full, false, DEFAULT_IB_BARS);
         assert!(june_comp.is_illustrative);
         assert_eq!(june_comp.status_chip.as_deref(), Some("Illustrative fixture"));
         assert!(!june_comp.overlays.is_empty());
@@ -1099,7 +1136,7 @@ mod tests {
             let h = if i == IB_BARS + 1 { 235.0 } else { 230.0 };
             dec_ny_bars.push(make_bar(ts, 228.0, h, 225.0, 229.0));
         }
-        let dec_comp = compute_overlays(&ny, Timeframe::M5, &dec_ny_bars, false);
+        let dec_comp = compute_overlays(&ny, Timeframe::M5, &dec_ny_bars, false, DEFAULT_IB_BARS);
         assert_eq!(dec_comp.overlays.len(), 1);
         assert_eq!(dec_comp.overlays[0].ib_start_idx, 0);
         assert_eq!(dec_comp.overlays[0].ib_end_idx, IB_BARS);
@@ -1107,7 +1144,7 @@ mod tests {
 
         // Missing-session chip uses local ET label with resolved winter UTC time
         let wrong_bars = vec![make_bar(dec_base + 10 * 3_600, 228.0, 230.0, 225.0, 229.0); IB_BARS];
-        let miss = compute_overlays(&ny, Timeframe::M5, &wrong_bars, false);
+        let miss = compute_overlays(&ny, Timeframe::M5, &wrong_bars, false, DEFAULT_IB_BARS);
         assert!(miss.overlays.is_empty());
         assert_eq!(
             miss.status_chip.as_deref(),
@@ -1179,5 +1216,76 @@ mod tests {
             study_session_start_utc_minutes(&london, days_from_civil(2026, 10, 26)),
             Some(8 * 60)
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn configurable_ib_bars_and_clamping() {
+        assert_eq!(clamp_ib_bars(0), MIN_IB_BARS);
+        assert_eq!(clamp_ib_bars(1), 1);
+        assert_eq!(clamp_ib_bars(12), 12);
+        assert_eq!(clamp_ib_bars(25), 25);
+        assert_eq!(clamp_ib_bars(26), MAX_IB_BARS);
+        assert_eq!(clamp_ib_bars(999), MAX_IB_BARS);
+
+        let ny = august_new_york_study();
+        let dec_day = days_from_civil(2026, 12, 22);
+        let start = dec_day * 86_400 + (14 * 60 + 30) * 60;
+
+        // Build 26 bars (first bar 100..110, bar 1 breaks up to 116 -> >=0.5x ext,
+        // bar 24 stays inside, bar 25 breaks down to 92).
+        let mut bars = Vec::with_capacity(26);
+        for i in 0..26 {
+            let (h, l) = match i {
+                0 => (110.0, 100.0),
+                1 => (116.0, 101.0),
+                25 => (108.0, 92.0),
+                _ => (109.0, 101.0),
+            };
+            bars.push(make_bar(start + (i as i64) * 300, 105.0, h, l, 105.0));
+        }
+
+        // ib_bars = 1 -> IB is bar 0 (100..110, width 10, half_ext 115/95), DoubleBreak
+        let c1 = compute_overlays(&ny, Timeframe::M5, &bars, false, 1);
+        assert_eq!(c1.overlays.len(), 1);
+        assert_eq!(c1.overlays[0].ib_end_idx, 1);
+        assert!((c1.overlays[0].ib_high - 110.0).abs() < 1e-9);
+        assert!((c1.overlays[0].ib_low - 100.0).abs() < 1e-9);
+        assert!((c1.overlays[0].half_ext_up - 115.0).abs() < 1e-9);
+        assert!((c1.overlays[0].half_ext_down - 95.0).abs() < 1e-9);
+        assert_eq!(c1.overlays[0].outcome, Outcome::DoubleBreak);
+        assert!(c1.overlays[0].reached_half_ib_ext);
+        assert_eq!(c1.overlays[0].first_break_up_idx, Some(1));
+        assert_eq!(c1.overlays[0].first_break_down_idx, Some(25));
+        assert!(format_header_badge(&ny, &c1, 1, |p| format!("{p:.2}")).starts_with("New York IB1 "));
+
+        // ib_bars = 12 -> matches measure_ib12
+        let scale = 10f64.powi(ny.price_digits as i32);
+        let pairs: Vec<(i64, i64)> = bars
+            .iter()
+            .map(|b| ((b.high * scale).round() as i64, (b.low * scale).round() as i64))
+            .collect();
+        let m12 = measure_ib12(&pairs, ny.price_digits);
+        let c12 = compute_overlays(&ny, Timeframe::M5, &bars, false, 12);
+        assert_eq!(c12.overlays.len(), 1);
+        assert_eq!(c12.overlays[0].ib_end_idx, 12);
+        assert!((c12.overlays[0].ib_high - m12.ib_high).abs() < 1e-9);
+        assert!((c12.overlays[0].ib_low - m12.ib_low).abs() < 1e-9);
+        assert_eq!(c12.overlays[0].outcome, m12.outcome);
+        assert_eq!(c12.overlays[0].reached_half_ib_ext, m12.reached_half_ib_ext);
+
+        // ib_bars = 25 -> IB spans 0..25 (100..116), bar 25 breaks down to 92
+        let c25 = compute_overlays(&ny, Timeframe::M5, &bars, false, 25);
+        assert_eq!(c25.overlays.len(), 1);
+        assert_eq!(c25.overlays[0].ib_end_idx, 25);
+        assert!((c25.overlays[0].ib_high - 116.0).abs() < 1e-9);
+        assert!((c25.overlays[0].ib_low - 100.0).abs() < 1e-9);
+        assert_eq!(c25.overlays[0].outcome, Outcome::SingleDown);
+        assert_eq!(c25.overlays[0].first_break_down_idx, Some(25));
+        assert!(format_header_badge(&ny, &c25, 25, |p| format!("{p:.2}")).starts_with("New York IB25 "));
+
+        // Short session with ib_bars = 25 returns clear status chip without panicking
+        let short25 = compute_overlays(&ny, Timeframe::M5, &bars[..20], false, 25);
+        assert!(short25.overlays.is_empty());
+        assert_eq!(short25.status_chip.as_deref(), Some("Need 25+ 5m bars for IB25"));
     }
 }

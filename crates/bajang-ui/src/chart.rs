@@ -16,7 +16,7 @@ use gpui::*;
 
 use crate::overlays::{
     compute_overlays, format_header_badge, paint_overlay_lines_and_markers, paint_session_boxes,
-    study_style, visible_overlay_levels, OverlayToggles,
+    study_style, visible_overlay_levels, OverlayToggles, DEFAULT_IB_BARS,
 };
 use crate::theme::{
     c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG,
@@ -614,6 +614,7 @@ pub struct ChartState {
     pub plot_geo: Rc<Cell<Option<PlotGeometry>>>,
     pub fetch_gen: u64,
     pub overlay_toggles: OverlayToggles,
+    pub ib_bars: usize,
     stashed_live: Option<(Vec<Bar>, DataSource, Option<String>, bool)>,
 }
 
@@ -682,6 +683,7 @@ impl ChartState {
             plot_geo: Rc::new(Cell::new(None)),
             fetch_gen: 0,
             overlay_toggles: OverlayToggles::default(),
+            ib_bars: DEFAULT_IB_BARS,
             stashed_live: None,
         }
     }
@@ -813,9 +815,10 @@ pub fn render_chart_panel<V: 'static>(
     let badge_label = state.source.badge_text();
 
     let is_offline = state.source == DataSource::OfflineFixture;
-    let overlay_comp = compute_overlays(active_study, tf, &state.bars, is_offline);
+    let overlay_comp = compute_overlays(active_study, tf, &state.bars, is_offline, state.ib_bars);
     let overlay_style = study_style(active_study);
-    let study_badge_text = format_header_badge(active_study, &overlay_comp, format_price);
+    let study_badge_text =
+        format_header_badge(active_study, &overlay_comp, state.ib_bars, format_price);
     let overlay_status_chip = overlay_comp.status_chip.clone();
 
     // Header row: source badge + timeframe selector + zoom/pan + refresh

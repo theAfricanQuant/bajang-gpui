@@ -14,7 +14,7 @@ use bajang_core::validation::{
 };
 use bajang_data::Timeframe;
 use chart::{fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState};
-use overlays::{study_style, OverlayLayer};
+use overlays::{clamp_ib_bars, study_style, OverlayLayer, DEFAULT_IB_BARS, MAX_IB_BARS, MIN_IB_BARS};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_platform::application;
@@ -468,6 +468,78 @@ impl BajangApp {
                 )
             },
         );
+        let ib_bars = clamp_ib_bars(self.chart.ib_bars);
+        let at_min = ib_bars <= MIN_IB_BARS;
+        let at_max = ib_bars >= MAX_IB_BARS;
+        let ib_dec = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            let next = clamp_ib_bars(this.chart.ib_bars.saturating_sub(1));
+            if next != this.chart.ib_bars {
+                this.chart.ib_bars = next;
+                cx.notify();
+            }
+        });
+        let ib_reset = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            if this.chart.ib_bars != DEFAULT_IB_BARS {
+                this.chart.ib_bars = DEFAULT_IB_BARS;
+                cx.notify();
+            }
+        });
+        let ib_inc = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            let next = clamp_ib_bars(this.chart.ib_bars.saturating_add(1));
+            if next != this.chart.ib_bars {
+                this.chart.ib_bars = next;
+                cx.notify();
+            }
+        });
+        let ib_stepper = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .rounded_md()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .id("ib-bars-dec")
+                    .px_1p5()
+                    .py_0p5()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .when(at_min, |el| el.text_color(MUTED).opacity(0.35))
+                    .when(!at_min, |el| el.text_color(TEXT).cursor_pointer())
+                    .child("−")
+                    .on_click(ib_dec),
+            )
+            .child(
+                div()
+                    .id("ib-bars-reset")
+                    .px_1p5()
+                    .py_0p5()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if ib_bars == DEFAULT_IB_BARS {
+                        MUTED
+                    } else {
+                        active_style.accent
+                    })
+                    .child(format!("IB{ib_bars} ({}m)", ib_bars * 5))
+                    .on_click(ib_reset),
+            )
+            .child(
+                div()
+                    .id("ib-bars-inc")
+                    .px_1p5()
+                    .py_0p5()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .when(at_max, |el| el.text_color(MUTED).opacity(0.35))
+                    .when(!at_max, |el| el.text_color(TEXT).cursor_pointer())
+                    .child("+")
+                    .on_click(ib_inc),
+            );
         div()
             .w(px(210.))
             .flex()
@@ -492,19 +564,7 @@ impl BajangApp {
                             .text_color(MUTED)
                             .child("Studies"),
                     )
-                    .child(
-                        div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .bg(ROW_ALT)
-                            .border_1()
-                            .border_color(BORDER)
-                            .text_color(MUTED)
-                            .child("IB12 (60m)"),
-                    ),
+                    .child(ib_stepper),
             )
             .child(items)
             .child(
