@@ -1114,4 +1114,70 @@ mod tests {
             Some("No New York 09:30 ET (14:30 UTC) session in bars")
         );
     }
+
+    #[::core::prelude::v1::test]
+    fn dst_boundary_dates_2026() {
+        let london = august_london_study();
+        let ny = august_new_york_study();
+
+        // US DST start: 2nd Sunday in March 2026 is Mar 8.
+        // Mar 7 (EST) -> 14:30 UTC; Mar 8 & Mar 9 (EDT) -> 13:30 UTC.
+        assert_eq!(
+            study_session_start_utc_minutes(&ny, days_from_civil(2026, 3, 7)),
+            Some(14 * 60 + 30)
+        );
+        assert_eq!(
+            study_session_start_utc_minutes(&ny, days_from_civil(2026, 3, 8)),
+            Some(13 * 60 + 30)
+        );
+        assert_eq!(
+            study_session_start_utc_minutes(&ny, days_from_civil(2026, 3, 9)),
+            Some(13 * 60 + 30)
+        );
+
+        // US DST end: 1st Sunday in November 2026 is Nov 1.
+        // Oct 31 (EDT) -> 13:30 UTC; Nov 1 & Nov 2 (EST) -> 14:30 UTC.
+        assert_eq!(
+            study_session_start_utc_minutes(&ny, days_from_civil(2026, 10, 31)),
+            Some(13 * 60 + 30)
+        );
+        assert_eq!(
+            study_session_start_utc_minutes(&ny, days_from_civil(2026, 11, 1)),
+            Some(14 * 60 + 30)
+        );
+        assert_eq!(
+            study_session_start_utc_minutes(&ny, days_from_civil(2026, 11, 2)),
+            Some(14 * 60 + 30)
+        );
+
+        // UK DST start: last Sunday in March 2026 is Mar 29.
+        // Mar 28 (GMT) -> 08:00 UTC; Mar 29 & Mar 30 (BST) -> 07:00 UTC.
+        assert_eq!(
+            study_session_start_utc_minutes(&london, days_from_civil(2026, 3, 28)),
+            Some(8 * 60)
+        );
+        assert_eq!(
+            study_session_start_utc_minutes(&london, days_from_civil(2026, 3, 29)),
+            Some(7 * 60)
+        );
+        assert_eq!(
+            study_session_start_utc_minutes(&london, days_from_civil(2026, 3, 30)),
+            Some(7 * 60)
+        );
+
+        // UK DST end: last Sunday in October 2026 is Oct 25.
+        // Oct 24 (BST) -> 07:00 UTC; Oct 25 & Oct 26 (GMT) -> 08:00 UTC.
+        assert_eq!(
+            study_session_start_utc_minutes(&london, days_from_civil(2026, 10, 24)),
+            Some(7 * 60)
+        );
+        assert_eq!(
+            study_session_start_utc_minutes(&london, days_from_civil(2026, 10, 25)),
+            Some(8 * 60)
+        );
+        assert_eq!(
+            study_session_start_utc_minutes(&london, days_from_civil(2026, 10, 26)),
+            Some(8 * 60)
+        );
+    }
 }
