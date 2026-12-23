@@ -19,15 +19,18 @@ pub struct FileBarCache {
     dir: PathBuf,
 }
 
-/// Sanitize a symbol into a safe filename fragment: keep alphanumerics,
-/// replace everything else with `_`. `GC=F` -> `GC_F`, `^TNX` -> `_TNX`.
+/// Sanitize a symbol into a safe filename fragment, injectively: keep ASCII
+/// alphanumerics as-is and percent-encode every other byte as `_{:02X}`
+/// (uppercase hex). Distinct symbols therefore never alias to the same file,
+/// and the result contains no `/`, `\`, or `.`-only segments, so it is safe
+/// as a single path component. `GC=F` -> `GC_3DF`, `^TNX` -> `_5ETNX`.
 fn sanitize_symbol(symbol: &str) -> String {
-    let mut out = String::with_capacity(symbol.len());
-    for c in symbol.chars() {
-        if c.is_ascii_alphanumeric() {
-            out.push(c);
+    let mut out = String::with_capacity(symbol.len() * 3);
+    for b in symbol.as_bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(*b as char);
         } else {
-            out.push('_');
+            out.push_str(&format!("_{:02X}", b));
         }
     }
     if out.is_empty() {
@@ -227,21 +230,59 @@ mod tests {
 
     #[test]
     fn sanitization_is_safe_and_distinct() {
-        assert_eq!(sanitize_symbol("GC=F"), "GC_F");
-        assert_eq!(sanitize_symbol("^TNX"), "_TNX");
-        assert_eq!(sanitize_symbol("BRK/B"), "BRK_B");
-        assert_eq!(sanitize_symbol("../../etc/passwd"), "______etc_passwd");
+        assert_eq!(sanitize_symbol("GC=F"), "GC_3DF");
+        assert_eq!(sanitize_symbol("GC-F"), "GC_2DF");
+        assert_eq!(sanitize_symbol("GC_F"), "GC_5FF");
+        assert_eq!(sanitize_symbol("^TNX"), "_5ETNX");
+        assert_eq!(sanitize_symbol("BRK/B"), "BRK_2FB");
+        assert_eq!(sanitize_symbol("../../etc/passwd"), "_2E_2E_2F_2E_2E_2Fetc_2Fpasswd");
         assert_eq!(sanitize_symbol(""), "_");
-        // sanitization is lossy by design (`=` and `-` both map to `_`)
-        assert_eq!(sanitize_symbol("GC=F"), sanitize_symbol("GC-F"));
-        // but distinct symbols with distinct fragments do not collide on disk
+        // sanitization is injective: distinct symbols never alias
+        assert_ne!(sanitize_symbol("GC=F"), sanitize_symbol("GC-F"));
+        assert_ne!(sanitize_symbol("GC=F"), sanitize_symbol("GC_F"));
+        assert_ne!(sanitize_symbol("GC-F"), sanitize_symbol("GC_F"));
+
+        // distinct symbols produce distinct, path-safe filenames that do not
+        // overwrite each other on disk
         let dir = temp_dir("sanitize");
         let cache = FileBarCache::new(&dir);
-        let a = cache.file_path("GC=F", Timeframe::H1);
-        let b = cache.file_path("GC=F2", Timeframe::H1);
-        assert_ne!(a, b);
+        let symbols = ["GC=F", "GC-F", "GC_F", "../etc"];
+        let mut paths = Vec::new();
+        for s in symbols {
+            let p = cache.file_path(s, Timeframe::H1);
+            // path-safe: exactly one component directly inside the cache dir,
+            // no traversal segments
+            assert_eq!(p.parent().unwrap(), dir.as_path());
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(!name.contains('/') && !name.contains('\\'), "unsafe name: {name}");
+            assert!(!name.split('.').any(|seg| seg == ".."), "traversal segment in {name}");
+            paths.push(p);
+        }
+        for i in 0..paths.len() {
+            for j in (i + 1)..paths.len() {
+                assert_ne!(paths[i], paths[j], "collision between {} and {}", symbols[i], symbols[j]);
+            }
+        }
+
+        // writes under distinct keys do not clobber each other
+        let bars_a: Vec<Bar> = vec![Bar { timestamp: 1, open: 1.0, high: 1.0, low: 1.0, close: 1.0, volume: 1.0 }];
+        let mut bars_b = bars_a.clone();
+        bars_b[0].close = 2.0;
+        let mut bars_c = bars_a.clone();
+        bars_c[0].close = 3.0;
+        let mut bars_d = bars_a.clone();
+        bars_d[0].close = 4.0;
+        cache.put("GC=F", Timeframe::H1, &bars_a).unwrap();
+        cache.put("GC-F", Timeframe::H1, &bars_b).unwrap();
+        cache.put("GC_F", Timeframe::H1, &bars_c).unwrap();
+        cache.put("../etc", Timeframe::H1, &bars_d).unwrap();
+        assert_eq!(cache.get("GC=F", Timeframe::H1, 3600).unwrap().unwrap()[0].close, 1.0);
+        assert_eq!(cache.get("GC-F", Timeframe::H1, 3600).unwrap().unwrap()[0].close, 2.0);
+        assert_eq!(cache.get("GC_F", Timeframe::H1, 3600).unwrap().unwrap()[0].close, 3.0);
+        assert_eq!(cache.get("../etc", Timeframe::H1, 3600).unwrap().unwrap()[0].close, 4.0);
+        // timeframe is still part of the key
         let c = cache.file_path("GC=F", Timeframe::D1);
-        assert_ne!(a, c); // timeframe is part of the key
+        assert_ne!(cache.file_path("GC=F", Timeframe::H1), c);
         fs::remove_dir_all(&dir).unwrap();
     }
 
