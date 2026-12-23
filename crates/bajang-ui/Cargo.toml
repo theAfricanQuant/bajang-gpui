@@ -5,5 +5,6 @@ edition = "2021"
 
 [dependencies]
 bajang-core = { path = "../bajang-core" }
+bajang-data = { path = "../bajang-data" }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland"] }
