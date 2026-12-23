@@ -1,4 +1,5 @@
 mod chart;
+mod extra_studies;
 mod overlays;
 mod theme;
 
@@ -14,6 +15,7 @@ use bajang_core::validation::{
 };
 use bajang_data::Timeframe;
 use chart::{fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState};
+use extra_studies::ExtraStudy;
 use overlays::{clamp_ib_bars, study_style, OverlayLayer, DEFAULT_IB_BARS, MAX_IB_BARS, MIN_IB_BARS};
 use gpui::prelude::*;
 use gpui::*;
@@ -26,21 +28,46 @@ use theme::*;
 
 struct StudyDef {
     label: &'static str,
-    study: Study,
-    summary: StudySummary,
+    /// Session (IB) study; `None` for Slice 8b chart-only extra studies.
+    study: Option<Study>,
+    summary: Option<StudySummary>,
+    /// Slice 8b extra study rendered on the chart when selected.
+    extra: Option<ExtraStudy>,
+}
+
+impl StudyDef {
+    /// Journal storage key: session `study_key` or extra study key.
+    fn key(&self) -> String {
+        self.study
+            .as_ref()
+            .map(|study| study.study_key.clone())
+            .or_else(|| self.extra.map(|extra| extra.key().to_string()))
+            .unwrap_or_else(|| self.label.to_string())
+    }
 }
 
 fn build_study_defs() -> Vec<StudyDef> {
-    let make = |label: &'static str, study: Study| StudyDef {
-        summary: compute_study_summary(&study),
+    let session = |label: &'static str, study: Study| StudyDef {
+        summary: Some(compute_study_summary(&study)),
         label,
-        study,
+        study: Some(study),
+        extra: None,
     };
-    vec![
-        make("London Open", august_london_study()),
-        make("New York Open", august_new_york_study()),
-        make("June (Illustrative)", june_study()),
-    ]
+    let extra = |label: &'static str, extra: ExtraStudy| StudyDef {
+        summary: None,
+        label,
+        study: None,
+        extra: Some(extra),
+    };
+    let mut defs = vec![
+        session("London Open", august_london_study()),
+        session("New York Open", august_new_york_study()),
+        session("June (Illustrative)", june_study()),
+    ];
+    for study in ExtraStudy::ALL {
+        defs.push(extra(study.label(), study));
+    }
+    defs
 }
 
 // ----------------------------------------------------------- persistence ---
@@ -179,9 +206,18 @@ impl BajangApp {
         let defs = build_study_defs();
         let default_study = defs
             .iter()
-            .position(|d| d.study.study_key.contains("ny-open"))
+            .position(|d| {
+                d.study
+                    .as_ref()
+                    .is_some_and(|study| study.study_key.contains("ny-open"))
+            })
             .unwrap_or(0);
-        let chart = ChartState::new(&defs[default_study].study);
+        let chart = ChartState::new(
+            defs[default_study]
+                .study
+                .as_ref()
+                .expect("default study is always a session study"),
+        );
         let mut app = Self {
             defs,
             active_study: default_study,
@@ -210,7 +246,11 @@ impl BajangApp {
                 .spawn(async move { fetch_bars_task(symbol, tf, force_refresh) })
                 .await;
             let _ = this.update(cx, |app, cx| {
-                let study = &app.defs[app.active_study].study;
+                let study = app.defs[app.active_study]
+                    .study
+                    .as_ref()
+                    .or_else(|| app.defs.iter().find_map(|d| d.study.as_ref()))
+                    .expect("at least one session study is always defined");
                 app.chart.apply_fetch_outcome(gen, outcome, study);
                 cx.notify();
             });
@@ -266,7 +306,7 @@ impl BajangApp {
             .unwrap_or(0);
         let entry = JournalEntry {
             id: format!("bajang-{}", now),
-            study_key: def.study.study_key.clone(),
+            study_key: def.key(),
             study_label: def.label.to_string(),
             r_value: draft.r_value,
             r_display: draft.r_display.clone(),
@@ -425,13 +465,19 @@ impl BajangApp {
             |col, (index, def)| {
                 let active = index == self.active_study;
                 let title = def.label;
-                let instrument = def.study.instrument.clone();
-                let style = study_style(&def.study);
+                let (instrument, accent) = match &def.study {
+                    Some(study) => (study.instrument.clone(), study_style(study).accent),
+                    None => (
+                        def.extra.map(|e| e.subtitle()).unwrap_or("").to_string(),
+                        def.extra.map(|e| e.accent()).unwrap_or(ACCENT),
+                    ),
+                };
                 let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                     this.active_study = index;
                     this.status = None;
-                    let study = &this.defs[index].study;
-                    this.chart.on_study_changed(study);
+                    if let Some(study) = &this.defs[index].study {
+                        this.chart.on_study_changed(study);
+                    }
                     cx.notify();
                 });
                 col.child(
@@ -445,13 +491,13 @@ impl BajangApp {
                         .py_2()
                         .rounded_md()
                         .cursor_pointer()
-                        .when(active, |el| el.bg(CARD).border_l_2().border_color(style.accent))
+                        .when(active, |el| el.bg(CARD).border_l_2().border_color(accent))
                         .when(!active, |el| el.text_color(MUTED).hover(|el| el.bg(ROW_ALT)))
                         .child(
                             div()
                                 .size(px(6.))
                                 .rounded_full()
-                                .when(active, |el| el.bg(style.accent))
+                                .when(active, |el| el.bg(accent))
                                 .when(!active, |el| el.bg(BORDER)),
                         )
                         .child(
@@ -469,7 +515,15 @@ impl BajangApp {
                 )
             },
         );
-        let active_style = study_style(&self.defs[self.active_study].study);
+        let active_style = self.defs[self.active_study].study.as_ref().map(study_style);
+        let rail_accent = active_style
+            .map(|style| style.accent)
+            .or_else(|| {
+                self.defs[self.active_study]
+                    .extra
+                    .map(|extra| extra.accent())
+            })
+            .unwrap_or(ACCENT);
         let toggles = self.chart.overlay_toggles;
         let overlays = OverlayLayer::ALL.iter().enumerate().fold(
             div().flex().flex_col().gap_1(),
@@ -493,8 +547,8 @@ impl BajangApp {
                         .text_sm()
                         .border_1()
                         .when(enabled, |el| {
-                            el.bg(active_style.badge_bg)
-                                .border_color(active_style.box_border)
+                            el.bg(active_style.map(|s| s.badge_bg).unwrap_or(ROW_ALT))
+                                .border_color(active_style.map(|s| s.box_border).unwrap_or(BORDER))
                                 .text_color(TEXT)
                         })
                         .when(!enabled, |el| {
@@ -506,7 +560,7 @@ impl BajangApp {
                             div()
                                 .size(px(6.))
                                 .rounded_full()
-                                .when(enabled, |el| el.bg(active_style.accent))
+                                .when(enabled, |el| el.bg(rail_accent))
                                 .when(!enabled, |el| el.bg(BORDER)),
                         )
                         .child(layer.label())
@@ -514,6 +568,60 @@ impl BajangApp {
                 )
             },
         );
+        // Slice 8b: IB-specific toggle chips (Quadrants / 1.0x Ext), only
+        // meaningful while a session (IB) study is selected.
+        let ib_extras = self.defs[self.active_study].study.is_some().then(|| {
+            let chip_specs = [("Quadrants", toggles.quadrants), ("1.0x Ext", toggles.ext_1x)];
+            chip_specs.into_iter().enumerate().fold(
+                div().flex().flex_row().gap_1(),
+                |row, (i, (label, enabled))| {
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                        if i == 0 {
+                            this.chart.overlay_toggles.quadrants =
+                                !this.chart.overlay_toggles.quadrants;
+                        } else {
+                            this.chart.overlay_toggles.ext_1x =
+                                !this.chart.overlay_toggles.ext_1x;
+                        }
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("ib-extra-toggle-{i}"))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_xs()
+                            .border_1()
+                            .when(enabled, |el| {
+                                el.bg(CARD)
+                                    .border_color(rail_accent)
+                                    .text_color(TEXT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!enabled, |el| {
+                                el.bg(ROW_ALT)
+                                    .border_color(BORDER)
+                                    .text_color(MUTED)
+                            })
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .when(enabled, |el| el.bg(rail_accent))
+                                    .when(!enabled, |el| el.bg(BORDER)),
+                            )
+                            .child(label)
+                            .on_click(listener),
+                    )
+                },
+            )
+        });
         let ib_bars = clamp_ib_bars(self.chart.ib_bars);
         let at_min = ib_bars <= MIN_IB_BARS;
         let at_max = ib_bars >= MAX_IB_BARS;
@@ -569,7 +677,7 @@ impl BajangApp {
                     .text_color(if ib_bars == DEFAULT_IB_BARS {
                         MUTED
                     } else {
-                        active_style.accent
+                        rail_accent
                     })
                     .child(format!("IB{ib_bars} ({}m)", ib_bars * 5))
                     .on_click(ib_reset),
@@ -621,6 +729,7 @@ impl BajangApp {
                     .child("Active overlays"),
             )
             .child(overlays)
+            .when_some(ib_extras, |el, chips| el.child(chips))
     }
 
     /// Center workspace: view toggle plus either Study Data or Chart Preview.
@@ -672,7 +781,36 @@ impl BajangApp {
     }
 
     fn render_study_data(&mut self) -> Div {
-        let summary = &self.defs[self.active_study].summary;
+        let def = &self.defs[self.active_study];
+        let Some(summary) = def.summary.clone() else {
+            // Slice 8b chart-only studies have no session table.
+            let subtitle = def.extra.map(|e| e.subtitle()).unwrap_or("");
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child(def.label),
+                )
+                .child(div().text_sm().text_color(MUTED).child(subtitle))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(MUTED)
+                        .child("Chart-only study — overlays are drawn on the Chart view."),
+                );
+        };
         let kpis = div()
             .flex()
             .flex_row()
@@ -718,10 +856,17 @@ impl BajangApp {
     }
 
     fn render_chart(&mut self, cx: &mut Context<Self>) -> Div {
-        let active_study = &self.defs[self.active_study].study;
+        let def = &self.defs[self.active_study];
+        let active_study = def.study.as_ref().unwrap_or_else(|| {
+            self.defs
+                .iter()
+                .find_map(|d| d.study.as_ref())
+                .expect("at least one session study is always defined")
+        });
         render_chart_panel(
             &self.chart,
             active_study,
+            def.extra,
             cx,
             |this, idx, cx| {
                 if this.chart.symbol_index != idx {
@@ -845,7 +990,11 @@ impl BajangApp {
 
     fn render_session_table(&self) -> Div {
         let def = &self.defs[self.active_study];
-        let digits = def.study.price_digits as usize;
+        let study = def
+            .study
+            .as_ref()
+            .expect("session table is only rendered for session studies");
+        let digits = study.price_digits as usize;
         let price = |value: Option<f64>| match value {
             Some(value) => format!("{:.*}", digits, value),
             None => "—".to_string(),
@@ -878,7 +1027,7 @@ impl BajangApp {
             .child(header_cell("Post Low", None, Some(TextAlign::Right)))
             .child(header_cell("Outcome", Some(px(120.)), None))
             .child(header_cell("½-IB", Some(px(48.)), Some(TextAlign::Center)));
-        let rows = def.study.sessions.iter().enumerate().map(|(index, row)| {
+        let rows = study.sessions.iter().enumerate().map(|(index, row)| {
             let (label, fg, bg) = outcome_meta(&row.outcome);
             let ext = match row.reached_half_ib_ext {
                 Some(true) => "yes",
