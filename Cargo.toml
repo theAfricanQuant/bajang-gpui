@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/bajang-core", "crates/bajang-ui"]
+members = ["crates/bajang-core", "crates/bajang-ui", "crates/bajang-data"]
 resolver = "2"
 
 [patch.crates-io]
