@@ -1,6 +1,8 @@
 //! bajang-core: domain logic ported from bajang-replay (see SPEC.md).
 
+pub mod gap_fill;
 pub mod indicators;
+pub mod levels;
 pub mod studies;
 pub mod storage;
 pub mod validation;
