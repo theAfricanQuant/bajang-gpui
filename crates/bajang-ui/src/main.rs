@@ -1,6 +1,8 @@
+mod theme;
+
 use bajang_core::studies::{
-    august_london_study, august_new_york_study, compute_study_summary, june_study, Outcome,
-    Study, StudySummary,
+    august_london_study, august_new_york_study, compute_study_summary, june_study, Study,
+    StudySummary,
 };
 use bajang_core::storage::{
     merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
@@ -13,45 +15,7 @@ use gpui::*;
 use gpui_platform::application;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-// ---------------------------------------------------------------- theme ---
-
-const fn c(hex: u32) -> Rgba {
-    let [_, r, g, b] = hex.to_be_bytes();
-    Rgba {
-        r: r as f32 / 255.0,
-        g: g as f32 / 255.0,
-        b: b as f32 / 255.0,
-        a: 1.0,
-    }
-}
-
-const BG: Rgba = c(0x101018);
-const CARD: Rgba = c(0x171b24);
-const BORDER: Rgba = c(0x262c3a);
-const ROW_ALT: Rgba = c(0x141821);
-const TEXT: Rgba = c(0xe7eaf2);
-const MUTED: Rgba = c(0x8b93a7);
-const ACCENT: Rgba = c(0x6c8cff);
-const ACCENT_DARK: Rgba = c(0x0b0e14);
-const UP_FG: Rgba = c(0x4ade80);
-const UP_BG: Rgba = c(0x14351f);
-const DOWN_FG: Rgba = c(0xf87171);
-const DOWN_BG: Rgba = c(0x3a1620);
-const WARN_FG: Rgba = c(0xfbbf24);
-const WARN_BG: Rgba = c(0x3a2c14);
-const NEUTRAL_FG: Rgba = c(0x94a3b8);
-const NEUTRAL_BG: Rgba = c(0x232936);
-
-fn outcome_meta(outcome: &Outcome) -> (&'static str, Rgba, Rgba) {
-    match outcome {
-        Outcome::SingleUp => ("Single Up", UP_FG, UP_BG),
-        Outcome::SingleDown => ("Single Down", DOWN_FG, DOWN_BG),
-        Outcome::DoubleBreak => ("Double Break", WARN_FG, WARN_BG),
-        Outcome::NoBreak => ("No Break", NEUTRAL_FG, NEUTRAL_BG),
-        Outcome::Excluded => ("Excluded", MUTED, ROW_ALT),
-    }
-}
+use theme::*;
 
 // ---------------------------------------------------------------- study ---
 
@@ -73,6 +37,9 @@ fn build_study_defs() -> Vec<StudyDef> {
         make("June (Illustrative)", june_study()),
     ]
 }
+
+/// Built-in overlay indicators drawn for each study (Slice 3 shell).
+const STUDY_OVERLAYS: [&str; 3] = ["IB High/Low", "0.5x Ext", "Session Box"];
 
 // ----------------------------------------------------------- persistence ---
 
@@ -131,9 +98,9 @@ fn utc_now_rfc3339() -> String {
 // ------------------------------------------------------------------- app ---
 
 #[derive(Clone, Copy, PartialEq)]
-enum Tab {
-    Study,
-    Journal,
+enum CenterView {
+    StudyData,
+    ChartPreview,
 }
 
 #[derive(Clone)]
@@ -145,9 +112,10 @@ enum Status {
 const R_PRESETS: [f64; 6] = [-1.0, -0.5, 0.5, 1.0, 1.5, 2.0];
 
 struct BajangApp {
-    tab: Tab,
     defs: Vec<StudyDef>,
     active_study: usize,
+    center_view: CenterView,
+    journal_open: bool,
     entries: Vec<JournalEntry>,
     stats: JournalStats,
     selected_r: Option<f64>,
@@ -188,9 +156,10 @@ impl BajangApp {
         entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         let stats = compute_journal_stats(&entries);
         Self {
-            tab: Tab::Study,
             defs: build_study_defs(),
             active_study: 0,
+            center_view: CenterView::StudyData,
+            journal_open: true,
             entries,
             stats,
             selected_r: None,
@@ -286,11 +255,186 @@ impl BajangApp {
 
     // ------------------------------------------------------------- render ---
 
-    fn render_header(&mut self, cx: &mut Context<Self>) -> Div {
-        let tab = |app: &mut Self, id: &'static str, label: &'static str, tab: Tab, cx: &mut Context<Self>| {
-            let active = app.tab == tab;
+    /// Top bar: brand, active symbol/timeframe pill, journal drawer toggle,
+    /// and a status badge (saved count or storage error).
+    fn render_top_bar(&mut self, cx: &mut Context<Self>) -> Div {
+        let def = &self.defs[self.active_study];
+        let pill = format!("{} · 5m", def.study.instrument);
+        let drawer_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            this.journal_open = !this.journal_open;
+            cx.notify();
+        });
+        let badge = if !self.storage_ready {
+            div()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .bg(DOWN_BG)
+                .text_color(DOWN_FG)
+                .child("Storage error")
+        } else {
+            div()
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .bg(NEUTRAL_BG)
+                .text_color(NEUTRAL_FG)
+                .child(format!("{} saved", self.entries.len()))
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .bg(CARD)
+            .border_b_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Bajang"),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .text_color(TEXT)
+                    .child(pill),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("journal-drawer-toggle")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(self.journal_open, |el| {
+                        el.bg(ACCENT).text_color(ACCENT_DARK)
+                    })
+                    .when(!self.journal_open, |el| {
+                        el.bg(ROW_ALT).border_1().border_color(BORDER).text_color(MUTED)
+                    })
+                    .child(if self.journal_open {
+                        "Hide Journal"
+                    } else {
+                        "Show Journal"
+                    })
+                    .on_click(drawer_listener),
+            )
+            .child(badge)
+    }
+
+    /// Left study rail: clickable study list + active overlays.
+    fn render_study_rail(&mut self, cx: &mut Context<Self>) -> Div {
+        let items = self.defs.iter().enumerate().fold(
+            div().flex().flex_col().gap_1(),
+            |col, (index, def)| {
+                let active = index == self.active_study;
+                let title = def.label;
+                let instrument = def.study.instrument.clone();
+                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.active_study = index;
+                    this.status = None;
+                    cx.notify();
+                });
+                col.child(
+                    div()
+                        .id(format!("rail-study-{index}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .when(active, |el| el.bg(CARD).border_l_2().border_color(ACCENT))
+                        .when(!active, |el| el.text_color(MUTED).hover(|el| el.bg(ROW_ALT)))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .when(active, |el| el.bg(ACCENT))
+                                .when(!active, |el| el.bg(BORDER)),
+                        )
+                        .child(
+                            div().flex().flex_col().child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .when(active, |el| el.text_color(TEXT))
+                                    .child(title),
+                            ).child(
+                                div().text_sm().text_color(MUTED).child(instrument),
+                            ),
+                        )
+                        .on_click(listener),
+                )
+            },
+        );
+        let overlays = STUDY_OVERLAYS.iter().fold(div().flex().flex_col().gap_1(), |col, name| {
+            col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(MUTED)
+                    .child(div().size(px(5.)).rounded_full().bg(ACCENT))
+                    .child(*name),
+            )
+        });
+        div()
+            .w(px(210.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_3()
+            .bg(BG)
+            .border_r_1()
+            .border_color(BORDER)
+            .overflow_hidden()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(MUTED)
+                    .child("Studies"),
+            )
+            .child(items)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(MUTED)
+                    .child("Active overlays"),
+            )
+            .child(overlays)
+    }
+
+    /// Center workspace: view toggle plus either Study Data or Chart Preview.
+    fn render_center(&mut self, cx: &mut Context<Self>) -> Div {
+        let toggle = |app: &mut Self, id: &'static str, label: &'static str, view: CenterView, cx: &mut Context<Self>| {
+            let active = app.center_view == view;
             let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.tab = tab;
+                this.center_view = view;
                 this.status = None;
                 cx.notify();
             });
@@ -307,61 +451,33 @@ impl BajangApp {
                 .child(label)
                 .on_click(listener)
         };
-        div()
+        let toggle_bar = div()
             .flex()
             .flex_row()
-            .items_center()
-            .justify_between()
-            .px_4()
-            .py_3()
+            .gap_2()
+            .p_1()
+            .rounded_lg()
             .bg(CARD)
-            .border_b_1()
+            .border_1()
             .border_color(BORDER)
-            .child(
-                div()
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Bajang"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(tab(self, "tab-study", "Study Example", Tab::Study, cx))
-                    .child(tab(self, "tab-journal", "Practice Journal", Tab::Journal, cx)),
-            )
+            .child(toggle(self, "view-study-data", "Study Data", CenterView::StudyData, cx))
+            .child(toggle(self, "view-chart-preview", "Chart Preview", CenterView::ChartPreview, cx));
+        let body = match self.center_view {
+            CenterView::StudyData => self.render_study_data(),
+            CenterView::ChartPreview => self.render_chart_preview(),
+        };
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .overflow_hidden()
+            .child(toggle_bar)
+            .child(body)
     }
 
-    fn render_study(&mut self, cx: &mut Context<Self>) -> Div {
-        let buttons = self.defs.iter().enumerate().fold(
-            div().flex().flex_row().gap_2(),
-            |row, (index, def)| {
-                let active = index == self.active_study;
-                let label = def.label;
-                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                    this.active_study = index;
-                    this.status = None;
-                    cx.notify();
-                });
-                row.child(
-                    div()
-                        .id(format!("study-btn-{index}"))
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_sm()
-                        .font_weight(FontWeight::MEDIUM)
-                        .when(active, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
-                        .when(!active, |el| {
-                            el.bg(CARD).border_1().border_color(BORDER).text_color(MUTED)
-                        })
-                        .child(label)
-                        .on_click(listener),
-                )
-            },
-        );
+    fn render_study_data(&mut self) -> Div {
         let summary = &self.defs[self.active_study].summary;
         let kpis = div()
             .flex()
@@ -402,11 +518,84 @@ impl BajangApp {
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
             .overflow_hidden()
-            .child(buttons)
             .child(kpis)
             .child(self.render_session_table())
+    }
+
+    fn render_chart_preview(&self) -> Div {
+        let def = &self.defs[self.active_study];
+        let summary = &def.summary;
+        let overlays = STUDY_OVERLAYS.iter().fold(div().flex().flex_col().gap_2(), |col, name| {
+            col.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(TEXT)
+                    .child(div().size(px(6.)).rounded_full().bg(ACCENT))
+                    .child(*name),
+            )
+        });
+        let content = [
+            div()
+                .text_lg()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(format!("{} · {} — Chart Preview", def.study.instrument, def.label))
+                .into_any_element(),
+            div()
+                .p_4()
+                .rounded_lg()
+                .bg(ROW_ALT)
+                .border_1()
+                .border_color(BORDER)
+                .text_color(MUTED)
+                .text_sm()
+                .child("Native GPU candlestick chart arriving in Slice 5.")
+                .into_any_element(),
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(MUTED)
+                .child("Overlay summary for this study")
+                .into_any_element(),
+            overlays.into_any_element(),
+            div()
+                .text_sm()
+                .text_color(MUTED)
+                .child(format!(
+                    "{} counted sessions · {}% single up · {}% single down · {}% double break · {}% half-IB extension",
+                    summary.eligible_count,
+                    summary.single_up_pct,
+                    summary.single_down_pct,
+                    summary.double_break_pct,
+                    summary.half_ib_ext_pct
+                ))
+                .into_any_element(),
+        ];
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_6()
+            .rounded_lg()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("chart-preview")
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .overflow_y_scroll()
+                    .children(content),
+            )
     }
 
     fn render_session_table(&self) -> Div {
@@ -497,7 +686,8 @@ impl BajangApp {
             )
     }
 
-    fn render_journal(&mut self, cx: &mut Context<Self>) -> Div {
+    /// Right collapsible Practice Journal drawer (~320px when open).
+    fn render_journal_drawer(&mut self, cx: &mut Context<Self>) -> Div {
         let stats = div()
             .flex()
             .flex_row()
@@ -518,32 +708,36 @@ impl BajangApp {
                     "—".to_string()
                 },
                 Some(format!("Net {}", self.stats.net_r_display)),
-            ))
-            .child(kpi_card(
-                "Adherence",
-                format!("{}%", self.stats.adherence_pct),
-                Some("Followed rules".into()),
             ));
+        let banner = self.status.clone().map(|status| match status {
+            Status::Ok(message) => status_banner(UP_BG, UP_FG, message),
+            Status::Err(message) => status_banner(DOWN_BG, DOWN_FG, message),
+        });
         div()
-            .flex_1()
+            .w(px(320.))
             .flex()
             .flex_col()
             .gap_3()
-            .p_4()
+            .p_3()
+            .bg(BG)
+            .border_l_1()
+            .border_color(BORDER)
             .overflow_hidden()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(MUTED)
+                    .child("Practice Journal"),
+            )
             .child(stats)
             .child(self.render_log_form(cx))
-            .when_some(self.status.clone(), |el, status| {
-                el.child(match status {
-                    Status::Ok(message) => status_banner(UP_BG, UP_FG, message),
-                    Status::Err(message) => status_banner(DOWN_BG, DOWN_FG, message),
-                })
-            })
+            .when_some(banner, |el, banner| el.child(banner))
             .child(self.render_entries_list())
     }
 
     fn render_log_form(&mut self, cx: &mut Context<Self>) -> Div {
-        let r_buttons = R_PRESETS.iter().fold(div().flex().flex_row().gap_2(), |row, &r| {
+        let r_buttons = R_PRESETS.iter().fold(div().flex().flex_row().gap_2().flex_wrap(), |row, &r| {
             let selected = self.selected_r == Some(r);
             let label = format_r(r);
             let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
@@ -618,8 +812,8 @@ impl BajangApp {
         div()
             .flex()
             .flex_col()
-            .gap_3()
-            .p_4()
+            .gap_2()
+            .p_3()
             .rounded_lg()
             .bg(CARD)
             .border_1()
@@ -732,41 +926,6 @@ impl BajangApp {
     }
 }
 
-fn kpi_card(label: &str, value: String, sub: Option<String>) -> Div {
-    let mut card = div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_3()
-        .rounded_lg()
-        .bg(CARD)
-        .border_1()
-        .border_color(BORDER)
-        .child(div().text_sm().text_color(MUTED).child(label.to_string()))
-        .child(
-            div()
-                .text_xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(value),
-        );
-    if let Some(sub) = sub {
-        card = card.child(div().text_sm().text_color(MUTED).child(sub));
-    }
-    card
-}
-
-fn status_banner(bg: Rgba, fg: Rgba, message: String) -> Div {
-    div()
-        .px_3()
-        .py_2()
-        .rounded_md()
-        .text_sm()
-        .bg(bg)
-        .text_color(fg)
-        .child(message)
-}
-
 impl Render for BajangApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -775,21 +934,29 @@ impl Render for BajangApp {
             .flex_col()
             .bg(BG)
             .text_color(TEXT)
-            .child(self.render_header(cx))
-            .child(match self.tab {
-                Tab::Study => self.render_study(cx),
-                Tab::Journal => self.render_journal(cx),
-            })
+            .child(self.render_top_bar(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(self.render_study_rail(cx))
+                    .child(self.render_center(cx))
+                    .when(self.journal_open, |el| {
+                        el.child(self.render_journal_drawer(cx))
+                    }),
+            )
     }
 }
 
 fn main() {
     application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1024.0), px(720.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.0), px(760.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(640.0), px(480.0))),
+                window_min_size: Some(size(px(720.0), px(500.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from(bajang_core::app_name())),
                     appears_transparent: false,
