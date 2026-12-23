@@ -159,10 +159,14 @@ impl BajangApp {
         entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         let stats = compute_journal_stats(&entries);
         let defs = build_study_defs();
-        let chart = ChartState::new(&defs[0].study);
+        let default_study = defs
+            .iter()
+            .position(|d| d.study.study_key.contains("ny-open"))
+            .unwrap_or(0);
+        let chart = ChartState::new(&defs[default_study].study);
         let mut app = Self {
             defs,
-            active_study: 0,
+            active_study: default_study,
             center_view: CenterView::Chart,
             journal_open: true,
             entries,
@@ -476,10 +480,31 @@ impl BajangApp {
             .overflow_hidden()
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(MUTED)
-                    .child("Studies"),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(MUTED)
+                            .child("Studies"),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .bg(ROW_ALT)
+                            .border_1()
+                            .border_color(BORDER)
+                            .text_color(MUTED)
+                            .child("IB12 (60m)"),
+                    ),
             )
             .child(items)
             .child(
