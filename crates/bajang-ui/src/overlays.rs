@@ -131,15 +131,87 @@ pub fn study_style(study: &Study) -> StudyOverlayStyle {
     }
 }
 
-/// UTC session start minute-of-day on 5m bars for empirical studies.
-/// Returns `None` for illustrative studies (which use fixture `SessionRow`s).
-pub fn study_session_start_utc_minutes(study: &Study) -> Option<i64> {
-    if study.provenance_kind == "illustrative" {
-        None
-    } else if study.study_key.contains("ny-open") {
-        Some(13 * 60 + 30) // 13:30 UTC
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+/// Returns the UTC day index of the `n`-th Sunday (1-indexed) in `(year, month)`.
+fn nth_sunday_day(year: i64, month: u32, n: i64) -> i64 {
+    let first = days_from_civil(year, month, 1);
+    // 1970-01-01 (day 0) was Thursday (4); Sunday is 0.
+    let weekday = (first + 4).rem_euclid(7);
+    let first_sunday = first + (7 - weekday) % 7;
+    first_sunday + (n - 1) * 7
+}
+
+/// Returns the UTC day index of the last Sunday in `(year, month)`.
+fn last_sunday_day(year: i64, month: u32) -> i64 {
+    let next_first = if month == 12 {
+        days_from_civil(year + 1, 1, 1)
     } else {
-        Some(8 * 60) // 08:00 UTC
+        days_from_civil(year, month + 1, 1)
+    };
+    let last_day = next_first - 1;
+    let weekday = (last_day + 4).rem_euclid(7);
+    last_day - weekday
+}
+
+/// Returns true if `ts_utc` falls inside US DST (EDT, UTC-4):
+/// 2nd Sunday in March 07:00 UTC through 1st Sunday in November 06:00 UTC.
+fn is_us_dst(year: i64, ts_utc: i64) -> bool {
+    let start = nth_sunday_day(year, 3, 2) * 86_400 + 7 * 3_600;
+    let end = nth_sunday_day(year, 11, 1) * 86_400 + 6 * 3_600;
+    ts_utc >= start && ts_utc < end
+}
+
+/// Returns true if `ts_utc` falls inside UK DST (BST, UTC+1):
+/// last Sunday in March 01:00 UTC through last Sunday in October 01:00 UTC.
+fn is_uk_dst(year: i64, ts_utc: i64) -> bool {
+    let start = last_sunday_day(year, 3) * 86_400 + 1 * 3_600;
+    let end = last_sunday_day(year, 10) * 86_400 + 1 * 3_600;
+    ts_utc >= start && ts_utc < end
+}
+
+/// DST-aware UTC session start minute-of-day on 5m bars for empirical studies
+/// on the given UTC day index.
+///
+/// - **New York Open (`09:30 America/New_York`):** 13:30 UTC (EDT) / 14:30 UTC (EST).
+/// - **London Open (`08:00 Europe/London`):** 07:00 UTC (BST) / 08:00 UTC (GMT).
+/// - Returns `None` for illustrative studies (which use fixture `SessionRow`s).
+pub fn study_session_start_utc_minutes(study: &Study, utc_day: i64) -> Option<i64> {
+    if study.provenance_kind == "illustrative" {
+        return None;
+    }
+    let (year, _, _) = civil_from_days(utc_day);
+    if study.study_key.contains("ny-open") {
+        let ts_edt_open = utc_day * 86_400 + (13 * 60 + 30) * 60;
+        if is_us_dst(year, ts_edt_open) {
+            Some(13 * 60 + 30) // 13:30 UTC (EDT / UTC-4)
+        } else {
+            Some(14 * 60 + 30) // 14:30 UTC (EST / UTC-5)
+        }
+    } else {
+        let ts_bst_open = utc_day * 86_400 + (7 * 60) * 60;
+        if is_uk_dst(year, ts_bst_open) {
+            Some(7 * 60) // 07:00 UTC (BST / UTC+1)
+        } else {
+            Some(8 * 60) // 08:00 UTC (GMT / UTC+0)
+        }
+    }
+}
+
+fn study_session_local_label(study: &Study) -> &'static str {
+    if study.study_key.contains("ny-open") {
+        "09:30 ET"
+    } else {
+        "08:00 UK"
     }
 }
 
@@ -368,11 +440,9 @@ pub fn compute_overlays(
     }
 
     let style = study_style(study);
-    let Some(start_min) = study_session_start_utc_minutes(study) else {
+    if study.provenance_kind == "illustrative" {
         return compute_fixture_overlays(study, bars, true);
-    };
-    let hh = start_min / 60;
-    let mm = start_min % 60;
+    }
 
     // Partition bars by UTC day index.
     let mut day_runs: Vec<(i64, usize, usize)> = Vec::new();
@@ -387,11 +457,18 @@ pub fn compute_overlays(
         day_runs.push((day, start, i));
     }
 
+    let latest_day = day_runs.last().map(|d| d.0).unwrap_or(0);
+    let local_label = study_session_local_label(study);
+    let latest_start_min = study_session_start_utc_minutes(study, latest_day);
+
     let mut overlays = Vec::new();
     let mut saw_partial_session = false;
 
     for (day, run_start, run_end) in day_runs {
-        // Locate the first bar at or after the study's UTC session start minute.
+        let Some(start_min) = study_session_start_utc_minutes(study, day) else {
+            continue;
+        };
+        // Locate the first bar at the study's DST-aware UTC session start minute.
         let mut session_start = None;
         for idx in run_start..run_end {
             let secs = bars[idx].timestamp.rem_euclid(86_400);
@@ -474,10 +551,19 @@ pub fn compute_overlays(
     }
 
     let status_chip = if overlays.is_empty() {
+        let utc_suffix = latest_start_min
+            .map(|m| format!(" ({:02}:{:02} UTC)", m / 60, m % 60))
+            .unwrap_or_default();
         if saw_partial_session {
-            Some(format!("{} {hh:02}:{mm:02} UTC has <12 IB bars", style.short_name))
+            Some(format!(
+                "{} {local_label}{utc_suffix} has <12 IB bars",
+                style.short_name
+            ))
         } else {
-            Some(format!("No {} {hh:02}:{mm:02} UTC session in bars", style.short_name))
+            Some(format!(
+                "No {} {local_label}{utc_suffix} session in bars",
+                style.short_name
+            ))
         }
     } else {
         None
@@ -829,9 +915,10 @@ mod tests {
     #[::core::prelude::v1::test]
     fn overlay_levels_match_measure_ib12_exactly() {
         let study = august_london_study();
+        // 2026-08-03 is BST (UK DST): London 08:00 UK == 07:00 UTC
         let bars = build_session_bars(
             0,
-            8,
+            7,
             0,
             3618.20,
             3609.40,
@@ -865,8 +952,8 @@ mod tests {
 
     #[::core::prelude::v1::test]
     fn london_and_new_york_select_distinct_utc_windows() {
-        let mut bars = build_session_bars(0, 8, 0, 3610.0, 3600.0, &[(3612.0, 3602.0)]);
-        // Gap bars between London and NY are not needed; NY starts at 13:30 UTC.
+        // 2026-08-03 is summer DST: London 07:00 UTC (BST), New York 13:30 UTC (EDT).
+        let mut bars = build_session_bars(0, 7, 0, 3610.0, 3600.0, &[(3612.0, 3602.0)]);
         bars.extend(build_session_bars(
             0,
             13,
@@ -896,10 +983,10 @@ mod tests {
     fn break_markers_detect_all_four_outcomes() {
         let study = august_london_study();
 
-        // SingleUp
+        // SingleUp (2026-08-03 is BST -> London 07:00 UTC)
         let up_bars = build_session_bars(
             0,
-            8,
+            7,
             0,
             100.0,
             90.0,
@@ -913,7 +1000,7 @@ mod tests {
         // SingleDown
         let dn_bars = build_session_bars(
             0,
-            8,
+            7,
             0,
             100.0,
             90.0,
@@ -927,7 +1014,7 @@ mod tests {
         // DoubleBreak
         let db_bars = build_session_bars(
             0,
-            8,
+            7,
             0,
             100.0,
             90.0,
@@ -941,7 +1028,7 @@ mod tests {
         // NoBreak
         let nb_bars = build_session_bars(
             0,
-            8,
+            7,
             0,
             100.0,
             90.0,
@@ -964,20 +1051,20 @@ mod tests {
         assert!(empty.status_chip.is_some());
 
         // Short (< 12 bars)
-        let short_bars = build_session_bars(0, 8, 0, 100.0, 90.0, &[])[..7].to_vec();
+        let short_bars = build_session_bars(0, 7, 0, 100.0, 90.0, &[])[..7].to_vec();
         let short = compute_overlays(&london, Timeframe::M5, &short_bars, false);
         assert!(short.overlays.is_empty());
         assert!(short.status_chip.is_some());
 
         // Exact 12 bars (0 post-IB bars) must not overflow in measure_ib12
-        let exact12 = build_session_bars(0, 8, 0, 100.0, 90.0, &[]);
+        let exact12 = build_session_bars(0, 7, 0, 100.0, 90.0, &[]);
         assert_eq!(exact12.len(), IB_BARS);
         let ex_comp = compute_overlays(&london, Timeframe::M5, &exact12, false);
         assert_eq!(ex_comp.overlays.len(), 1);
         assert_eq!(ex_comp.overlays[0].outcome, Outcome::NoBreak);
 
         // Non-5m timeframe
-        let full = build_session_bars(0, 8, 0, 100.0, 90.0, &[(105.0, 95.0)]);
+        let full = build_session_bars(0, 7, 0, 100.0, 90.0, &[(105.0, 95.0)]);
         let h1 = compute_overlays(&london, Timeframe::H1, &full, false);
         assert!(h1.overlays.is_empty());
         assert_eq!(h1.status_chip.as_deref(), Some("IB12 overlays use 5m bars"));
@@ -987,5 +1074,44 @@ mod tests {
         assert!(june_comp.is_illustrative);
         assert_eq!(june_comp.status_chip.as_deref(), Some("Illustrative fixture"));
         assert!(!june_comp.overlays.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn dst_aware_session_open_winter_and_summer() {
+        let london = august_london_study();
+        let ny = august_new_york_study();
+
+        // Winter: 2026-12-22 (EST / GMT)
+        let dec_day = days_from_civil(2026, 12, 22);
+        assert_eq!(study_session_start_utc_minutes(&ny, dec_day), Some(14 * 60 + 30));
+        assert_eq!(study_session_start_utc_minutes(&london, dec_day), Some(8 * 60));
+
+        // Summer: 2026-07-15 (EDT / BST)
+        let jul_day = days_from_civil(2026, 7, 15);
+        assert_eq!(study_session_start_utc_minutes(&ny, jul_day), Some(13 * 60 + 30));
+        assert_eq!(study_session_start_utc_minutes(&london, jul_day), Some(7 * 60));
+
+        // Verify compute_overlays picks 14:30 UTC for New York in December 2026
+        let dec_base = dec_day * 86_400;
+        let mut dec_ny_bars = Vec::new();
+        for i in 0..(IB_BARS + 2) {
+            let ts = dec_base + (14 * 60 + 30) * 60 + (i as i64) * 300;
+            let h = if i == IB_BARS + 1 { 235.0 } else { 230.0 };
+            dec_ny_bars.push(make_bar(ts, 228.0, h, 225.0, 229.0));
+        }
+        let dec_comp = compute_overlays(&ny, Timeframe::M5, &dec_ny_bars, false);
+        assert_eq!(dec_comp.overlays.len(), 1);
+        assert_eq!(dec_comp.overlays[0].ib_start_idx, 0);
+        assert_eq!(dec_comp.overlays[0].ib_end_idx, IB_BARS);
+        assert_eq!(dec_comp.overlays[0].outcome, Outcome::SingleUp);
+
+        // Missing-session chip uses local ET label with resolved winter UTC time
+        let wrong_bars = vec![make_bar(dec_base + 10 * 3_600, 228.0, 230.0, 225.0, 229.0); IB_BARS];
+        let miss = compute_overlays(&ny, Timeframe::M5, &wrong_bars, false);
+        assert!(miss.overlays.is_empty());
+        assert_eq!(
+            miss.status_chip.as_deref(),
+            Some("No New York 09:30 ET (14:30 UTC) session in bars")
+        );
     }
 }
