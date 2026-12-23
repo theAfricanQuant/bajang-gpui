@@ -1,35 +1,795 @@
-use gpui::{
-    div, prelude::*, px, size, App, Bounds, Context, SharedString, TitlebarOptions, Window,
-    WindowBounds, WindowOptions,
+use bajang_core::studies::{
+    august_london_study, august_new_york_study, compute_study_summary, june_study, Outcome,
+    Study, StudySummary,
 };
+use bajang_core::storage::{
+    merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
+};
+use bajang_core::validation::{
+    compute_journal_stats, format_r, validate_practice_draft, JournalStats,
+};
+use gpui::prelude::*;
+use gpui::*;
 use gpui_platform::application;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-struct BajangApp;
+// ---------------------------------------------------------------- theme ---
+
+const fn c(hex: u32) -> Rgba {
+    let [_, r, g, b] = hex.to_be_bytes();
+    Rgba {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+const BG: Rgba = c(0x101018);
+const CARD: Rgba = c(0x171b24);
+const BORDER: Rgba = c(0x262c3a);
+const ROW_ALT: Rgba = c(0x141821);
+const TEXT: Rgba = c(0xe7eaf2);
+const MUTED: Rgba = c(0x8b93a7);
+const ACCENT: Rgba = c(0x6c8cff);
+const ACCENT_DARK: Rgba = c(0x0b0e14);
+const UP_FG: Rgba = c(0x4ade80);
+const UP_BG: Rgba = c(0x14351f);
+const DOWN_FG: Rgba = c(0xf87171);
+const DOWN_BG: Rgba = c(0x3a1620);
+const WARN_FG: Rgba = c(0xfbbf24);
+const WARN_BG: Rgba = c(0x3a2c14);
+const NEUTRAL_FG: Rgba = c(0x94a3b8);
+const NEUTRAL_BG: Rgba = c(0x232936);
+
+fn outcome_meta(outcome: &Outcome) -> (&'static str, Rgba, Rgba) {
+    match outcome {
+        Outcome::SingleUp => ("Single Up", UP_FG, UP_BG),
+        Outcome::SingleDown => ("Single Down", DOWN_FG, DOWN_BG),
+        Outcome::DoubleBreak => ("Double Break", WARN_FG, WARN_BG),
+        Outcome::NoBreak => ("No Break", NEUTRAL_FG, NEUTRAL_BG),
+        Outcome::Excluded => ("Excluded", MUTED, ROW_ALT),
+    }
+}
+
+// ---------------------------------------------------------------- study ---
+
+struct StudyDef {
+    label: &'static str,
+    study: Study,
+    summary: StudySummary,
+}
+
+fn build_study_defs() -> Vec<StudyDef> {
+    let make = |label: &'static str, study: Study| StudyDef {
+        summary: compute_study_summary(&study),
+        label,
+        study,
+    };
+    vec![
+        make("London Open", august_london_study()),
+        make("New York Open", august_new_york_study()),
+        make("June (Illustrative)", june_study()),
+    ]
+}
+
+// ----------------------------------------------------------- persistence ---
+
+/// Maps the store's internal key onto a single `journal.json` file.
+struct JournalFileBackend(FileBackend);
+
+impl StorageBackend for JournalFileBackend {
+    fn get(&self, _key: &str) -> Result<Option<String>, StorageError> {
+        self.0.get("journal")
+    }
+    fn set(&self, _key: &str, payload: &str) -> Result<(), StorageError> {
+        self.0.set("journal", payload)
+    }
+    fn remove(&self, _key: &str) -> Result<(), StorageError> {
+        self.0.remove("journal")
+    }
+}
+
+fn journal_store() -> Option<JournalStore> {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)?;
+    let root = home.join(".local").join("share").join("bajang");
+    Some(JournalStore::with_backend(Box::new(JournalFileBackend(
+        FileBackend::new(root),
+    ))))
+}
+
+fn utc_now_rfc3339() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (days, rem) = (secs / 86400, secs % 86400);
+    // Days-to-civil-date (Howard Hinnant's algorithm).
+    let z = days as i64 + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe as i64 + era * 400 + i64::from(month <= 2);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year,
+        month,
+        day,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+// ------------------------------------------------------------------- app ---
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Study,
+    Journal,
+}
+
+#[derive(Clone)]
+enum Status {
+    Ok(String),
+    Err(String),
+}
+
+const R_PRESETS: [f64; 6] = [-1.0, -0.5, 0.5, 1.0, 1.5, 2.0];
+
+struct BajangApp {
+    tab: Tab,
+    defs: Vec<StudyDef>,
+    active_study: usize,
+    entries: Vec<JournalEntry>,
+    stats: JournalStats,
+    selected_r: Option<f64>,
+    adherence: Option<bool>,
+    status: Option<Status>,
+    store: Option<JournalStore>,
+    storage_ready: bool,
+}
+
+impl BajangApp {
+    fn new() -> Self {
+        let mut storage_ready = false;
+        let (store, mut entries, status) = match journal_store() {
+            None => (
+                None,
+                Vec::new(),
+                Some(Status::Err(
+                    "Journal storage unavailable: HOME is missing or empty. Existing journal data was preserved; saving is disabled until HOME is set."
+                        .into(),
+                )),
+            ),
+            Some(store) => match store.load() {
+                Ok(entries) => {
+                    storage_ready = true;
+                    (Some(store), entries, None)
+                }
+                Err(err) => (
+                    Some(store),
+                    Vec::new(),
+                    Some(Status::Err(format!(
+                        "Journal load failed: {} ({}) — existing journal data was preserved; saving is disabled until the journal file is repaired.",
+                        err.message(),
+                        err.code()
+                    ))),
+                ),
+            },
+        };
+        entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        let stats = compute_journal_stats(&entries);
+        Self {
+            tab: Tab::Study,
+            defs: build_study_defs(),
+            active_study: 0,
+            entries,
+            stats,
+            selected_r: None,
+            adherence: None,
+            status,
+            store,
+            storage_ready,
+        }
+    }
+
+    fn save_entry(&mut self, cx: &mut Context<Self>) {
+        if !self.storage_ready {
+            self.status = Some(Status::Err(
+                "Storage unavailable — existing journal data was preserved and nothing was overwritten. Restore access to your journal file (check HOME / repair journal.json) before saving entries."
+                    .into(),
+            ));
+            cx.notify();
+            return;
+        }
+        let Some(r) = self.selected_r else {
+            self.status = Some(Status::Err("Pick an R preset before saving.".into()));
+            cx.notify();
+            return;
+        };
+        let Some(followed) = self.adherence else {
+            self.status = Some(Status::Err(
+                "Pick adherence: Followed Rules or Broke Rules.".into(),
+            ));
+            cx.notify();
+            return;
+        };
+        let r_input = format_r(r);
+        let adherence = if followed { "yes" } else { "no" };
+        let draft = match validate_practice_draft(&r_input, adherence, "") {
+            Ok(draft) => draft,
+            Err(errors) => {
+                let mut messages = Vec::new();
+                if let Some(message) = errors.r_input {
+                    messages.push(message);
+                }
+                if let Some(message) = errors.adherence {
+                    messages.push(message);
+                }
+                if let Some(message) = errors.note {
+                    messages.push(message);
+                }
+                self.status = Some(Status::Err(messages.join(" ")));
+                cx.notify();
+                return;
+            }
+        };
+        let def = &self.defs[self.active_study];
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let entry = JournalEntry {
+            id: format!("bajang-{}", now),
+            study_key: def.study.study_key.clone(),
+            study_label: def.label.to_string(),
+            r_value: draft.r_value,
+            r_display: draft.r_display.clone(),
+            followed_rule: draft.followed_rule,
+            note: draft.note,
+            created_at: utc_now_rfc3339(),
+        };
+        let r_display = entry.r_display.clone();
+        let merged = merge_journal_entry(&self.entries, entry);
+        let store = self
+            .store
+            .as_ref()
+            .expect("storage_ready implies a store is present");
+        match store.save(&merged) {
+            Ok(()) => {
+                self.entries = merged;
+                self.stats = compute_journal_stats(&self.entries);
+                self.status = Some(Status::Ok(format!(
+                    "Entry saved ({}) — journal now has {} entries.",
+                    r_display,
+                    self.entries.len()
+                )));
+            }
+            Err(err) => {
+                self.status = Some(Status::Err(format!(
+                    "Save failed: {} ({})",
+                    err.message(),
+                    err.code()
+                )));
+            }
+        }
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------- render ---
+
+    fn render_header(&mut self, cx: &mut Context<Self>) -> Div {
+        let tab = |app: &mut Self, id: &'static str, label: &'static str, tab: Tab, cx: &mut Context<Self>| {
+            let active = app.tab == tab;
+            let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.tab = tab;
+                this.status = None;
+                cx.notify();
+            });
+            div()
+                .id(id)
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .when(active, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                .when(!active, |el| el.text_color(MUTED))
+                .child(label)
+                .on_click(listener)
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_4()
+            .py_3()
+            .bg(CARD)
+            .border_b_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .child("Bajang"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(tab(self, "tab-study", "Study Example", Tab::Study, cx))
+                    .child(tab(self, "tab-journal", "Practice Journal", Tab::Journal, cx)),
+            )
+    }
+
+    fn render_study(&mut self, cx: &mut Context<Self>) -> Div {
+        let buttons = self.defs.iter().enumerate().fold(
+            div().flex().flex_row().gap_2(),
+            |row, (index, def)| {
+                let active = index == self.active_study;
+                let label = def.label;
+                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.active_study = index;
+                    this.status = None;
+                    cx.notify();
+                });
+                row.child(
+                    div()
+                        .id(format!("study-btn-{index}"))
+                        .px_3()
+                        .py_2()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .when(active, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                        .when(!active, |el| {
+                            el.bg(CARD).border_1().border_color(BORDER).text_color(MUTED)
+                        })
+                        .child(label)
+                        .on_click(listener),
+                )
+            },
+        );
+        let summary = &self.defs[self.active_study].summary;
+        let kpis = div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .child(kpi_card(
+                "Counted Sessions",
+                summary.eligible_count.to_string(),
+                Some(format!("{} excluded", summary.excluded_count)),
+            ))
+            .child(kpi_card(
+                "Single Up",
+                summary.single_up_count.to_string(),
+                Some(format!("{}%", summary.single_up_pct)),
+            ))
+            .child(kpi_card(
+                "Single Down",
+                summary.single_down_count.to_string(),
+                Some(format!("{}%", summary.single_down_pct)),
+            ))
+            .child(kpi_card(
+                "Double Break",
+                summary.double_break_count.to_string(),
+                Some(format!("{}%", summary.double_break_pct)),
+            ))
+            .child(kpi_card(
+                "No Break",
+                summary.no_break_count.to_string(),
+                Some(format!("{}%", summary.no_break_pct)),
+            ))
+            .child(kpi_card(
+                "Half-IB Extension",
+                summary.half_ib_ext_count.to_string(),
+                Some(format!("{}%", summary.half_ib_ext_pct)),
+            ));
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .overflow_hidden()
+            .child(buttons)
+            .child(kpis)
+            .child(self.render_session_table())
+    }
+
+    fn render_session_table(&self) -> Div {
+        let def = &self.defs[self.active_study];
+        let digits = def.study.price_digits as usize;
+        let price = |value: Option<f64>| match value {
+            Some(value) => format!("{:.*}", digits, value),
+            None => "—".to_string(),
+        };
+        let header_cell = |text: &'static str, width: Option<Pixels>, align: Option<TextAlign>| {
+            let mut cell = div().text_sm().text_color(MUTED).font_weight(FontWeight::MEDIUM);
+            if let Some(width) = width {
+                cell = cell.w(width);
+            } else {
+                cell = cell.flex_1();
+            }
+            if let Some(align) = align {
+                cell = cell.when(align == TextAlign::Right, |el| el.text_right());
+                cell = cell.when(align == TextAlign::Center, |el| el.text_center());
+            }
+            cell.child(text)
+        };
+        let header = div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .border_b_1()
+            .border_color(BORDER)
+            .child(header_cell("Date", Some(px(96.)), None))
+            .child(header_cell("IB High", None, Some(TextAlign::Right)))
+            .child(header_cell("IB Low", None, Some(TextAlign::Right)))
+            .child(header_cell("Post High", None, Some(TextAlign::Right)))
+            .child(header_cell("Post Low", None, Some(TextAlign::Right)))
+            .child(header_cell("Outcome", Some(px(120.)), None))
+            .child(header_cell("½-IB", Some(px(48.)), Some(TextAlign::Center)));
+        let rows = def.study.sessions.iter().enumerate().map(|(index, row)| {
+            let (label, fg, bg) = outcome_meta(&row.outcome);
+            let ext = match row.reached_half_ib_ext {
+                Some(true) => "yes",
+                Some(false) => "no",
+                None => "—",
+            };
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .when(index % 2 == 1, |el| el.bg(ROW_ALT))
+                .child(div().w(px(96.)).text_sm().child(row.date.clone()))
+                .child(div().flex_1().text_right().text_sm().child(price(row.ib_high)))
+                .child(div().flex_1().text_right().text_sm().child(price(row.ib_low)))
+                .child(div().flex_1().text_right().text_sm().child(price(row.post_high)))
+                .child(div().flex_1().text_right().text_sm().child(price(row.post_low)))
+                .child(
+                    div().w(px(120.)).child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .text_sm()
+                            .bg(bg)
+                            .text_color(fg)
+                            .child(label),
+                    ),
+                )
+                .child(div().w(px(48.)).text_center().text_sm().text_color(MUTED).child(ext))
+        });
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .overflow_hidden()
+            .child(header)
+            .child(
+                div()
+                    .id("session-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .children(rows),
+            )
+    }
+
+    fn render_journal(&mut self, cx: &mut Context<Self>) -> Div {
+        let stats = div()
+            .flex()
+            .flex_row()
+            .gap_2()
+            .child(kpi_card(
+                "Entries",
+                self.stats.total.to_string(),
+                Some(format!(
+                    "{} followed · {} broke",
+                    self.stats.followed, self.stats.broke
+                )),
+            ))
+            .child(kpi_card(
+                "Avg R",
+                if self.stats.total > 0 {
+                    format_r(self.stats.net_r / self.stats.total as f64)
+                } else {
+                    "—".to_string()
+                },
+                Some(format!("Net {}", self.stats.net_r_display)),
+            ))
+            .child(kpi_card(
+                "Adherence",
+                format!("{}%", self.stats.adherence_pct),
+                Some("Followed rules".into()),
+            ));
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .overflow_hidden()
+            .child(stats)
+            .child(self.render_log_form(cx))
+            .when_some(self.status.clone(), |el, status| {
+                el.child(match status {
+                    Status::Ok(message) => status_banner(UP_BG, UP_FG, message),
+                    Status::Err(message) => status_banner(DOWN_BG, DOWN_FG, message),
+                })
+            })
+            .child(self.render_entries_list())
+    }
+
+    fn render_log_form(&mut self, cx: &mut Context<Self>) -> Div {
+        let r_buttons = R_PRESETS.iter().fold(div().flex().flex_row().gap_2(), |row, &r| {
+            let selected = self.selected_r == Some(r);
+            let label = format_r(r);
+            let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.selected_r = Some(r);
+                this.status = None;
+                cx.notify();
+            });
+            row.child(
+                div()
+                    .id(format!("r-preset-{}", r.to_bits()))
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                    .when(!selected, |el| {
+                        el.bg(ROW_ALT).border_1().border_color(BORDER).text_color(TEXT)
+                    })
+                    .child(label)
+                    .on_click(listener),
+            )
+        });
+        let adherence_buttons = [true, false].into_iter().fold(div().flex().flex_row().gap_2(), |row, followed| {
+            let selected = self.adherence == Some(followed);
+            let (label, id) = if followed {
+                ("Followed Rules", "adherence-yes")
+            } else {
+                ("Broke Rules", "adherence-no")
+            };
+            let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.adherence = Some(followed);
+                this.status = None;
+                cx.notify();
+            });
+            row.child(
+                div()
+                    .id(id)
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                    .when(!selected, |el| {
+                        el.bg(ROW_ALT).border_1().border_color(BORDER).text_color(TEXT)
+                    })
+                    .child(label)
+                    .on_click(listener),
+            )
+        });
+        let storage_ready = self.storage_ready;
+        let save_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            this.save_entry(cx);
+        });
+        let mut save_button = div()
+            .id("save-entry")
+            .px_4()
+            .py_2()
+            .rounded_md()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ACCENT_DARK)
+            .child("Save Entry");
+        if storage_ready {
+            save_button = save_button.bg(ACCENT).cursor_pointer().on_click(save_listener);
+        } else {
+            save_button = save_button.bg(NEUTRAL_BG).text_color(MUTED).opacity(0.5);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded_lg()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(MUTED)
+                    .child("Quick log — result in R"),
+            )
+            .child(r_buttons)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(MUTED)
+                    .child("Adherence"),
+            )
+            .child(adherence_buttons)
+            .child(save_button)
+    }
+
+    fn render_entries_list(&self) -> Div {
+        let rows = self.entries.iter().map(|entry| {
+            let r_color = if entry.r_value > 0.0 {
+                UP_FG
+            } else if entry.r_value < 0.0 {
+                DOWN_FG
+            } else {
+                MUTED
+            };
+            let (adherence_label, adherence_bg, adherence_fg) = if entry.followed_rule {
+                ("Followed", UP_BG, UP_FG)
+            } else {
+                ("Broke", DOWN_BG, DOWN_FG)
+            };
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(ROW_ALT)
+                .child(
+                    div().flex_1().flex().flex_col().gap_1().child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(entry.study_label.clone()),
+                    ).child(
+                        div().text_sm().text_color(MUTED).child(entry.created_at.clone()),
+                    ),
+                )
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(r_color)
+                        .child(entry.r_display.clone()),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .text_sm()
+                        .bg(adherence_bg)
+                        .text_color(adherence_fg)
+                        .child(adherence_label),
+                )
+                .when(!entry.note.is_empty(), |el| {
+                    el.child(div().text_sm().text_color(MUTED).child(entry.note.clone()))
+                })
+        });
+        let empty = div()
+            .p_4()
+            .text_sm()
+            .text_color(MUTED)
+            .child("No entries yet. Log your first practice session above.");
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .overflow_hidden()
+            .child(
+                div()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(MUTED)
+                    .child(format!("Saved entries ({})", self.entries.len())),
+            )
+            .child(
+                div()
+                    .id("entries-scroll")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .when(self.entries.is_empty(), |el| el.child(empty))
+                    .children(rows),
+            )
+    }
+}
+
+fn kpi_card(label: &str, value: String, sub: Option<String>) -> Div {
+    let mut card = div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_3()
+        .rounded_lg()
+        .bg(CARD)
+        .border_1()
+        .border_color(BORDER)
+        .child(div().text_sm().text_color(MUTED).child(label.to_string()))
+        .child(
+            div()
+                .text_xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(value),
+        );
+    if let Some(sub) = sub {
+        card = card.child(div().text_sm().text_color(MUTED).child(sub));
+    }
+    card
+}
+
+fn status_banner(bg: Rgba, fg: Rgba, message: String) -> Div {
+    div()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .text_sm()
+        .bg(bg)
+        .text_color(fg)
+        .child(message)
+}
 
 impl Render for BajangApp {
-    fn render(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
             .flex()
-            .items_center()
-            .justify_center()
-            .bg(gpui::rgb(0x101018))
-            .text_xl()
-            .child(div().text_color(gpui::white()).child(bajang_core::app_name()))
+            .flex_col()
+            .bg(BG)
+            .text_color(TEXT)
+            .child(self.render_header(cx))
+            .child(match self.tab {
+                Tab::Study => self.render_study(cx),
+                Tab::Journal => self.render_journal(cx),
+            })
     }
 }
 
 fn main() {
     application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(800.0), px(600.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1024.0), px(720.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(480.0), px(360.0))),
+                window_min_size: Some(size(px(640.0), px(480.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some(SharedString::from(bajang_core::app_name())),
                     appears_transparent: false,
@@ -40,7 +800,7 @@ fn main() {
                 app_id: Some("bajang".to_string()),
                 ..Default::default()
             },
-            |_window, cx| cx.new(|_| BajangApp),
+            |_window, cx| cx.new(|_| BajangApp::new()),
         )
         .detach();
         cx.activate(true);
