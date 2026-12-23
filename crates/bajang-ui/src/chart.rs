@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use bajang_core::indicators::{atr, ema, rsi, sma, vwap, OhlcvBar};
 use bajang_core::studies::{Outcome, Study};
 use bajang_data::{fetch_yahoo_bars, Bar, DataError, FileBarCache, Timeframe};
 use gpui::prelude::*;
@@ -90,6 +91,207 @@ const TIME_AXIS_HEIGHT: f32 = 22.0;
 const PAD_TOP: f32 = 10.0;
 const PAD_LEFT: f32 = 8.0;
 const VOL_HEIGHT_FRAC: f32 = 0.18;
+
+// ------------------------------------------------------------- indicators ---
+
+pub const IND_SMA_COLOR: Rgba = c(0xf59e0b); // Amber/gold
+pub const IND_EMA_COLOR: Rgba = c(0x38bdf8); // Cyan/blue
+pub const IND_VWAP_COLOR: Rgba = c(0xc084fc); // Purple/magenta
+pub const IND_ATR_COLOR: Rgba = c(0x2dd4bf); // Teal
+pub const IND_RSI_COLOR: Rgba = c(0xf472b6); // Rose/pink
+
+/// Live visibility toggles for optional technical indicators.
+/// All indicators default to `false` so study charts stay uncluttered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IndicatorToggles {
+    pub sma20: bool,
+    pub ema20: bool,
+    pub vwap: bool,
+    pub atr14: bool,
+    pub rsi14: bool,
+}
+
+impl IndicatorToggles {
+    pub fn active_count(&self) -> usize {
+        usize::from(self.sma20)
+            + usize::from(self.ema20)
+            + usize::from(self.vwap)
+            + usize::from(self.atr14)
+            + usize::from(self.rsi14)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndicatorKind {
+    Sma20,
+    Ema20,
+    Vwap,
+    Atr14,
+    Rsi14,
+}
+
+impl IndicatorKind {
+    pub const ALL: [IndicatorKind; 5] = [
+        IndicatorKind::Sma20,
+        IndicatorKind::Ema20,
+        IndicatorKind::Vwap,
+        IndicatorKind::Atr14,
+        IndicatorKind::Rsi14,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IndicatorKind::Sma20 => "SMA (20)",
+            IndicatorKind::Ema20 => "EMA (20)",
+            IndicatorKind::Vwap => "VWAP",
+            IndicatorKind::Atr14 => "ATR (14)",
+            IndicatorKind::Rsi14 => "RSI (14)",
+        }
+    }
+
+    pub fn color(self) -> Rgba {
+        match self {
+            IndicatorKind::Sma20 => IND_SMA_COLOR,
+            IndicatorKind::Ema20 => IND_EMA_COLOR,
+            IndicatorKind::Vwap => IND_VWAP_COLOR,
+            IndicatorKind::Atr14 => IND_ATR_COLOR,
+            IndicatorKind::Rsi14 => IND_RSI_COLOR,
+        }
+    }
+
+    pub fn is_enabled(self, toggles: &IndicatorToggles) -> bool {
+        match self {
+            IndicatorKind::Sma20 => toggles.sma20,
+            IndicatorKind::Ema20 => toggles.ema20,
+            IndicatorKind::Vwap => toggles.vwap,
+            IndicatorKind::Atr14 => toggles.atr14,
+            IndicatorKind::Rsi14 => toggles.rsi14,
+        }
+    }
+
+    pub fn toggle(self, toggles: &mut IndicatorToggles) {
+        match self {
+            IndicatorKind::Sma20 => toggles.sma20 = !toggles.sma20,
+            IndicatorKind::Ema20 => toggles.ema20 = !toggles.ema20,
+            IndicatorKind::Vwap => toggles.vwap = !toggles.vwap,
+            IndicatorKind::Atr14 => toggles.atr14 = !toggles.atr14,
+            IndicatorKind::Rsi14 => toggles.rsi14 = !toggles.rsi14,
+        }
+    }
+}
+
+/// Converts `bajang_data::Bar` slices into `bajang_core::indicators::OhlcvBar`.
+pub fn to_ohlcv_bars(bars: &[Bar]) -> Vec<OhlcvBar> {
+    bars.iter()
+        .map(|b| OhlcvBar {
+            timestamp: b.timestamp,
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+            volume: b.volume,
+        })
+        .collect()
+}
+
+/// Precomputed indicator series aligned 1:1 with `bars`.
+pub struct IndicatorSeries {
+    pub sma20: Option<Vec<Option<f64>>>,
+    pub ema20: Option<Vec<Option<f64>>>,
+    pub vwap: Option<Vec<Option<f64>>>,
+    pub atr14: Option<Vec<Option<f64>>>,
+    pub rsi14: Option<Vec<Option<f64>>>,
+}
+
+impl IndicatorSeries {
+    pub fn compute(bars: &[Bar], toggles: &IndicatorToggles) -> Self {
+        let need_closes = toggles.sma20 || toggles.ema20 || toggles.rsi14;
+        let need_ohlcv = toggles.vwap || toggles.atr14;
+        let closes: Vec<f64> = if need_closes {
+            bars.iter().map(|b| b.close).collect()
+        } else {
+            Vec::new()
+        };
+        let ohlcv: Vec<OhlcvBar> = if need_ohlcv {
+            to_ohlcv_bars(bars)
+        } else {
+            Vec::new()
+        };
+        Self {
+            sma20: toggles.sma20.then(|| sma(&closes, 20)),
+            ema20: toggles.ema20.then(|| ema(&closes, 20)),
+            vwap: toggles.vwap.then(|| vwap(&ohlcv)),
+            atr14: toggles.atr14.then(|| atr(&ohlcv, 14)),
+            rsi14: toggles.rsi14.then(|| rsi(&closes, 14)),
+        }
+    }
+}
+
+/// Paints a smooth line series on the canvas using `PathBuilder::stroke`,
+/// skipping `None` / non-finite gaps without panicking.
+fn paint_series_line(
+    window: &mut Window,
+    values: &[Option<f64>],
+    plot_left: f32,
+    slot_w: f32,
+    y_min: f32,
+    y_max: f32,
+    width: f32,
+    color: Rgba,
+    val_to_y: impl Fn(f64) -> f32,
+) {
+    let mut builder = PathBuilder::stroke(px(width));
+    let mut has_segments = false;
+    let mut in_run = false;
+
+    for (i, val) in values.iter().enumerate() {
+        match val {
+            Some(v) if v.is_finite() => {
+                let x = plot_left + (i as f32 + 0.5) * slot_w;
+                let y = val_to_y(*v).clamp(y_min, y_max);
+                let pt = point(px(x), px(y));
+                if !in_run {
+                    builder.move_to(pt);
+                    in_run = true;
+                } else {
+                    builder.line_to(pt);
+                    has_segments = true;
+                }
+            }
+            _ => {
+                in_run = false;
+            }
+        }
+    }
+
+    if has_segments {
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+/// Paints a horizontal dashed reference line inside `[x_start, x_end]`.
+fn paint_dashed_hline(
+    window: &mut Window,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    thickness: f32,
+    dash_w: f32,
+    gap_w: f32,
+    color: Rgba,
+) {
+    let mut x = x_start;
+    while x < x_end {
+        let seg_w = (x_end - x).min(dash_w);
+        window.paint_quad(fill(
+            Bounds::new(point(px(x), px(y)), size(px(seg_w), px(thickness))),
+            color,
+        ));
+        x += dash_w + gap_w;
+    }
+}
 
 // ------------------------------------------------------------------ cache ---
 
@@ -614,6 +816,8 @@ pub struct ChartState {
     pub plot_geo: Rc<Cell<Option<PlotGeometry>>>,
     pub fetch_gen: u64,
     pub overlay_toggles: OverlayToggles,
+    pub indicator_toggles: IndicatorToggles,
+    pub indicators_open: bool,
     pub ib_bars: usize,
     stashed_live: Option<(Vec<Bar>, DataSource, Option<String>, bool)>,
 }
@@ -683,6 +887,8 @@ impl ChartState {
             plot_geo: Rc::new(Cell::new(None)),
             fetch_gen: 0,
             overlay_toggles: OverlayToggles::default(),
+            indicator_toggles: IndicatorToggles::default(),
+            indicators_open: false,
             ib_bars: DEFAULT_IB_BARS,
             stashed_live: None,
         }
@@ -808,6 +1014,8 @@ pub fn render_chart_panel<V: 'static>(
     on_pointer_move: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
     on_pointer_down: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
     on_pointer_up: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_toggle_indicators_panel: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_toggle_indicator: impl Fn(&mut V, IndicatorKind, &mut Context<V>) + 'static + Clone,
 ) -> Div {
     let symbol = state.active_symbol();
     let tf = state.timeframe;
@@ -820,6 +1028,10 @@ pub fn render_chart_panel<V: 'static>(
     let study_badge_text =
         format_header_badge(active_study, &overlay_comp, state.ib_bars, format_price);
     let overlay_status_chip = overlay_comp.status_chip.clone();
+
+    let ind_toggles = state.indicator_toggles;
+    let ind_active_count = ind_toggles.active_count();
+    let indicators = IndicatorSeries::compute(&state.bars, &ind_toggles);
 
     // Header row: source badge + timeframe selector + zoom/pan + refresh
     let tf_pills = TIMEFRAME_PRESETS.iter().fold(
@@ -887,6 +1099,31 @@ pub fn render_chart_panel<V: 'static>(
         .child(tool_btn("chart-reset", "Reset").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             on_reset(this, cx);
         })))
+        .child(
+            div()
+                .id("chart-indicators-btn")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .border_1()
+                .when(state.indicators_open || ind_active_count > 0, |el| {
+                    el.bg(CARD).border_color(ACCENT).text_color(ACCENT)
+                })
+                .when(!state.indicators_open && ind_active_count == 0, |el| {
+                    el.bg(ROW_ALT).border_color(BORDER).text_color(TEXT)
+                })
+                .child(if ind_active_count > 0 {
+                    format!("Indicators · {ind_active_count}")
+                } else {
+                    "Indicators".to_string()
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    on_toggle_indicators_panel(this, cx);
+                })),
+        )
         .child(
             div()
                 .id("chart-refresh")
@@ -1011,13 +1248,78 @@ pub fn render_chart_panel<V: 'static>(
         },
     );
 
-    // Compact OHLCV HUD bar (hovered bar or latest bar)
-    let hud_bar = state
+    // Optional inline Indicators toggle strip right below the chart toolbar
+    let indicators_strip = state.indicators_open.then(|| {
+        IndicatorKind::ALL.iter().enumerate().fold(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap_1p5()
+                .px_3()
+                .py_1p5()
+                .bg(ROW_ALT)
+                .border_b_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(MUTED)
+                        .mr_1()
+                        .child("Indicators"),
+                ),
+            |row, (idx, &kind)| {
+                let enabled = kind.is_enabled(&ind_toggles);
+                let color = kind.color();
+                let cb = on_toggle_indicator.clone();
+                row.child(
+                    div()
+                        .id(format!("ind-toggle-{idx}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .border_1()
+                        .when(enabled, |el| {
+                            el.bg(CARD)
+                                .border_color(color)
+                                .text_color(TEXT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!enabled, |el| {
+                            el.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
+                        })
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .when(enabled, |el| el.bg(color))
+                                .when(!enabled, |el| el.bg(BORDER)),
+                        )
+                        .child(kind.label())
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cb(this, kind, cx);
+                        })),
+                )
+            },
+        )
+    });
+
+    // Compact OHLCV + enabled indicators HUD bar (hovered bar or latest bar)
+    let hud_idx = state
         .hovered_bar_idx
-        .and_then(|i| state.bars.get(i))
-        .or_else(|| state.bars.last());
-    let hud = match hud_bar {
-        Some(bar) => {
+        .filter(|&i| i < state.bars.len())
+        .or_else(|| state.bars.len().checked_sub(1));
+    let hud_bar = hud_idx.and_then(|i| state.bars.get(i));
+    let hud = match (hud_idx, hud_bar) {
+        (Some(i), Some(bar)) => {
             let up = bar.close >= bar.open;
             let c_color = if up { BULL_COLOR } else { BEAR_COLOR };
             let pct = if bar.open.abs() > f64::EPSILON {
@@ -1025,10 +1327,39 @@ pub fn render_chart_panel<V: 'static>(
             } else {
                 0.0
             };
+            let sma_val = indicators
+                .sma20
+                .as_ref()
+                .and_then(|s| s.get(i).copied().flatten());
+            let ema_val = indicators
+                .ema20
+                .as_ref()
+                .and_then(|s| s.get(i).copied().flatten());
+            let vwap_val = indicators
+                .vwap
+                .as_ref()
+                .and_then(|s| s.get(i).copied().flatten());
+            let atr_val = indicators
+                .atr14
+                .as_ref()
+                .and_then(|s| s.get(i).copied().flatten());
+            let rsi_val = indicators
+                .rsi14
+                .as_ref()
+                .and_then(|s| s.get(i).copied().flatten());
+            let fmt_opt = |v: Option<f64>| match v {
+                Some(x) => format_price(x),
+                None => "—".to_string(),
+            };
+            let fmt_rsi = |v: Option<f64>| match v {
+                Some(x) => format!("{x:.1}"),
+                None => "—".to_string(),
+            };
             div()
                 .flex()
                 .flex_row()
                 .items_center()
+                .flex_wrap()
                 .gap_3()
                 .px_3()
                 .py_1()
@@ -1043,11 +1374,26 @@ pub fn render_chart_panel<V: 'static>(
                 .child(div().text_color(c_color).font_weight(FontWeight::SEMIBOLD).child(format!("C {}", format_price(bar.close))))
                 .child(div().text_color(MUTED).child(format!("V {}", format_volume(bar.volume))))
                 .child(div().text_color(c_color).child(format!("{pct:+.2}%")))
+                .when(ind_toggles.sma20, |el| {
+                    el.child(div().text_color(IND_SMA_COLOR).child(format!("SMA20 {}", fmt_opt(sma_val))))
+                })
+                .when(ind_toggles.ema20, |el| {
+                    el.child(div().text_color(IND_EMA_COLOR).child(format!("EMA20 {}", fmt_opt(ema_val))))
+                })
+                .when(ind_toggles.vwap, |el| {
+                    el.child(div().text_color(IND_VWAP_COLOR).child(format!("VWAP {}", fmt_opt(vwap_val))))
+                })
+                .when(ind_toggles.atr14, |el| {
+                    el.child(div().text_color(IND_ATR_COLOR).child(format!("ATR14 {}", fmt_opt(atr_val))))
+                })
+                .when(ind_toggles.rsi14, |el| {
+                    el.child(div().text_color(IND_RSI_COLOR).child(format!("RSI14 {}", fmt_rsi(rsi_val))))
+                })
                 .when(state.hovered_bar_idx.is_some(), |el| {
                     el.child(div().flex_1()).child(div().text_color(ACCENT).child("crosshair"))
                 })
         }
-        None => div()
+        _ => div()
             .px_3()
             .py_1()
             .bg(ROW_ALT)
@@ -1073,7 +1419,12 @@ pub fn render_chart_panel<V: 'static>(
     let overlays_for_canvas = overlay_comp.overlays;
     let toggles_for_canvas = state.overlay_toggles;
     let style_for_canvas = overlay_style;
-    let visible_range_for_canvas = range;
+    let visible_range_for_canvas = range.clone();
+
+    let vis_sma20: Option<Vec<Option<f64>>> = indicators.sma20.map(|s| s[range.clone()].to_vec());
+    let vis_ema20: Option<Vec<Option<f64>>> = indicators.ema20.map(|s| s[range.clone()].to_vec());
+    let vis_vwap: Option<Vec<Option<f64>>> = indicators.vwap.map(|s| s[range.clone()].to_vec());
+    let vis_rsi14: Option<Vec<Option<f64>>> = indicators.rsi14.map(|s| s[range].to_vec());
 
     let chart_canvas = canvas(
         |_bounds, _window, _cx| (),
@@ -1139,12 +1490,21 @@ pub fn render_chart_panel<V: 'static>(
             }
 
             let has_volume = visible_bars.iter().any(|b| b.volume > 0.0 && b.volume.is_finite());
-            let vol_area_h = if has_volume {
-                (plot_height * VOL_HEIGHT_FRAC).max(20.0)
+            let has_rsi = vis_rsi14.is_some();
+            let rsi_area_h = if has_rsi {
+                (plot_height * 0.20).clamp(48.0, 80.0)
             } else {
                 0.0
             };
-            let price_area_h = (plot_height - vol_area_h - if has_volume { 6.0 } else { 0.0 }).max(10.0);
+            let rsi_gap = if has_rsi { 8.0 } else { 0.0 };
+            let upper_height = (plot_height - rsi_area_h - rsi_gap).max(40.0);
+            let vol_area_h = if has_volume {
+                (upper_height * VOL_HEIGHT_FRAC).max(20.0)
+            } else {
+                0.0
+            };
+            let vol_gap = if has_volume { 6.0 } else { 0.0 };
+            let price_area_h = (upper_height - vol_area_h - vol_gap).max(10.0);
             let extra_levels = visible_overlay_levels(
                 &overlays_for_canvas,
                 &visible_range_for_canvas,
@@ -1197,7 +1557,7 @@ pub fn render_chart_panel<V: 'static>(
             } else {
                 0.0
             };
-            let vol_bottom = plot_top + plot_height;
+            let vol_bottom = plot_top + upper_height;
             if has_volume && max_vol > 0.0 {
                 window.paint_quad(fill(
                     Bounds::new(
@@ -1297,6 +1657,143 @@ pub fn render_chart_panel<V: 'static>(
                 |p| scale.price_to_y(p),
                 format_price,
             );
+
+            // Indicator line overlays (SMA 20, EMA 20, VWAP)
+            let price_bottom = plot_top + price_area_h;
+            if let Some(ref series) = vis_sma20 {
+                paint_series_line(
+                    window,
+                    series,
+                    plot_left,
+                    slot_w,
+                    plot_top,
+                    price_bottom,
+                    1.5,
+                    IND_SMA_COLOR,
+                    |v| scale.price_to_y(v),
+                );
+            }
+            if let Some(ref series) = vis_ema20 {
+                paint_series_line(
+                    window,
+                    series,
+                    plot_left,
+                    slot_w,
+                    plot_top,
+                    price_bottom,
+                    1.5,
+                    IND_EMA_COLOR,
+                    |v| scale.price_to_y(v),
+                );
+            }
+            if let Some(ref series) = vis_vwap {
+                paint_series_line(
+                    window,
+                    series,
+                    plot_left,
+                    slot_w,
+                    plot_top,
+                    price_bottom,
+                    1.5,
+                    IND_VWAP_COLOR,
+                    |v| scale.price_to_y(v),
+                );
+            }
+
+            // Compact RSI (14) oscillator sub-strip with 70/30 reference lines
+            if let Some(ref series) = vis_rsi14 {
+                let rsi_top = plot_top + plot_height - rsi_area_h;
+                let rsi_bottom = plot_top + plot_height;
+                let rsi_to_y = |v: f64| -> f32 {
+                    let clamped = v.clamp(0.0, 100.0) as f32;
+                    rsi_bottom - (clamped / 100.0) * rsi_area_h
+                };
+
+                // Separator line
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(plot_left), px(rsi_top - 4.0)),
+                        size(px(plot_width), px(1.0)),
+                    ),
+                    AXIS_LINE_COLOR,
+                ));
+
+                // 70 / 30 reference lines and subtle 50 midline
+                let ref_color = Rgba {
+                    r: IND_RSI_COLOR.r,
+                    g: IND_RSI_COLOR.g,
+                    b: IND_RSI_COLOR.b,
+                    a: 0.35,
+                };
+                paint_dashed_hline(window, plot_left, plot_left + plot_width, rsi_to_y(70.0), 1.0, 4.0, 4.0, ref_color);
+                paint_dashed_hline(window, plot_left, plot_left + plot_width, rsi_to_y(30.0), 1.0, 4.0, 4.0, ref_color);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(plot_left), px(rsi_to_y(50.0))),
+                        size(px(plot_width), px(1.0)),
+                    ),
+                    GRID_COLOR,
+                ));
+
+                // Right-axis labels (70, 30)
+                for (lbl, val) in [("70", 70.0), ("30", 30.0)] {
+                    let text = SharedString::from(lbl);
+                    let run = TextRun {
+                        len: text.len(),
+                        font: font("sans-serif"),
+                        color: MUTED.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(text, px(9.5), &[run], None);
+                    let _ = line.paint(
+                        point(px(plot_left + plot_width + 6.0), px(rsi_to_y(val) - 6.0)),
+                        px(12.0),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+
+                // RSI label in top-left of sub-strip
+                let latest_rsi = series.iter().rev().find_map(|x| *x);
+                let rsi_lbl = match latest_rsi {
+                    Some(v) => format!("RSI(14) {v:.1}"),
+                    None => "RSI(14) —".to_string(),
+                };
+                let text = SharedString::from(rsi_lbl);
+                let run = TextRun {
+                    len: text.len(),
+                    font: font("sans-serif"),
+                    color: IND_RSI_COLOR.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(text, px(9.5), &[run], None);
+                let _ = line.paint(
+                    point(px(plot_left + 4.0), px(rsi_top + 1.0)),
+                    px(12.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+
+                paint_series_line(
+                    window,
+                    series,
+                    plot_left,
+                    slot_w,
+                    rsi_top,
+                    rsi_bottom,
+                    1.5,
+                    IND_RSI_COLOR,
+                    rsi_to_y,
+                );
+            }
 
             // Bottom time axis labels
             let label_step = (n / 6).max(1);
@@ -1474,6 +1971,7 @@ pub fn render_chart_panel<V: 'static>(
         .border_color(BORDER)
         .overflow_hidden()
         .child(header)
+        .when_some(indicators_strip, |el, strip| el.child(strip))
         .child(symbol_chips)
         .child(hud)
         .child(interactive_canvas)
@@ -1565,5 +2063,51 @@ mod tests {
         assert!(!fixture.is_empty());
         assert!(fixture.iter().all(|b| b.volume == 0.0));
         assert!(fixture.iter().all(|b| b.high >= b.low));
+    }
+
+    #[::core::prelude::v1::test]
+    fn indicator_toggles_default_off_and_compute_safely() {
+        let mut toggles = IndicatorToggles::default();
+        assert_eq!(toggles.active_count(), 0);
+        assert!(!toggles.sma20);
+        assert!(!toggles.ema20);
+        assert!(!toggles.vwap);
+        assert!(!toggles.atr14);
+        assert!(!toggles.rsi14);
+
+        IndicatorKind::Sma20.toggle(&mut toggles);
+        IndicatorKind::Rsi14.toggle(&mut toggles);
+        assert_eq!(toggles.active_count(), 2);
+        assert!(toggles.sma20);
+        assert!(toggles.rsi14);
+
+        // Empty bars never panic
+        let all_on = IndicatorToggles {
+            sma20: true,
+            ema20: true,
+            vwap: true,
+            atr14: true,
+            rsi14: true,
+        };
+        let empty = IndicatorSeries::compute(&[], &all_on);
+        assert_eq!(empty.sma20.as_deref(), Some(&[][..]));
+        assert_eq!(empty.ema20.as_deref(), Some(&[][..]));
+        assert_eq!(empty.vwap.as_deref(), Some(&[][..]));
+        assert_eq!(empty.atr14.as_deref(), Some(&[][..]));
+        assert_eq!(empty.rsi14.as_deref(), Some(&[][..]));
+
+        // 25 synthetic bars produce finite values at index 24
+        let bars: Vec<Bar> = (0..25)
+            .map(|i| {
+                let base = 100.0 + i as f64;
+                sample_bar(1_700_000_000 + i * 300, base, base + 2.0, base - 1.0, base + 0.5, 50.0)
+            })
+            .collect();
+        let series = IndicatorSeries::compute(&bars, &all_on);
+        assert!(series.sma20.as_ref().unwrap()[24].is_some());
+        assert!(series.ema20.as_ref().unwrap()[24].is_some());
+        assert!(series.vwap.as_ref().unwrap()[24].is_some());
+        assert!(series.atr14.as_ref().unwrap()[24].is_some());
+        assert!(series.rsi14.as_ref().unwrap()[24].is_some());
     }
 }
