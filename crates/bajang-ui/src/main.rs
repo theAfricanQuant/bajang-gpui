@@ -91,12 +91,14 @@ impl StorageBackend for JournalFileBackend {
     }
 }
 
-fn journal_store() -> JournalStore {
+fn journal_store() -> Option<JournalStore> {
     let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)?;
     let root = home.join(".local").join("share").join("bajang");
-    JournalStore::with_backend(Box::new(JournalFileBackend(FileBackend::new(root))))
+    Some(JournalStore::with_backend(Box::new(JournalFileBackend(
+        FileBackend::new(root),
+    ))))
 }
 
 fn utc_now_rfc3339() -> String {
@@ -151,22 +153,37 @@ struct BajangApp {
     selected_r: Option<f64>,
     adherence: Option<bool>,
     status: Option<Status>,
-    store: JournalStore,
+    store: Option<JournalStore>,
+    storage_ready: bool,
 }
 
 impl BajangApp {
     fn new() -> Self {
-        let store = journal_store();
-        let (mut entries, status) = match store.load() {
-            Ok(entries) => (entries, None),
-            Err(err) => (
+        let mut storage_ready = false;
+        let (store, mut entries, status) = match journal_store() {
+            None => (
+                None,
                 Vec::new(),
-                Some(Status::Err(format!(
-                    "Journal load failed: {} ({})",
-                    err.message(),
-                    err.code()
-                ))),
+                Some(Status::Err(
+                    "Journal storage unavailable: HOME is missing or empty. Existing journal data was preserved; saving is disabled until HOME is set."
+                        .into(),
+                )),
             ),
+            Some(store) => match store.load() {
+                Ok(entries) => {
+                    storage_ready = true;
+                    (Some(store), entries, None)
+                }
+                Err(err) => (
+                    Some(store),
+                    Vec::new(),
+                    Some(Status::Err(format!(
+                        "Journal load failed: {} ({}) — existing journal data was preserved; saving is disabled until the journal file is repaired.",
+                        err.message(),
+                        err.code()
+                    ))),
+                ),
+            },
         };
         entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         let stats = compute_journal_stats(&entries);
@@ -180,10 +197,19 @@ impl BajangApp {
             adherence: None,
             status,
             store,
+            storage_ready,
         }
     }
 
     fn save_entry(&mut self, cx: &mut Context<Self>) {
+        if !self.storage_ready {
+            self.status = Some(Status::Err(
+                "Storage unavailable — existing journal data was preserved and nothing was overwritten. Restore access to your journal file (check HOME / repair journal.json) before saving entries."
+                    .into(),
+            ));
+            cx.notify();
+            return;
+        }
         let Some(r) = self.selected_r else {
             self.status = Some(Status::Err("Pick an R preset before saving.".into()));
             cx.notify();
@@ -233,7 +259,11 @@ impl BajangApp {
         };
         let r_display = entry.r_display.clone();
         let merged = merge_journal_entry(&self.entries, entry);
-        match self.store.save(&merged) {
+        let store = self
+            .store
+            .as_ref()
+            .expect("storage_ready implies a store is present");
+        match store.save(&merged) {
             Ok(()) => {
                 self.entries = merged;
                 self.stats = compute_journal_stats(&self.entries);
@@ -567,9 +597,24 @@ impl BajangApp {
                     .on_click(listener),
             )
         });
+        let storage_ready = self.storage_ready;
         let save_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
             this.save_entry(cx);
         });
+        let mut save_button = div()
+            .id("save-entry")
+            .px_4()
+            .py_2()
+            .rounded_md()
+            .text_sm()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(ACCENT_DARK)
+            .child("Save Entry");
+        if storage_ready {
+            save_button = save_button.bg(ACCENT).cursor_pointer().on_click(save_listener);
+        } else {
+            save_button = save_button.bg(NEUTRAL_BG).text_color(MUTED).opacity(0.5);
+        }
         div()
             .flex()
             .flex_col()
@@ -595,20 +640,7 @@ impl BajangApp {
                     .child("Adherence"),
             )
             .child(adherence_buttons)
-            .child(
-                div()
-                    .id("save-entry")
-                    .px_4()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .bg(ACCENT)
-                    .text_color(ACCENT_DARK)
-                    .on_click(save_listener)
-                    .child("Save Entry"),
-            )
+            .child(save_button)
     }
 
     fn render_entries_list(&self) -> Div {
