@@ -1,3 +1,4 @@
+mod chart;
 mod theme;
 
 use bajang_core::studies::{
@@ -10,6 +11,8 @@ use bajang_core::storage::{
 use bajang_core::validation::{
     compute_journal_stats, format_r, validate_practice_draft, JournalStats,
 };
+use bajang_data::Timeframe;
+use chart::{fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_platform::application;
@@ -99,8 +102,8 @@ fn utc_now_rfc3339() -> String {
 
 #[derive(Clone, Copy, PartialEq)]
 enum CenterView {
+    Chart,
     StudyData,
-    ChartPreview,
 }
 
 #[derive(Clone)]
@@ -123,10 +126,11 @@ struct BajangApp {
     status: Option<Status>,
     store: Option<JournalStore>,
     storage_ready: bool,
+    chart: ChartState,
 }
 
 impl BajangApp {
-    fn new() -> Self {
+    fn new(cx: &mut Context<Self>) -> Self {
         let mut storage_ready = false;
         let (store, mut entries, status) = match journal_store() {
             None => (
@@ -155,10 +159,12 @@ impl BajangApp {
         };
         entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         let stats = compute_journal_stats(&entries);
-        Self {
-            defs: build_study_defs(),
+        let defs = build_study_defs();
+        let chart = ChartState::new(&defs[0].study);
+        let mut app = Self {
+            defs,
             active_study: 0,
-            center_view: CenterView::StudyData,
+            center_view: CenterView::Chart,
             journal_open: true,
             entries,
             stats,
@@ -167,7 +173,27 @@ impl BajangApp {
             status,
             store,
             storage_ready,
-        }
+            chart,
+        };
+        app.trigger_chart_fetch(false, cx);
+        app
+    }
+
+    fn trigger_chart_fetch(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        let (gen, symbol, tf) = self.chart.begin_fetch();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { fetch_bars_task(symbol, tf, force_refresh) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let study = &app.defs[app.active_study].study;
+                app.chart.apply_fetch_outcome(gen, outcome, study);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save_entry(&mut self, cx: &mut Context<Self>) {
@@ -258,8 +284,11 @@ impl BajangApp {
     /// Top bar: brand, active symbol/timeframe pill, journal drawer toggle,
     /// and a status badge (saved count or storage error).
     fn render_top_bar(&mut self, cx: &mut Context<Self>) -> Div {
-        let def = &self.defs[self.active_study];
-        let pill = format!("{} · 5m", def.study.instrument);
+        let pill = format!(
+            "{} · {}",
+            self.chart.active_symbol(),
+            timeframe_label(self.chart.timeframe)
+        );
         let drawer_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
             this.journal_open = !this.journal_open;
             cx.notify();
@@ -351,6 +380,8 @@ impl BajangApp {
                 let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                     this.active_study = index;
                     this.status = None;
+                    let study = &this.defs[index].study;
+                    this.chart.on_study_changed(study);
                     cx.notify();
                 });
                 col.child(
@@ -460,11 +491,11 @@ impl BajangApp {
             .bg(CARD)
             .border_1()
             .border_color(BORDER)
-            .child(toggle(self, "view-study-data", "Study Data", CenterView::StudyData, cx))
-            .child(toggle(self, "view-chart-preview", "Chart Preview", CenterView::ChartPreview, cx));
+            .child(toggle(self, "view-chart", "Chart", CenterView::Chart, cx))
+            .child(toggle(self, "view-study-data", "Study Data", CenterView::StudyData, cx));
         let body = match self.center_view {
+            CenterView::Chart => self.render_chart(cx),
             CenterView::StudyData => self.render_study_data(),
-            CenterView::ChartPreview => self.render_chart_preview(),
         };
         div()
             .flex_1()
@@ -523,79 +554,120 @@ impl BajangApp {
             .child(self.render_session_table())
     }
 
-    fn render_chart_preview(&self) -> Div {
-        let def = &self.defs[self.active_study];
-        let summary = &def.summary;
-        let overlays = STUDY_OVERLAYS.iter().fold(div().flex().flex_col().gap_2(), |col, name| {
-            col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(TEXT)
-                    .child(div().size(px(6.)).rounded_full().bg(ACCENT))
-                    .child(*name),
-            )
-        });
-        let content = [
-            div()
-                .text_lg()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(format!("{} · {} — Chart Preview", def.study.instrument, def.label))
-                .into_any_element(),
-            div()
-                .p_4()
-                .rounded_lg()
-                .bg(ROW_ALT)
-                .border_1()
-                .border_color(BORDER)
-                .text_color(MUTED)
-                .text_sm()
-                .child("Native GPU candlestick chart arriving in Slice 5.")
-                .into_any_element(),
-            div()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(MUTED)
-                .child("Overlay summary for this study")
-                .into_any_element(),
-            overlays.into_any_element(),
-            div()
-                .text_sm()
-                .text_color(MUTED)
-                .child(format!(
-                    "{} counted sessions · {}% single up · {}% single down · {}% double break · {}% half-IB extension",
-                    summary.eligible_count,
-                    summary.single_up_pct,
-                    summary.single_down_pct,
-                    summary.double_break_pct,
-                    summary.half_ib_ext_pct
-                ))
-                .into_any_element(),
-        ];
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_6()
-            .rounded_lg()
-            .bg(CARD)
-            .border_1()
-            .border_color(BORDER)
-            .overflow_hidden()
-            .child(
-                div()
-                    .id("chart-preview")
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .overflow_y_scroll()
-                    .children(content),
-            )
+    fn render_chart(&mut self, cx: &mut Context<Self>) -> Div {
+        render_chart_panel(
+            &self.chart,
+            cx,
+            |this, idx, cx| {
+                if this.chart.symbol_index != idx {
+                    this.chart.symbol_index = idx;
+                    this.chart.viewport.reset();
+                    this.chart.hovered_bar_idx = None;
+                    this.trigger_chart_fetch(false, cx);
+                }
+            },
+            |this, tf: Timeframe, cx| {
+                if this.chart.timeframe != tf {
+                    this.chart.timeframe = tf;
+                    this.chart.viewport.reset();
+                    this.chart.hovered_bar_idx = None;
+                    this.trigger_chart_fetch(false, cx);
+                }
+            },
+            |this, cx| {
+                this.trigger_chart_fetch(true, cx);
+            },
+            |this, cx| {
+                let total = this.chart.bars.len();
+                this.chart.viewport.zoom_in(total);
+                cx.notify();
+            },
+            |this, cx| {
+                let total = this.chart.bars.len();
+                this.chart.viewport.zoom_out(total);
+                cx.notify();
+            },
+            |this, cx| {
+                let total = this.chart.bars.len();
+                let step = (this.chart.viewport.visible_count / 5).max(1);
+                this.chart.viewport.pan_left(step, total);
+                cx.notify();
+            },
+            |this, cx| {
+                let total = this.chart.bars.len();
+                let step = (this.chart.viewport.visible_count / 5).max(1);
+                this.chart.viewport.pan_right(step, total);
+                cx.notify();
+            },
+            |this, cx| {
+                let total = this.chart.bars.len();
+                this.chart.viewport.reset();
+                this.chart.viewport.clamp(total);
+                this.chart.hovered_bar_idx = None;
+                cx.notify();
+            },
+            |this, delta_y, cx| {
+                let total = this.chart.bars.len();
+                if delta_y > 1.0 {
+                    this.chart.viewport.zoom_in(total);
+                    cx.notify();
+                } else if delta_y < -1.0 {
+                    this.chart.viewport.zoom_out(total);
+                    cx.notify();
+                }
+            },
+            |this, pos, cx| {
+                let Some(geo) = this.chart.plot_geo.get() else {
+                    return;
+                };
+                let px_x = f32::from(pos.x);
+                let px_y = f32::from(pos.y);
+
+                // Drag panning when left mouse button is held
+                if let Some(anchor_x) = this.chart.drag_anchor_x {
+                    let total = this.chart.bars.len();
+                    let range = this.chart.viewport.visible_range(total);
+                    let vis_len = range.len().max(1);
+                    let slot_w = (geo.width / vis_len as f32).max(1.0);
+                    let dx_bars = ((px_x - anchor_x) / slot_w).round() as isize;
+                    if dx_bars >= 0 {
+                        this.chart.viewport.offset_from_end =
+                            this.chart.drag_start_offset.saturating_add(dx_bars as usize);
+                    } else {
+                        this.chart.viewport.offset_from_end =
+                            this.chart.drag_start_offset.saturating_sub((-dx_bars) as usize);
+                    }
+                    this.chart.viewport.clamp(total);
+                    this.chart.hovered_bar_idx = None;
+                    cx.notify();
+                    return;
+                }
+
+                let range = this.chart.viewport.visible_range(this.chart.bars.len());
+                let new_idx = index_from_x(px_x, geo.origin_x, geo.width, range.len())
+                    .map(|vis_i| range.start + vis_i);
+                let new_y = if px_y >= geo.origin_y && px_y <= geo.origin_y + geo.height {
+                    Some(px_y)
+                } else {
+                    None
+                };
+                if this.chart.hovered_bar_idx != new_idx || this.chart.hover_y != new_y {
+                    this.chart.hovered_bar_idx = new_idx;
+                    this.chart.hover_y = new_y;
+                    cx.notify();
+                }
+            },
+            |this, pos, cx| {
+                this.chart.drag_anchor_x = Some(f32::from(pos.x));
+                this.chart.drag_start_offset = this.chart.viewport.offset_from_end;
+                cx.notify();
+            },
+            |this, cx| {
+                if this.chart.drag_anchor_x.take().is_some() {
+                    cx.notify();
+                }
+            },
+        )
     }
 
     fn render_session_table(&self) -> Div {
@@ -967,7 +1039,7 @@ fn main() {
                 app_id: Some("bajang".to_string()),
                 ..Default::default()
             },
-            |_window, cx| cx.new(|_| BajangApp::new()),
+            |_window, cx| cx.new(|cx| BajangApp::new(cx)),
         )
         .detach();
         cx.activate(true);

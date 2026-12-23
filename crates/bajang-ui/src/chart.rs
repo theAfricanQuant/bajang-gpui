@@ -1,0 +1,1358 @@
+//! Native GPUI GPU-accelerated candlestick chart wired to `bajang-data`.
+//!
+//! Renders OHLC candles, an auto-hiding volume histogram, right-side price
+//! axis, bottom time axis, grid lines, and an interactive crosshair HUD using
+//! GPUI's `canvas()` + `paint_quad()` with zero WebView overhead.
+
+use std::cell::Cell;
+use std::ops::Range;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use bajang_core::studies::Study;
+use bajang_data::{fetch_yahoo_bars, Bar, DataError, FileBarCache, Timeframe};
+use gpui::prelude::*;
+use gpui::*;
+
+use crate::theme::{
+    c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG,
+    ROW_ALT, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
+};
+
+// ---------------------------------------------------------------- palette ---
+
+pub const BULL_COLOR: Rgba = c(0x34d399);
+pub const BEAR_COLOR: Rgba = c(0xf87171);
+const GRID_COLOR: Rgba = c(0x202635);
+const AXIS_LINE_COLOR: Rgba = c(0x2e3547);
+const CROSSHAIR_COLOR: Rgba = Rgba {
+    r: 0.55,
+    g: 0.60,
+    b: 0.72,
+    a: 0.55,
+};
+const BULL_VOL_COLOR: Rgba = Rgba {
+    r: 0x34 as f32 / 255.0,
+    g: 0xd3 as f32 / 255.0,
+    b: 0x99 as f32 / 255.0,
+    a: 0.35,
+};
+const BEAR_VOL_COLOR: Rgba = Rgba {
+    r: 0xf8 as f32 / 255.0,
+    g: 0x71 as f32 / 255.0,
+    b: 0x71 as f32 / 255.0,
+    a: 0.35,
+};
+
+// ---------------------------------------------------------------- presets ---
+
+pub struct SymbolPreset {
+    pub ticker: &'static str,
+    pub label: &'static str,
+}
+
+pub const SYMBOL_PRESETS: &[SymbolPreset] = &[
+    SymbolPreset {
+        ticker: "GC=F",
+        label: "Gold Futures",
+    },
+    SymbolPreset {
+        ticker: "XAUUSD=X",
+        label: "XAU/USD",
+    },
+    SymbolPreset {
+        ticker: "SPY",
+        label: "SPY",
+    },
+    SymbolPreset {
+        ticker: "EURUSD=X",
+        label: "EUR/USD",
+    },
+    SymbolPreset {
+        ticker: "AAPL",
+        label: "AAPL",
+    },
+];
+
+pub const TIMEFRAME_PRESETS: &[(&str, Timeframe)] = &[
+    ("5m", Timeframe::M5),
+    ("15m", Timeframe::M15),
+    ("1h", Timeframe::H1),
+    ("1d", Timeframe::D1),
+];
+
+pub const DEFAULT_VISIBLE_BARS: usize = 80;
+pub const MIN_VISIBLE_BARS: usize = 12;
+pub const MAX_VISIBLE_BARS: usize = 400;
+
+const PRICE_AXIS_WIDTH: f32 = 74.0;
+const TIME_AXIS_HEIGHT: f32 = 22.0;
+const PAD_TOP: f32 = 10.0;
+const PAD_LEFT: f32 = 8.0;
+const VOL_HEIGHT_FRAC: f32 = 0.18;
+
+// ------------------------------------------------------------------ cache ---
+
+pub fn cache_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)?;
+    Some(home.join(".local").join("share").join("bajang").join("cache"))
+}
+
+pub fn cache_ttl_secs(tf: Timeframe) -> i64 {
+    match tf {
+        Timeframe::M5 => 300,
+        Timeframe::M15 => 900,
+        Timeframe::H1 => 3_600,
+        Timeframe::D1 => 21_600,
+    }
+}
+
+pub fn timeframe_label(tf: Timeframe) -> &'static str {
+    match tf {
+        Timeframe::M5 => "5m",
+        Timeframe::M15 => "15m",
+        Timeframe::H1 => "1h",
+        Timeframe::D1 => "1d",
+    }
+}
+
+// --------------------------------------------------------------- viewport ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChartViewport {
+    pub visible_count: usize,
+    pub offset_from_end: usize,
+}
+
+impl Default for ChartViewport {
+    fn default() -> Self {
+        Self {
+            visible_count: DEFAULT_VISIBLE_BARS,
+            offset_from_end: 0,
+        }
+    }
+}
+
+impl ChartViewport {
+    pub fn visible_range(&self, total_bars: usize) -> Range<usize> {
+        if total_bars == 0 {
+            return 0..0;
+        }
+        let count = self.visible_count.max(1).min(total_bars);
+        let max_offset = total_bars.saturating_sub(count);
+        let offset = self.offset_from_end.min(max_offset);
+        let end = total_bars - offset;
+        let start = end.saturating_sub(count);
+        start..end
+    }
+
+    pub fn clamp(&mut self, total_bars: usize) {
+        if total_bars == 0 {
+            self.offset_from_end = 0;
+            return;
+        }
+        let max_vis = MAX_VISIBLE_BARS.min(total_bars);
+        let min_vis = MIN_VISIBLE_BARS.min(total_bars);
+        self.visible_count = self.visible_count.clamp(min_vis, max_vis);
+        let max_offset = total_bars.saturating_sub(self.visible_count);
+        self.offset_from_end = self.offset_from_end.min(max_offset);
+    }
+
+    pub fn zoom_in(&mut self, total_bars: usize) {
+        let next = ((self.visible_count as f64) * 0.78).round() as usize;
+        self.visible_count = next.max(MIN_VISIBLE_BARS.min(total_bars.max(1)));
+        self.clamp(total_bars);
+    }
+
+    pub fn zoom_out(&mut self, total_bars: usize) {
+        let next = ((self.visible_count as f64) * 1.28).ceil() as usize;
+        self.visible_count = next.min(MAX_VISIBLE_BARS.max(MIN_VISIBLE_BARS));
+        self.clamp(total_bars);
+    }
+
+    pub fn pan_left(&mut self, bars: usize, total_bars: usize) {
+        self.offset_from_end = self.offset_from_end.saturating_add(bars);
+        self.clamp(total_bars);
+    }
+
+    pub fn pan_right(&mut self, bars: usize, total_bars: usize) {
+        self.offset_from_end = self.offset_from_end.saturating_sub(bars);
+        self.clamp(total_bars);
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+// ------------------------------------------------------------ price scale ---
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PriceScale {
+    pub min: f64,
+    pub max: f64,
+    pub top: f32,
+    pub height: f32,
+}
+
+impl PriceScale {
+    /// Computes a padded price scale for the given visible bars.
+    ///
+    /// Edge cases:
+    /// - Empty slice -> `[0.0, 1.0]`
+    /// - Flat range (`max == min`, e.g. single flat bar) -> symmetric padding
+    ///   around the price so division by zero never occurs.
+    pub fn from_bars(bars: &[Bar], top: f32, height: f32) -> Self {
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for b in bars {
+            if b.low.is_finite() {
+                lo = lo.min(b.low);
+            }
+            if b.high.is_finite() {
+                hi = hi.max(b.high);
+            }
+        }
+        if !lo.is_finite() || !hi.is_finite() {
+            return Self {
+                min: 0.0,
+                max: 1.0,
+                top,
+                height: height.max(0.0),
+            };
+        }
+        let span = hi - lo;
+        if span <= f64::EPSILON * hi.abs().max(1.0) {
+            let pad = (hi.abs() * 0.005).max(0.5);
+            return Self {
+                min: lo - pad,
+                max: hi + pad,
+                top,
+                height: height.max(0.0),
+            };
+        }
+        let pad = span * 0.06;
+        Self {
+            min: lo - pad,
+            max: hi + pad,
+            top,
+            height: height.max(0.0),
+        }
+    }
+
+    pub fn price_to_y(&self, price: f64) -> f32 {
+        let span = self.max - self.min;
+        if span <= 0.0 || !span.is_finite() || self.height <= 0.0 {
+            return self.top + self.height * 0.5;
+        }
+        let frac = ((self.max - price) / span).clamp(-0.5, 1.5);
+        self.top + (frac as f32) * self.height
+    }
+
+    pub fn y_to_price(&self, y: f32) -> f64 {
+        if self.height <= 0.0 {
+            return (self.min + self.max) * 0.5;
+        }
+        let frac = ((y - self.top) / self.height) as f64;
+        self.max - frac * (self.max - self.min)
+    }
+
+    pub fn ticks(&self, count: usize) -> Vec<f64> {
+        if count <= 1 {
+            return vec![(self.min + self.max) * 0.5];
+        }
+        let step = (self.max - self.min) / (count as f64 - 1.0);
+        (0..count).map(|i| self.max - step * (i as f64)).collect()
+    }
+}
+
+/// Maps an x pixel position inside the plot area to a visible bar index `0..visible_len`.
+pub fn index_from_x(x: f32, plot_left: f32, plot_width: f32, visible_len: usize) -> Option<usize> {
+    if visible_len == 0 || plot_width <= 0.0 {
+        return None;
+    }
+    let rel = x - plot_left;
+    if rel < 0.0 || rel > plot_width {
+        return None;
+    }
+    let slot_w = plot_width / visible_len as f32;
+    let idx = (rel / slot_w).floor() as isize;
+    Some(idx.clamp(0, visible_len as isize - 1) as usize)
+}
+
+pub fn slot_center_x(visible_idx: usize, plot_left: f32, plot_width: f32, visible_len: usize) -> f32 {
+    if visible_len == 0 || plot_width <= 0.0 {
+        return plot_left;
+    }
+    let slot_w = plot_width / visible_len as f32;
+    plot_left + (visible_idx as f32 + 0.5) * slot_w
+}
+
+// ------------------------------------------------------------- formatting ---
+
+pub fn format_price(price: f64) -> String {
+    if !price.is_finite() {
+        return "—".to_string();
+    }
+    let abs = price.abs();
+    if abs < 2.0 {
+        format!("{price:.5}")
+    } else if abs < 20.0 {
+        format!("{price:.4}")
+    } else {
+        format!("{price:.2}")
+    }
+}
+
+pub fn format_volume(vol: f64) -> String {
+    if !vol.is_finite() || vol <= 0.0 {
+        return "0".to_string();
+    }
+    if vol >= 1_000_000_000.0 {
+        format!("{:.2}B", vol / 1_000_000_000.0)
+    } else if vol >= 1_000_000.0 {
+        format!("{:.2}M", vol / 1_000_000.0)
+    } else if vol >= 1_000.0 {
+        format!("{:.1}K", vol / 1_000.0)
+    } else {
+        format!("{vol:.0}")
+    }
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = m as u64;
+    let d = d as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe as i64 - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+}
+
+pub fn format_timestamp(ts: i64, tf: Timeframe) -> String {
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    let (_year, month, day) = civil_from_days(days);
+    let hour = secs / 3600;
+    let min = (secs % 3600) / 60;
+    match tf {
+        Timeframe::D1 => format!("{month:02}/{day:02}"),
+        Timeframe::H1 | Timeframe::M15 | Timeframe::M5 => {
+            format!("{month:02}/{day:02} {hour:02}:{min:02}")
+        }
+    }
+}
+
+fn parse_iso_date_to_epoch(date: &str) -> Option<i64> {
+    let mut parts = date.split('-');
+    let y: i64 = parts.next()?.parse().ok()?;
+    let m: u32 = parts.next()?.parse().ok()?;
+    let d: u32 = parts.next()?.parse().ok()?;
+    Some(days_from_civil(y, m, d) * 86_400 + 8 * 3600)
+}
+
+// ------------------------------------------------------- fixture fallback ---
+
+/// Deterministic offline fixture bars built strictly from the active study's
+/// `SessionRow` IB and post high/low ranges. Volume is left at `0.0` so the
+/// volume sub-panel stays hidden/subtle for synthetic study data.
+pub fn fixture_bars_from_study(study: &Study, tf: Timeframe) -> Vec<Bar> {
+    let step_secs = match tf {
+        Timeframe::M5 => 300,
+        Timeframe::M15 => 900,
+        Timeframe::H1 => 3_600,
+        Timeframe::D1 => 86_400,
+    };
+    let mut bars = Vec::new();
+    for (idx, row) in study.sessions.iter().enumerate() {
+        let (Some(ib_h), Some(ib_l), Some(post_h), Some(post_l)) =
+            (row.ib_high, row.ib_low, row.post_high, row.post_low)
+        else {
+            continue;
+        };
+        let base_ts = parse_iso_date_to_epoch(&row.date)
+            .unwrap_or(1_722_470_400 + (idx as i64) * 86_400);
+        let ib_mid = (ib_h + ib_l) * 0.5;
+        let ib_open = if idx % 2 == 0 { ib_l + (ib_h - ib_l) * 0.3 } else { ib_h - (ib_h - ib_l) * 0.3 };
+        let ib_close = if idx % 2 == 0 { ib_h - (ib_h - ib_l) * 0.25 } else { ib_l + (ib_h - ib_l) * 0.25 };
+        bars.push(Bar {
+            timestamp: base_ts,
+            open: ib_open,
+            high: ib_h,
+            low: ib_l,
+            close: ib_close,
+            volume: 0.0,
+        });
+        let post_close = if (post_h - ib_h) >= (ib_l - post_l) {
+            post_l + (post_h - post_l) * 0.78
+        } else {
+            post_l + (post_h - post_l) * 0.22
+        };
+        bars.push(Bar {
+            timestamp: base_ts + step_secs,
+            open: ib_close,
+            high: post_h.max(ib_close).max(post_close),
+            low: post_l.min(ib_close).min(post_close),
+            close: post_close,
+            volume: 0.0,
+        });
+        bars.push(Bar {
+            timestamp: base_ts + step_secs * 2,
+            open: post_close,
+            high: post_h.max(ib_mid).max(post_close),
+            low: ib_mid.min(post_close),
+            close: (post_close + ib_mid) * 0.5,
+            volume: 0.0,
+        });
+    }
+    bars
+}
+
+// --------------------------------------------------------------- fetching ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DataSource {
+    LiveCached,
+    LiveFetched,
+    OfflineFixture,
+}
+
+impl DataSource {
+    pub fn badge_text(self) -> &'static str {
+        match self {
+            DataSource::LiveCached => "Live Yahoo · cached",
+            DataSource::LiveFetched => "Live Yahoo · live",
+            DataSource::OfflineFixture => "Offline fixture",
+        }
+    }
+
+    pub fn badge_colors(self) -> (Rgba, Rgba) {
+        match self {
+            DataSource::LiveCached => (NEUTRAL_BG, UP_FG),
+            DataSource::LiveFetched => (UP_BG, UP_FG),
+            DataSource::OfflineFixture => (WARN_BG, WARN_FG),
+        }
+    }
+}
+
+pub enum FetchOutcome {
+    Bars {
+        bars: Vec<Bar>,
+        source: DataSource,
+        note: Option<String>,
+        is_error: bool,
+    },
+    Failed {
+        message: String,
+        rate_limited: bool,
+    },
+}
+
+/// Runs synchronously on a background thread (never on the UI thread).
+pub fn fetch_bars_task(symbol: String, tf: Timeframe, force_refresh: bool) -> FetchOutcome {
+    let cache = cache_dir().map(FileBarCache::new);
+    let ttl = cache_ttl_secs(tf);
+
+    if !force_refresh {
+        if let Some(ref c) = cache {
+            if let Ok(Some(bars)) = c.get(&symbol, tf, ttl) {
+                if !bars.is_empty() {
+                    return FetchOutcome::Bars {
+                        bars,
+                        source: DataSource::LiveCached,
+                        note: None,
+                        is_error: false,
+                    };
+                }
+            }
+        }
+    }
+
+    match fetch_yahoo_bars(&symbol, tf) {
+        Ok(bars) => {
+            let mut note = None;
+            if let Some(ref c) = cache {
+                if let Err(err) = c.put(&symbol, tf, &bars) {
+                    note = Some(format!("Loaded live bars (cache write failed: {err})"));
+                }
+            }
+            FetchOutcome::Bars {
+                bars,
+                source: DataSource::LiveFetched,
+                note,
+                is_error: false,
+            }
+        }
+        Err(err) => {
+            let rate_limited = matches!(err, DataError::RateLimited);
+            let err_text = match &err {
+                DataError::RateLimited => "Yahoo rate limited (HTTP 429)".to_string(),
+                other => other.to_string(),
+            };
+            // Try serving stale cached bars if available so offline stays useful.
+            if let Some(ref c) = cache {
+                if let Ok(Some(bars)) = c.get(&symbol, tf, i64::MAX) {
+                    if !bars.is_empty() {
+                        return FetchOutcome::Bars {
+                            bars,
+                            source: DataSource::LiveCached,
+                            note: Some(format!("{err_text} — showing stale cached bars.")),
+                            is_error: true,
+                        };
+                    }
+                }
+            }
+            FetchOutcome::Failed {
+                message: err_text,
+                rate_limited,
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ state ---
+
+#[derive(Clone, Copy)]
+pub struct PlotGeometry {
+    pub origin_x: f32,
+    pub origin_y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+pub struct ChartState {
+    pub symbol_index: usize,
+    pub timeframe: Timeframe,
+    pub bars: Vec<Bar>,
+    pub source: DataSource,
+    pub loading: bool,
+    pub status_message: Option<String>,
+    pub is_error: bool,
+    pub viewport: ChartViewport,
+    pub hovered_bar_idx: Option<usize>,
+    pub hover_y: Option<f32>,
+    pub drag_anchor_x: Option<f32>,
+    pub drag_start_offset: usize,
+    pub plot_geo: Rc<Cell<Option<PlotGeometry>>>,
+    pub fetch_gen: u64,
+}
+
+impl ChartState {
+    pub fn new(initial_study: &Study) -> Self {
+        let symbol = SYMBOL_PRESETS[0].ticker;
+        let tf = Timeframe::M5;
+
+        // Immediately hydrate from disk cache if present (no network wait),
+        // otherwise fall back to the active study's deterministic fixture.
+        let cached = cache_dir()
+            .map(FileBarCache::new)
+            .and_then(|c| c.get(symbol, tf, i64::MAX).ok().flatten())
+            .filter(|b| !b.is_empty());
+
+        let (bars, source, status_message) = match cached {
+            Some(bars) => (
+                bars,
+                DataSource::LiveCached,
+                Some("Loaded cached bars — refreshing from Yahoo…".to_string()),
+            ),
+            None => (
+                fixture_bars_from_study(initial_study, tf),
+                DataSource::OfflineFixture,
+                Some("Offline fixture from active study — fetching live Yahoo bars…".to_string()),
+            ),
+        };
+
+        let mut viewport = ChartViewport::default();
+        viewport.clamp(bars.len());
+
+        Self {
+            symbol_index: 0,
+            timeframe: tf,
+            bars,
+            source,
+            loading: false,
+            status_message,
+            is_error: false,
+            viewport,
+            hovered_bar_idx: None,
+            hover_y: None,
+            drag_anchor_x: None,
+            drag_start_offset: 0,
+            plot_geo: Rc::new(Cell::new(None)),
+            fetch_gen: 0,
+        }
+    }
+
+    pub fn active_symbol(&self) -> &'static str {
+        SYMBOL_PRESETS[self.symbol_index].ticker
+    }
+
+    pub fn on_study_changed(&mut self, study: &Study) {
+        if self.source == DataSource::OfflineFixture {
+            self.bars = fixture_bars_from_study(study, self.timeframe);
+            self.viewport.reset();
+            self.viewport.clamp(self.bars.len());
+            self.hovered_bar_idx = None;
+        }
+    }
+
+    pub fn begin_fetch(&mut self) -> (u64, String, Timeframe) {
+        self.fetch_gen = self.fetch_gen.wrapping_add(1);
+        self.loading = true;
+        self.is_error = false;
+        let symbol = self.active_symbol().to_string();
+        let tf = self.timeframe;
+        self.status_message = Some(format!("Loading {symbol} · {}…", timeframe_label(tf)));
+        (self.fetch_gen, symbol, tf)
+    }
+
+    pub fn apply_fetch_outcome(&mut self, gen: u64, outcome: FetchOutcome, active_study: &Study) {
+        if gen != self.fetch_gen {
+            return;
+        }
+        self.loading = false;
+        match outcome {
+            FetchOutcome::Bars {
+                bars,
+                source,
+                note,
+                is_error,
+            } => {
+                self.bars = bars;
+                self.source = source;
+                self.status_message = note;
+                self.is_error = is_error;
+                self.hovered_bar_idx = None;
+                self.viewport.clamp(self.bars.len());
+            }
+            FetchOutcome::Failed {
+                message,
+                rate_limited,
+            } => {
+                self.bars = fixture_bars_from_study(active_study, self.timeframe);
+                self.source = DataSource::OfflineFixture;
+                self.hovered_bar_idx = None;
+                self.viewport.reset();
+                self.viewport.clamp(self.bars.len());
+                self.is_error = true;
+                let prefix = if rate_limited {
+                    "Rate limited"
+                } else {
+                    "Fetch failed"
+                };
+                self.status_message = Some(format!(
+                    "{prefix}: {message} — showing Offline fixture built from {}.",
+                    active_study.instrument
+                ));
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- render ---
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_chart_panel<V: 'static>(
+    state: &ChartState,
+    cx: &mut Context<V>,
+    on_select_symbol: impl Fn(&mut V, usize, &mut Context<V>) + 'static + Clone,
+    on_select_tf: impl Fn(&mut V, Timeframe, &mut Context<V>) + 'static + Clone,
+    on_refresh: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_zoom_in: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_zoom_out: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_pan_left: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_pan_right: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_reset: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_scroll_zoom: impl Fn(&mut V, f32, &mut Context<V>) + 'static,
+    on_pointer_move: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
+    on_pointer_down: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
+    on_pointer_up: impl Fn(&mut V, &mut Context<V>) + 'static,
+) -> Div {
+    let symbol = state.active_symbol();
+    let tf = state.timeframe;
+    let (badge_bg, badge_fg) = state.source.badge_colors();
+    let badge_label = state.source.badge_text();
+
+    // Header row: source badge + timeframe selector + zoom/pan + refresh
+    let tf_pills = TIMEFRAME_PRESETS.iter().fold(
+        div().flex().flex_row().gap_1(),
+        |row, &(label, preset_tf)| {
+            let active = tf == preset_tf;
+            let cb = on_select_tf.clone();
+            row.child(
+                div()
+                    .id(format!("chart-tf-{label}"))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(active, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                    .when(!active, |el| {
+                        el.bg(ROW_ALT)
+                            .border_1()
+                            .border_color(BORDER)
+                            .text_color(MUTED)
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cb(this, preset_tf, cx);
+                    })),
+            )
+        },
+    );
+
+    let tool_btn = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .text_color(TEXT)
+            .child(label)
+    };
+
+    let controls = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(tool_btn("chart-pan-left", "‹").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            on_pan_left(this, cx);
+        })))
+        .child(tool_btn("chart-pan-right", "›").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            on_pan_right(this, cx);
+        })))
+        .child(tool_btn("chart-zoom-out", "−").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            on_zoom_out(this, cx);
+        })))
+        .child(tool_btn("chart-zoom-in", "+").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            on_zoom_in(this, cx);
+        })))
+        .child(tool_btn("chart-reset", "Reset").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            on_reset(this, cx);
+        })))
+        .child(
+            div()
+                .id("chart-refresh")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(CARD)
+                .border_1()
+                .border_color(ACCENT)
+                .text_color(ACCENT)
+                .child(if state.loading { "Loading…" } else { "Refresh" })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    on_refresh(this, cx);
+                })),
+        );
+
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .gap_2()
+        .px_3()
+        .py_2()
+        .border_b_1()
+        .border_color(BORDER)
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::BOLD)
+                .text_color(TEXT)
+                .child(format!("{symbol} · {}", timeframe_label(tf))),
+        )
+        .child(
+            div()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(badge_bg)
+                .text_color(badge_fg)
+                .child(badge_label),
+        )
+        .child(div().flex_1())
+        .child(tf_pills)
+        .child(controls);
+
+    // Symbol selector chips
+    let symbol_chips = SYMBOL_PRESETS.iter().enumerate().fold(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(BORDER),
+        |row, (idx, preset)| {
+            let active = idx == state.symbol_index;
+            let cb = on_select_symbol.clone();
+            row.child(
+                div()
+                    .id(format!("chart-sym-{idx}"))
+                    .px_2()
+                    .py_0p5()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(active, |el| {
+                        el.bg(ACCENT)
+                            .text_color(ACCENT_DARK)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |el| {
+                        el.bg(ROW_ALT)
+                            .border_1()
+                            .border_color(BORDER)
+                            .text_color(MUTED)
+                    })
+                    .child(format!("{} · {}", preset.ticker, preset.label))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cb(this, idx, cx);
+                    })),
+            )
+        },
+    );
+
+    // Compact OHLCV HUD bar (hovered bar or latest bar)
+    let hud_bar = state
+        .hovered_bar_idx
+        .and_then(|i| state.bars.get(i))
+        .or_else(|| state.bars.last());
+    let hud = match hud_bar {
+        Some(bar) => {
+            let up = bar.close >= bar.open;
+            let c_color = if up { BULL_COLOR } else { BEAR_COLOR };
+            let pct = if bar.open.abs() > f64::EPSILON {
+                (bar.close - bar.open) / bar.open * 100.0
+            } else {
+                0.0
+            };
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .px_3()
+                .py_1()
+                .bg(ROW_ALT)
+                .border_b_1()
+                .border_color(BORDER)
+                .text_xs()
+                .child(div().text_color(MUTED).child(format_timestamp(bar.timestamp, tf)))
+                .child(div().text_color(MUTED).child(format!("O {}", format_price(bar.open))))
+                .child(div().text_color(MUTED).child(format!("H {}", format_price(bar.high))))
+                .child(div().text_color(MUTED).child(format!("L {}", format_price(bar.low))))
+                .child(div().text_color(c_color).font_weight(FontWeight::SEMIBOLD).child(format!("C {}", format_price(bar.close))))
+                .child(div().text_color(MUTED).child(format!("V {}", format_volume(bar.volume))))
+                .child(div().text_color(c_color).child(format!("{pct:+.2}%")))
+                .when(state.hovered_bar_idx.is_some(), |el| {
+                    el.child(div().flex_1()).child(div().text_color(ACCENT).child("crosshair"))
+                })
+        }
+        None => div()
+            .px_3()
+            .py_1()
+            .bg(ROW_ALT)
+            .border_b_1()
+            .border_color(BORDER)
+            .text_xs()
+            .text_color(MUTED)
+            .child("No bars loaded yet."),
+    };
+
+    // Canvas drawing closure data
+    let range = state.viewport.visible_range(state.bars.len());
+    let visible_bars: Vec<Bar> = state.bars[range.clone()].to_vec();
+    let hovered_vis_idx = state.hovered_bar_idx.and_then(|idx| {
+        if range.contains(&idx) {
+            Some(idx - range.start)
+        } else {
+            None
+        }
+    });
+    let hover_y = state.hover_y;
+    let plot_geo_ref = Rc::clone(&state.plot_geo);
+
+    let chart_canvas = canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, cx: &mut App| {
+            let bx = f32::from(bounds.origin.x);
+            let by = f32::from(bounds.origin.y);
+            let bw = f32::from(bounds.size.width);
+            let bh = f32::from(bounds.size.height);
+
+            // Background
+            window.paint_quad(fill(bounds, c(0x11151f)));
+
+            let plot_left = bx + PAD_LEFT;
+            let plot_top = by + PAD_TOP;
+            let plot_width = (bw - PAD_LEFT - PRICE_AXIS_WIDTH).max(1.0);
+            let plot_height = (bh - PAD_TOP - TIME_AXIS_HEIGHT).max(1.0);
+
+            plot_geo_ref.set(Some(PlotGeometry {
+                origin_x: plot_left,
+                origin_y: plot_top,
+                width: plot_width,
+                height: plot_height,
+            }));
+
+            // Axis separator lines
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(plot_left + plot_width), px(by)),
+                    size(px(1.0), px(bh - TIME_AXIS_HEIGHT)),
+                ),
+                AXIS_LINE_COLOR,
+            ));
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(bx), px(plot_top + plot_height)),
+                    size(px(bw), px(1.0)),
+                ),
+                AXIS_LINE_COLOR,
+            ));
+
+            if visible_bars.is_empty() {
+                let run = TextRun {
+                    len: 0,
+                    font: font("sans-serif"),
+                    color: MUTED.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let msg = SharedString::from("No bars available for this study / symbol.");
+                let mut r = run;
+                r.len = msg.len();
+                let line = window.text_system().shape_line(msg, px(13.0), &[r], None);
+                let _ = line.paint(
+                    point(px(plot_left + 16.0), px(plot_top + plot_height * 0.45)),
+                    px(18.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                return;
+            }
+
+            let has_volume = visible_bars.iter().any(|b| b.volume > 0.0 && b.volume.is_finite());
+            let vol_area_h = if has_volume {
+                (plot_height * VOL_HEIGHT_FRAC).max(20.0)
+            } else {
+                0.0
+            };
+            let price_area_h = (plot_height - vol_area_h - if has_volume { 6.0 } else { 0.0 }).max(10.0);
+            let scale = PriceScale::from_bars(&visible_bars, plot_top, price_area_h);
+
+            // Horizontal grid lines + right-side price axis labels
+            let tick_count = 5usize;
+            for tick in scale.ticks(tick_count) {
+                let y = scale.price_to_y(tick);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(plot_left), px(y)),
+                        size(px(plot_width), px(1.0)),
+                    ),
+                    GRID_COLOR,
+                ));
+                let label = SharedString::from(format_price(tick));
+                let run = TextRun {
+                    len: label.len(),
+                    font: font("sans-serif"),
+                    color: MUTED.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(label, px(11.0), &[run], None);
+                let _ = line.paint(
+                    point(px(plot_left + plot_width + 6.0), px(y - 7.0)),
+                    px(14.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+
+            // Volume panel separator + histogram
+            let max_vol = if has_volume {
+                visible_bars
+                    .iter()
+                    .map(|b| if b.volume.is_finite() { b.volume } else { 0.0 })
+                    .fold(0.0_f64, f64::max)
+            } else {
+                0.0
+            };
+            let vol_bottom = plot_top + plot_height;
+            if has_volume && max_vol > 0.0 {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(plot_left), px(vol_bottom - vol_area_h - 3.0)),
+                        size(px(plot_width), px(1.0)),
+                    ),
+                    GRID_COLOR,
+                ));
+            }
+
+            // Candlesticks + volume bars
+            let n = visible_bars.len();
+            let slot_w = plot_width / n as f32;
+            let body_w = (slot_w * 0.66).clamp(1.0, 18.0);
+            let wick_w = if slot_w >= 4.0 { 1.25 } else { 1.0 };
+
+            for (i, bar) in visible_bars.iter().enumerate() {
+                let cx_pos = plot_left + (i as f32 + 0.5) * slot_w;
+                let is_bull = bar.close >= bar.open;
+                let color = if is_bull { BULL_COLOR } else { BEAR_COLOR };
+
+                // Wick
+                let y_high = scale.price_to_y(bar.high);
+                let y_low = scale.price_to_y(bar.low);
+                let wick_top = y_high.min(y_low);
+                let wick_h = (y_low - y_high).abs().max(1.0);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(cx_pos - wick_w * 0.5), px(wick_top)),
+                        size(px(wick_w), px(wick_h)),
+                    ),
+                    color,
+                ));
+
+                // Body (min 1.0px height so flat/doji bars remain crisp)
+                let y_open = scale.price_to_y(bar.open);
+                let y_close = scale.price_to_y(bar.close);
+                let body_top = y_open.min(y_close);
+                let body_h = (y_close - y_open).abs().max(1.0);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(cx_pos - body_w * 0.5), px(body_top)),
+                        size(px(body_w), px(body_h)),
+                    ),
+                    color,
+                ));
+
+                // Volume histogram bar
+                if has_volume && max_vol > 0.0 && bar.volume > 0.0 {
+                    let frac = (bar.volume / max_vol).clamp(0.0, 1.0) as f32;
+                    let vh = (frac * vol_area_h).max(1.0);
+                    let vcolor = if is_bull {
+                        BULL_VOL_COLOR
+                    } else {
+                        BEAR_VOL_COLOR
+                    };
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(cx_pos - body_w * 0.5), px(vol_bottom - vh)),
+                            size(px(body_w), px(vh)),
+                        ),
+                        vcolor,
+                    ));
+                }
+            }
+
+            // Bottom time axis labels
+            let label_step = (n / 6).max(1);
+            let mut i = 0;
+            while i < n {
+                let cx_pos = plot_left + (i as f32 + 0.5) * slot_w;
+                let text = SharedString::from(format_timestamp(visible_bars[i].timestamp, tf));
+                let run = TextRun {
+                    len: text.len(),
+                    font: font("sans-serif"),
+                    color: MUTED.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(text, px(10.5), &[run], None);
+                let tx = (cx_pos - 28.0).clamp(plot_left, plot_left + plot_width - 56.0);
+                let _ = line.paint(
+                    point(px(tx), px(plot_top + plot_height + 4.0)),
+                    px(14.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+                i += label_step;
+            }
+
+            // Last-price marker on right axis
+            if let Some(last) = visible_bars.last() {
+                let y = scale.price_to_y(last.close);
+                let lcolor = if last.close >= last.open {
+                    BULL_COLOR
+                } else {
+                    BEAR_COLOR
+                };
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(plot_left + plot_width + 1.0), px(y - 8.0)),
+                        size(px(PRICE_AXIS_WIDTH - 2.0), px(16.0)),
+                    ),
+                    lcolor,
+                ));
+                let text = SharedString::from(format_price(last.close));
+                let run = TextRun {
+                    len: text.len(),
+                    font: font("sans-serif"),
+                    color: ACCENT_DARK.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(text, px(10.5), &[run], None);
+                let _ = line.paint(
+                    point(px(plot_left + plot_width + 5.0), px(y - 6.5)),
+                    px(13.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+
+            // Interactive crosshair
+            if let Some(vis_idx) = hovered_vis_idx {
+                let cx_pos = slot_center_x(vis_idx, plot_left, plot_width, n);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(cx_pos), px(plot_top)),
+                        size(px(1.0), px(plot_height)),
+                    ),
+                    CROSSHAIR_COLOR,
+                ));
+                if let Some(hy) = hover_y {
+                    let clamped_y = hy.clamp(plot_top, plot_top + price_area_h);
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(plot_left), px(clamped_y)),
+                            size(px(plot_width), px(1.0)),
+                        ),
+                        CROSSHAIR_COLOR,
+                    ));
+                    let p_text = SharedString::from(format_price(scale.y_to_price(clamped_y)));
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(plot_left + plot_width + 1.0), px(clamped_y - 8.0)),
+                            size(px(PRICE_AXIS_WIDTH - 2.0), px(16.0)),
+                        ),
+                        c(0x3a4358),
+                    ));
+                    let run = TextRun {
+                        len: p_text.len(),
+                        font: font("sans-serif"),
+                        color: TEXT.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(p_text, px(10.5), &[run], None);
+                    let _ = line.paint(
+                        point(px(plot_left + plot_width + 5.0), px(clamped_y - 6.5)),
+                        px(13.0),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
+        },
+    )
+    .size_full();
+
+    let interactive_canvas = div()
+        .id("chart-canvas-wrap")
+        .flex_1()
+        .min_h(px(260.0))
+        .overflow_hidden()
+        .cursor_crosshair()
+        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+            on_pointer_move(this, ev.position, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                on_pointer_down(this, ev.position, cx);
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                on_pointer_up(this, cx);
+            }),
+        )
+        .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+            let delta = f32::from(ev.delta.pixel_delta(px(18.0)).y);
+            on_scroll_zoom(this, delta, cx);
+        }))
+        .child(chart_canvas);
+
+    // Bottom status bar
+    let status_text = state.status_message.clone().unwrap_or_else(|| {
+        format!(
+            "{} bars loaded · {} · Scroll to zoom, drag or ‹/› to pan",
+            state.bars.len(),
+            badge_label
+        )
+    });
+    let status_color = if state.is_error {
+        DOWN_FG
+    } else if state.source == DataSource::OfflineFixture {
+        WARN_FG
+    } else {
+        MUTED
+    };
+    let status_bg = if state.is_error { DOWN_BG } else { ROW_ALT };
+
+    let status_line = div()
+        .px_3()
+        .py_1p5()
+        .border_t_1()
+        .border_color(BORDER)
+        .bg(status_bg)
+        .text_xs()
+        .text_color(status_color)
+        .child(status_text);
+
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .rounded_lg()
+        .bg(CARD)
+        .border_1()
+        .border_color(BORDER)
+        .overflow_hidden()
+        .child(header)
+        .child(symbol_chips)
+        .child(hud)
+        .child(interactive_canvas)
+        .child(status_line)
+}
+
+// ------------------------------------------------------------------ tests ---
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bajang_core::studies::august_london_study;
+
+    fn sample_bar(ts: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Bar {
+        Bar {
+            timestamp: ts,
+            open,
+            high,
+            low,
+            close,
+            volume,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn viewport_visible_range_and_pan_zoom() {
+        let mut vp = ChartViewport {
+            visible_count: 20,
+            offset_from_end: 0,
+        };
+        assert_eq!(vp.visible_range(100), 80..100);
+        assert_eq!(vp.visible_range(10), 0..10);
+        assert_eq!(vp.visible_range(0), 0..0);
+
+        vp.pan_left(30, 100);
+        assert_eq!(vp.visible_range(100), 50..70);
+
+        vp.pan_left(999, 100);
+        assert_eq!(vp.visible_range(100), 0..20);
+
+        vp.pan_right(10, 100);
+        assert_eq!(vp.visible_range(100), 10..30);
+
+        vp.zoom_in(100);
+        assert!(vp.visible_count < 20);
+        vp.reset();
+        assert_eq!(vp.visible_count, DEFAULT_VISIBLE_BARS);
+        assert_eq!(vp.offset_from_end, 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn price_scale_handles_normal_and_flat_bars() {
+        let bars = vec![
+            sample_bar(1, 100.0, 110.0, 95.0, 105.0, 10.0),
+            sample_bar(2, 105.0, 120.0, 100.0, 115.0, 15.0),
+        ];
+        let scale = PriceScale::from_bars(&bars, 10.0, 200.0);
+        assert!(scale.min < 95.0);
+        assert!(scale.max > 120.0);
+        let y_high = scale.price_to_y(120.0);
+        let y_low = scale.price_to_y(95.0);
+        assert!(y_high < y_low, "higher price must map to smaller y");
+        let round_trip = scale.y_to_price(y_high);
+        assert!((round_trip - 120.0).abs() < 1e-3);
+
+        // Flat bar edge case: max == min must not NaN or collapse to zero span.
+        let flat = vec![sample_bar(1, 2500.0, 2500.0, 2500.0, 2500.0, 0.0)];
+        let flat_scale = PriceScale::from_bars(&flat, 0.0, 100.0);
+        assert!(flat_scale.max > flat_scale.min);
+        let y_mid = flat_scale.price_to_y(2500.0);
+        assert!(y_mid.is_finite());
+        assert!((y_mid - 50.0).abs() < 1e-3);
+
+        // Empty slice edge case.
+        let empty = PriceScale::from_bars(&[], 0.0, 100.0);
+        assert!(empty.price_to_y(0.5).is_finite());
+    }
+
+    #[::core::prelude::v1::test]
+    fn index_from_x_and_fixture_generation() {
+        assert_eq!(index_from_x(10.0, 0.0, 100.0, 10), Some(1));
+        assert_eq!(index_from_x(99.9, 0.0, 100.0, 10), Some(9));
+        assert_eq!(index_from_x(-5.0, 0.0, 100.0, 10), None);
+        assert_eq!(index_from_x(105.0, 0.0, 100.0, 10), None);
+        assert_eq!(index_from_x(50.0, 0.0, 100.0, 0), None);
+
+        let study = august_london_study();
+        let fixture = fixture_bars_from_study(&study, Timeframe::M5);
+        assert!(!fixture.is_empty());
+        assert!(fixture.iter().all(|b| b.volume == 0.0));
+        assert!(fixture.iter().all(|b| b.high >= b.low));
+    }
+}
