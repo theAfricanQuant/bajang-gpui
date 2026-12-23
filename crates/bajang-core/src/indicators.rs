@@ -157,7 +157,7 @@ pub fn rsi(closes: &[f64], period: usize) -> Vec<Option<f64>> {
         return vec![None; closes.len()];
     }
     let mut out = vec![None; closes.len()];
-    if period + 1 > closes.len() || !closes.iter().all(|v| v.is_finite()) {
+    if closes.len() <= period || !closes.iter().all(|v| v.is_finite()) {
         return out;
     }
     let mut gains = vec![0.0; closes.len() - 1];
@@ -371,6 +371,13 @@ mod tests {
         // period needs period+1 closes
         assert_eq!(rsi(&[1.0, 2.0], 2), vec![None, None]);
         assert_eq!(rsi(&[1.0, 2.0, 3.0], 2), vec![None, None, Some(100.0)]);
+    }
+
+    #[test]
+    fn rsi_period_usize_max_does_not_overflow() {
+        // Regression: `period + 1` used to overflow when period == usize::MAX.
+        let r = rsi(&[1.0, 2.0], usize::MAX);
+        assert_eq!(r, vec![None, None]);
     }
 
     #[test]
