@@ -9,11 +9,15 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use bajang_core::studies::Study;
+use bajang_core::studies::{Outcome, Study};
 use bajang_data::{fetch_yahoo_bars, Bar, DataError, FileBarCache, Timeframe};
 use gpui::prelude::*;
 use gpui::*;
 
+use crate::overlays::{
+    compute_overlays, format_header_badge, paint_overlay_lines_and_markers, paint_session_boxes,
+    study_style, visible_overlay_levels, OverlayToggles, DEFAULT_IB_BARS,
+};
 use crate::theme::{
     c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG,
     ROW_ALT, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
@@ -55,10 +59,6 @@ pub const SYMBOL_PRESETS: &[SymbolPreset] = &[
     SymbolPreset {
         ticker: "GC=F",
         label: "Gold Futures",
-    },
-    SymbolPreset {
-        ticker: "XAUUSD=X",
-        label: "XAU/USD",
     },
     SymbolPreset {
         ticker: "SPY",
@@ -204,7 +204,20 @@ impl PriceScale {
     /// - Empty slice -> `[0.0, 1.0]`
     /// - Flat range (`max == min`, e.g. single flat bar) -> symmetric padding
     ///   around the price so division by zero never occurs.
+    #[cfg(test)]
     pub fn from_bars(bars: &[Bar], top: f32, height: f32) -> Self {
+        Self::from_bars_with_levels(bars, &[], top, height)
+    }
+
+    /// Computes a padded price scale for visible bars plus optional overlay
+    /// levels (expanded only when within a reasonable margin so candles remain
+    /// legible).
+    pub fn from_bars_with_levels(
+        bars: &[Bar],
+        extra_levels: &[f64],
+        top: f32,
+        height: f32,
+    ) -> Self {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
         for b in bars {
@@ -222,6 +235,16 @@ impl PriceScale {
                 top,
                 height: height.max(0.0),
             };
+        }
+        let bar_span = (hi - lo).max(hi.abs() * 0.002).max(1.0);
+        let max_expand = bar_span * 1.25;
+        let base_lo = lo;
+        let base_hi = hi;
+        for &lvl in extra_levels {
+            if lvl.is_finite() && lvl >= base_lo - max_expand && lvl <= base_hi + max_expand {
+                lo = lo.min(lvl);
+                hi = hi.max(lvl);
+            }
         }
         let span = hi - lo;
         if span <= f64::EPSILON * hi.abs().max(1.0) {
@@ -381,10 +404,26 @@ pub fn fixture_bars_from_study(study: &Study, tf: Timeframe) -> Vec<Bar> {
     };
     let mut bars = Vec::new();
     for (idx, row) in study.sessions.iter().enumerate() {
-        let (Some(ib_h), Some(ib_l), Some(post_h), Some(post_l)) =
-            (row.ib_high, row.ib_low, row.post_high, row.post_low)
-        else {
+        if row.outcome == Outcome::Excluded {
             continue;
+        }
+        let (Some(ib_h), Some(ib_l)) = (row.ib_high, row.ib_low) else {
+            continue;
+        };
+        let width = (ib_h - ib_l).max(0.5);
+        let reach = if row.reached_half_ib_ext.unwrap_or(false) {
+            width * 0.65
+        } else {
+            width * 0.25
+        };
+        let (post_h, post_l) = match (row.post_high, row.post_low) {
+            (Some(h), Some(l)) => (h, l),
+            _ => match row.outcome {
+                Outcome::SingleUp => (ib_h + reach, ib_l + width * 0.2),
+                Outcome::SingleDown => (ib_h - width * 0.2, ib_l - reach),
+                Outcome::DoubleBreak => (ib_h + reach, ib_l - reach),
+                Outcome::NoBreak | Outcome::Excluded => (ib_h - width * 0.1, ib_l + width * 0.1),
+            },
         };
         let base_ts = parse_iso_date_to_epoch(&row.date)
             .unwrap_or(1_722_470_400 + (idx as i64) * 86_400);
@@ -574,11 +613,18 @@ pub struct ChartState {
     pub drag_start_offset: usize,
     pub plot_geo: Rc<Cell<Option<PlotGeometry>>>,
     pub fetch_gen: u64,
+    pub overlay_toggles: OverlayToggles,
+    pub ib_bars: usize,
+    stashed_live: Option<(Vec<Bar>, DataSource, Option<String>, bool)>,
 }
 
 impl ChartState {
     pub fn new(initial_study: &Study) -> Self {
-        let symbol = SYMBOL_PRESETS[0].ticker;
+        let default_symbol_idx = SYMBOL_PRESETS
+            .iter()
+            .position(|p| p.ticker == "GC=F")
+            .unwrap_or(0);
+        let symbol = SYMBOL_PRESETS[default_symbol_idx].ticker;
         let tf = Timeframe::M5;
 
         // Immediately hydrate from disk cache if present (no network wait),
@@ -622,7 +668,7 @@ impl ChartState {
         viewport.clamp(bars.len());
 
         Self {
-            symbol_index: 0,
+            symbol_index: default_symbol_idx,
             timeframe: tf,
             bars,
             source,
@@ -636,6 +682,9 @@ impl ChartState {
             drag_start_offset: 0,
             plot_geo: Rc::new(Cell::new(None)),
             fetch_gen: 0,
+            overlay_toggles: OverlayToggles::default(),
+            ib_bars: DEFAULT_IB_BARS,
+            stashed_live: None,
         }
     }
 
@@ -644,7 +693,34 @@ impl ChartState {
     }
 
     pub fn on_study_changed(&mut self, study: &Study) {
-        if self.source == DataSource::OfflineFixture {
+        if study.provenance_kind == "illustrative" {
+            if self.source != DataSource::OfflineFixture && self.stashed_live.is_none() {
+                self.stashed_live = Some((
+                    self.bars.clone(),
+                    self.source,
+                    self.status_message.clone(),
+                    self.is_error,
+                ));
+            }
+            self.bars = fixture_bars_from_study(study, self.timeframe);
+            self.source = DataSource::OfflineFixture;
+            self.status_message = Some(
+                "Illustrative fixture — June study levels (no live Yahoo session today)."
+                    .to_string(),
+            );
+            self.is_error = false;
+            self.viewport.reset();
+            self.viewport.clamp(self.bars.len());
+            self.hovered_bar_idx = None;
+        } else if let Some((live_bars, live_src, live_msg, live_err)) = self.stashed_live.take() {
+            self.bars = live_bars;
+            self.source = live_src;
+            self.status_message = live_msg;
+            self.is_error = live_err;
+            self.viewport.reset();
+            self.viewport.clamp(self.bars.len());
+            self.hovered_bar_idx = None;
+        } else if self.source == DataSource::OfflineFixture {
             self.bars = fixture_bars_from_study(study, self.timeframe);
             self.viewport.reset();
             self.viewport.clamp(self.bars.len());
@@ -667,6 +743,7 @@ impl ChartState {
             return;
         }
         self.loading = false;
+        let is_illustrative = active_study.provenance_kind == "illustrative";
         match outcome {
             FetchOutcome::Bars {
                 bars,
@@ -674,17 +751,24 @@ impl ChartState {
                 note,
                 is_error,
             } => {
-                self.bars = bars;
-                self.source = source;
-                self.status_message = note;
-                self.is_error = is_error;
-                self.hovered_bar_idx = None;
-                self.viewport.clamp(self.bars.len());
+                if is_illustrative {
+                    self.stashed_live = Some((bars, source, note, is_error));
+                } else {
+                    self.bars = bars;
+                    self.source = source;
+                    self.status_message = note;
+                    self.is_error = is_error;
+                    self.hovered_bar_idx = None;
+                    self.viewport.clamp(self.bars.len());
+                }
             }
             FetchOutcome::Failed {
                 message,
                 rate_limited,
             } => {
+                if is_illustrative {
+                    return;
+                }
                 self.bars = fixture_bars_from_study(active_study, self.timeframe);
                 self.source = DataSource::OfflineFixture;
                 self.hovered_bar_idx = None;
@@ -710,6 +794,7 @@ impl ChartState {
 #[allow(clippy::too_many_arguments)]
 pub fn render_chart_panel<V: 'static>(
     state: &ChartState,
+    active_study: &Study,
     cx: &mut Context<V>,
     on_select_symbol: impl Fn(&mut V, usize, &mut Context<V>) + 'static + Clone,
     on_select_tf: impl Fn(&mut V, Timeframe, &mut Context<V>) + 'static + Clone,
@@ -728,6 +813,13 @@ pub fn render_chart_panel<V: 'static>(
     let tf = state.timeframe;
     let (badge_bg, badge_fg) = state.source.badge_colors();
     let badge_label = state.source.badge_text();
+
+    let is_offline = state.source == DataSource::OfflineFixture;
+    let overlay_comp = compute_overlays(active_study, tf, &state.bars, is_offline, state.ib_bars);
+    let overlay_style = study_style(active_study);
+    let study_badge_text =
+        format_header_badge(active_study, &overlay_comp, state.ib_bars, format_price);
+    let overlay_status_chip = overlay_comp.status_chip.clone();
 
     // Header row: source badge + timeframe selector + zoom/pan + refresh
     let tf_pills = TIMEFRAME_PRESETS.iter().fold(
@@ -842,6 +934,37 @@ pub fn render_chart_panel<V: 'static>(
                 .text_color(badge_fg)
                 .child(badge_label),
         )
+        .child(
+            div()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(overlay_style.badge_bg)
+                .border_1()
+                .border_color(overlay_style.box_border)
+                .text_color(overlay_style.accent)
+                .child(study_badge_text),
+        )
+        .when_some(overlay_status_chip, |el, chip| {
+            el.child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .text_color(if overlay_comp.is_illustrative {
+                        overlay_style.accent
+                    } else {
+                        MUTED
+                    })
+                    .child(chip),
+            )
+        })
         .child(div().flex_1())
         .child(tf_pills)
         .child(controls);
@@ -947,6 +1070,10 @@ pub fn render_chart_panel<V: 'static>(
     });
     let hover_y = state.hover_y;
     let plot_geo_ref = Rc::clone(&state.plot_geo);
+    let overlays_for_canvas = overlay_comp.overlays;
+    let toggles_for_canvas = state.overlay_toggles;
+    let style_for_canvas = overlay_style;
+    let visible_range_for_canvas = range;
 
     let chart_canvas = canvas(
         |_bounds, _window, _cx| (),
@@ -1018,7 +1145,17 @@ pub fn render_chart_panel<V: 'static>(
                 0.0
             };
             let price_area_h = (plot_height - vol_area_h - if has_volume { 6.0 } else { 0.0 }).max(10.0);
-            let scale = PriceScale::from_bars(&visible_bars, plot_top, price_area_h);
+            let extra_levels = visible_overlay_levels(
+                &overlays_for_canvas,
+                &visible_range_for_canvas,
+                &toggles_for_canvas,
+            );
+            let scale = PriceScale::from_bars_with_levels(
+                &visible_bars,
+                &extra_levels,
+                plot_top,
+                price_area_h,
+            );
 
             // Horizontal grid lines + right-side price axis labels
             let tick_count = 5usize;
@@ -1077,6 +1214,21 @@ pub fn render_chart_panel<V: 'static>(
             let body_w = (slot_w * 0.66).clamp(1.0, 18.0);
             let wick_w = if slot_w >= 4.0 { 1.25 } else { 1.0 };
 
+            // Session Box overlays drawn behind candlesticks
+            paint_session_boxes(
+                window,
+                &overlays_for_canvas,
+                &visible_range_for_canvas,
+                &toggles_for_canvas,
+                &style_for_canvas,
+                plot_left,
+                plot_width,
+                slot_w,
+                |p| scale.price_to_y(p),
+                plot_top,
+                price_area_h,
+            );
+
             for (i, bar) in visible_bars.iter().enumerate() {
                 let cx_pos = plot_left + (i as f32 + 0.5) * slot_w;
                 let is_bull = bar.close >= bar.open;
@@ -1126,6 +1278,25 @@ pub fn render_chart_panel<V: 'static>(
                     ));
                 }
             }
+
+            // IB High/Low lines, 0.5x extension lines, break markers & axis tags
+            paint_overlay_lines_and_markers(
+                window,
+                cx,
+                &overlays_for_canvas,
+                &visible_range_for_canvas,
+                &visible_bars,
+                &toggles_for_canvas,
+                &style_for_canvas,
+                plot_left,
+                plot_width,
+                plot_top,
+                price_area_h,
+                PRICE_AXIS_WIDTH,
+                slot_w,
+                |p| scale.price_to_y(p),
+                format_price,
+            );
 
             // Bottom time axis labels
             let label_step = (n / 6).max(1);

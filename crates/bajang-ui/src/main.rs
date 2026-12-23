@@ -1,4 +1,5 @@
 mod chart;
+mod overlays;
 mod theme;
 
 use bajang_core::studies::{
@@ -13,6 +14,7 @@ use bajang_core::validation::{
 };
 use bajang_data::Timeframe;
 use chart::{fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState};
+use overlays::{clamp_ib_bars, study_style, OverlayLayer, DEFAULT_IB_BARS, MAX_IB_BARS, MIN_IB_BARS};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_platform::application;
@@ -40,9 +42,6 @@ fn build_study_defs() -> Vec<StudyDef> {
         make("June (Illustrative)", june_study()),
     ]
 }
-
-/// Built-in overlay indicators drawn for each study (Slice 3 shell).
-const STUDY_OVERLAYS: [&str; 3] = ["IB High/Low", "0.5x Ext", "Session Box"];
 
 // ----------------------------------------------------------- persistence ---
 
@@ -160,10 +159,14 @@ impl BajangApp {
         entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         let stats = compute_journal_stats(&entries);
         let defs = build_study_defs();
-        let chart = ChartState::new(&defs[0].study);
+        let default_study = defs
+            .iter()
+            .position(|d| d.study.study_key.contains("ny-open"))
+            .unwrap_or(0);
+        let chart = ChartState::new(&defs[default_study].study);
         let mut app = Self {
             defs,
-            active_study: 0,
+            active_study: default_study,
             center_view: CenterView::Chart,
             journal_open: true,
             entries,
@@ -377,6 +380,7 @@ impl BajangApp {
                 let active = index == self.active_study;
                 let title = def.label;
                 let instrument = def.study.instrument.clone();
+                let style = study_style(&def.study);
                 let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                     this.active_study = index;
                     this.status = None;
@@ -395,13 +399,13 @@ impl BajangApp {
                         .py_2()
                         .rounded_md()
                         .cursor_pointer()
-                        .when(active, |el| el.bg(CARD).border_l_2().border_color(ACCENT))
+                        .when(active, |el| el.bg(CARD).border_l_2().border_color(style.accent))
                         .when(!active, |el| el.text_color(MUTED).hover(|el| el.bg(ROW_ALT)))
                         .child(
                             div()
                                 .size(px(6.))
                                 .rounded_full()
-                                .when(active, |el| el.bg(ACCENT))
+                                .when(active, |el| el.bg(style.accent))
                                 .when(!active, |el| el.bg(BORDER)),
                         )
                         .child(
@@ -419,19 +423,123 @@ impl BajangApp {
                 )
             },
         );
-        let overlays = STUDY_OVERLAYS.iter().fold(div().flex().flex_col().gap_1(), |col, name| {
-            col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(MUTED)
-                    .child(div().size(px(5.)).rounded_full().bg(ACCENT))
-                    .child(*name),
-            )
+        let active_style = study_style(&self.defs[self.active_study].study);
+        let toggles = self.chart.overlay_toggles;
+        let overlays = OverlayLayer::ALL.iter().enumerate().fold(
+            div().flex().flex_col().gap_1(),
+            |col, (i, &layer)| {
+                let enabled = layer.is_enabled(&toggles);
+                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    layer.toggle(&mut this.chart.overlay_toggles);
+                    cx.notify();
+                });
+                col.child(
+                    div()
+                        .id(format!("overlay-toggle-{i}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .border_1()
+                        .when(enabled, |el| {
+                            el.bg(active_style.badge_bg)
+                                .border_color(active_style.box_border)
+                                .text_color(TEXT)
+                        })
+                        .when(!enabled, |el| {
+                            el.bg(ROW_ALT)
+                                .border_color(BORDER)
+                                .text_color(MUTED)
+                        })
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .when(enabled, |el| el.bg(active_style.accent))
+                                .when(!enabled, |el| el.bg(BORDER)),
+                        )
+                        .child(layer.label())
+                        .on_click(listener),
+                )
+            },
+        );
+        let ib_bars = clamp_ib_bars(self.chart.ib_bars);
+        let at_min = ib_bars <= MIN_IB_BARS;
+        let at_max = ib_bars >= MAX_IB_BARS;
+        let ib_dec = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            let next = clamp_ib_bars(this.chart.ib_bars.saturating_sub(1));
+            if next != this.chart.ib_bars {
+                this.chart.ib_bars = next;
+                cx.notify();
+            }
         });
+        let ib_reset = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            if this.chart.ib_bars != DEFAULT_IB_BARS {
+                this.chart.ib_bars = DEFAULT_IB_BARS;
+                cx.notify();
+            }
+        });
+        let ib_inc = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            let next = clamp_ib_bars(this.chart.ib_bars.saturating_add(1));
+            if next != this.chart.ib_bars {
+                this.chart.ib_bars = next;
+                cx.notify();
+            }
+        });
+        let ib_stepper = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_0p5()
+            .rounded_md()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .id("ib-bars-dec")
+                    .px_1p5()
+                    .py_0p5()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .when(at_min, |el| el.text_color(MUTED).opacity(0.35))
+                    .when(!at_min, |el| el.text_color(TEXT).cursor_pointer())
+                    .child("−")
+                    .on_click(ib_dec),
+            )
+            .child(
+                div()
+                    .id("ib-bars-reset")
+                    .px_1p5()
+                    .py_0p5()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if ib_bars == DEFAULT_IB_BARS {
+                        MUTED
+                    } else {
+                        active_style.accent
+                    })
+                    .child(format!("IB{ib_bars} ({}m)", ib_bars * 5))
+                    .on_click(ib_reset),
+            )
+            .child(
+                div()
+                    .id("ib-bars-inc")
+                    .px_1p5()
+                    .py_0p5()
+                    .text_xs()
+                    .font_weight(FontWeight::BOLD)
+                    .when(at_max, |el| el.text_color(MUTED).opacity(0.35))
+                    .when(!at_max, |el| el.text_color(TEXT).cursor_pointer())
+                    .child("+")
+                    .on_click(ib_inc),
+            );
         div()
             .w(px(210.))
             .flex()
@@ -444,10 +552,19 @@ impl BajangApp {
             .overflow_hidden()
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(MUTED)
-                    .child("Studies"),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(MUTED)
+                            .child("Studies"),
+                    )
+                    .child(ib_stepper),
             )
             .child(items)
             .child(
@@ -555,8 +672,10 @@ impl BajangApp {
     }
 
     fn render_chart(&mut self, cx: &mut Context<Self>) -> Div {
+        let active_study = &self.defs[self.active_study].study;
         render_chart_panel(
             &self.chart,
+            active_study,
             cx,
             |this, idx, cx| {
                 if this.chart.symbol_index != idx {
