@@ -468,11 +468,12 @@ pub enum FetchOutcome {
 pub fn fetch_bars_task(symbol: String, tf: Timeframe, force_refresh: bool) -> FetchOutcome {
     let cache = cache_dir().map(FileBarCache::new);
     let ttl = cache_ttl_secs(tf);
+    let mut cache_read_err: Option<String> = None;
 
     if !force_refresh {
         if let Some(ref c) = cache {
-            if let Ok(Some(bars)) = c.get(&symbol, tf, ttl) {
-                if !bars.is_empty() {
+            match c.get(&symbol, tf, ttl) {
+                Ok(Some(bars)) if !bars.is_empty() => {
                     return FetchOutcome::Bars {
                         bars,
                         source: DataSource::LiveCached,
@@ -480,35 +481,50 @@ pub fn fetch_bars_task(symbol: String, tf: Timeframe, force_refresh: bool) -> Fe
                         is_error: false,
                     };
                 }
+                Ok(_) => {}
+                Err(err) => {
+                    cache_read_err = Some(err.to_string());
+                }
             }
         }
     }
 
     match fetch_yahoo_bars(&symbol, tf) {
         Ok(bars) => {
-            let mut note = None;
+            let mut notes = Vec::new();
+            let mut has_cache_err = false;
+            if let Some(read_err) = cache_read_err {
+                notes.push(format!("cache read failed: {read_err}"));
+                has_cache_err = true;
+            }
             if let Some(ref c) = cache {
                 if let Err(err) = c.put(&symbol, tf, &bars) {
-                    note = Some(format!("Loaded live bars (cache write failed: {err})"));
+                    notes.push(format!("cache write failed: {err}"));
+                    has_cache_err = true;
                 }
             }
+            let note = if notes.is_empty() {
+                None
+            } else {
+                Some(format!("Loaded live bars ({})", notes.join("; ")))
+            };
             FetchOutcome::Bars {
                 bars,
                 source: DataSource::LiveFetched,
                 note,
-                is_error: false,
+                is_error: has_cache_err,
             }
         }
         Err(err) => {
             let rate_limited = matches!(err, DataError::RateLimited);
-            let err_text = match &err {
+            let mut err_text = match &err {
                 DataError::RateLimited => "Yahoo rate limited (HTTP 429)".to_string(),
                 other => other.to_string(),
             };
             // Try serving stale cached bars if available so offline stays useful.
             if let Some(ref c) = cache {
-                if let Ok(Some(bars)) = c.get(&symbol, tf, i64::MAX) {
-                    if !bars.is_empty() {
+                match c.get(&symbol, tf, i64::MAX) {
+                    Ok(Some(bars)) if !bars.is_empty() => {
                         return FetchOutcome::Bars {
                             bars,
                             source: DataSource::LiveCached,
@@ -516,7 +532,14 @@ pub fn fetch_bars_task(symbol: String, tf: Timeframe, force_refresh: bool) -> Fe
                             is_error: true,
                         };
                     }
+                    Ok(_) => {}
+                    Err(stale_err) => {
+                        cache_read_err = Some(stale_err.to_string());
+                    }
                 }
+            }
+            if let Some(read_err) = cache_read_err {
+                err_text = format!("{err_text}; cache read failed: {read_err}");
             }
             FetchOutcome::Failed {
                 message: err_text,
@@ -559,22 +582,39 @@ impl ChartState {
         let tf = Timeframe::M5;
 
         // Immediately hydrate from disk cache if present (no network wait),
-        // otherwise fall back to the active study's deterministic fixture.
-        let cached = cache_dir()
-            .map(FileBarCache::new)
-            .and_then(|c| c.get(symbol, tf, i64::MAX).ok().flatten())
-            .filter(|b| !b.is_empty());
-
-        let (bars, source, status_message) = match cached {
-            Some(bars) => (
-                bars,
-                DataSource::LiveCached,
-                Some("Loaded cached bars — refreshing from Yahoo…".to_string()),
-            ),
+        // surfacing any cache read error while falling back safely to the
+        // active study's deterministic fixture.
+        let (bars, source, status_message, is_error) = match cache_dir().map(FileBarCache::new) {
+            Some(cache) => match cache.get(symbol, tf, i64::MAX) {
+                Ok(Some(bars)) if !bars.is_empty() => (
+                    bars,
+                    DataSource::LiveCached,
+                    Some("Loaded cached bars — refreshing from Yahoo…".to_string()),
+                    false,
+                ),
+                Ok(_) => (
+                    fixture_bars_from_study(initial_study, tf),
+                    DataSource::OfflineFixture,
+                    Some(
+                        "Offline fixture from active study — fetching live Yahoo bars…"
+                            .to_string(),
+                    ),
+                    false,
+                ),
+                Err(err) => (
+                    fixture_bars_from_study(initial_study, tf),
+                    DataSource::OfflineFixture,
+                    Some(format!(
+                        "Cache read failed: {err} — showing Offline fixture while fetching live Yahoo bars…"
+                    )),
+                    true,
+                ),
+            },
             None => (
                 fixture_bars_from_study(initial_study, tf),
                 DataSource::OfflineFixture,
                 Some("Offline fixture from active study — fetching live Yahoo bars…".to_string()),
+                false,
             ),
         };
 
@@ -588,7 +628,7 @@ impl ChartState {
             source,
             loading: false,
             status_message,
-            is_error: false,
+            is_error,
             viewport,
             hovered_bar_idx: None,
             hover_y: None,
