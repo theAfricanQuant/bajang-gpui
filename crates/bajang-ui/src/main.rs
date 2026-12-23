@@ -1,4 +1,5 @@
 mod chart;
+mod overlays;
 mod theme;
 
 use bajang_core::studies::{
@@ -13,6 +14,7 @@ use bajang_core::validation::{
 };
 use bajang_data::Timeframe;
 use chart::{fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState};
+use overlays::{study_style, OverlayLayer};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_platform::application;
@@ -40,9 +42,6 @@ fn build_study_defs() -> Vec<StudyDef> {
         make("June (Illustrative)", june_study()),
     ]
 }
-
-/// Built-in overlay indicators drawn for each study (Slice 3 shell).
-const STUDY_OVERLAYS: [&str; 3] = ["IB High/Low", "0.5x Ext", "Session Box"];
 
 // ----------------------------------------------------------- persistence ---
 
@@ -377,6 +376,7 @@ impl BajangApp {
                 let active = index == self.active_study;
                 let title = def.label;
                 let instrument = def.study.instrument.clone();
+                let style = study_style(&def.study);
                 let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                     this.active_study = index;
                     this.status = None;
@@ -395,13 +395,13 @@ impl BajangApp {
                         .py_2()
                         .rounded_md()
                         .cursor_pointer()
-                        .when(active, |el| el.bg(CARD).border_l_2().border_color(ACCENT))
+                        .when(active, |el| el.bg(CARD).border_l_2().border_color(style.accent))
                         .when(!active, |el| el.text_color(MUTED).hover(|el| el.bg(ROW_ALT)))
                         .child(
                             div()
                                 .size(px(6.))
                                 .rounded_full()
-                                .when(active, |el| el.bg(ACCENT))
+                                .when(active, |el| el.bg(style.accent))
                                 .when(!active, |el| el.bg(BORDER)),
                         )
                         .child(
@@ -419,19 +419,51 @@ impl BajangApp {
                 )
             },
         );
-        let overlays = STUDY_OVERLAYS.iter().fold(div().flex().flex_col().gap_1(), |col, name| {
-            col.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .text_sm()
-                    .text_color(MUTED)
-                    .child(div().size(px(5.)).rounded_full().bg(ACCENT))
-                    .child(*name),
-            )
-        });
+        let active_style = study_style(&self.defs[self.active_study].study);
+        let toggles = self.chart.overlay_toggles;
+        let overlays = OverlayLayer::ALL.iter().enumerate().fold(
+            div().flex().flex_col().gap_1(),
+            |col, (i, &layer)| {
+                let enabled = layer.is_enabled(&toggles);
+                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    layer.toggle(&mut this.chart.overlay_toggles);
+                    cx.notify();
+                });
+                col.child(
+                    div()
+                        .id(format!("overlay-toggle-{i}"))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_sm()
+                        .border_1()
+                        .when(enabled, |el| {
+                            el.bg(active_style.badge_bg)
+                                .border_color(active_style.box_border)
+                                .text_color(TEXT)
+                        })
+                        .when(!enabled, |el| {
+                            el.bg(ROW_ALT)
+                                .border_color(BORDER)
+                                .text_color(MUTED)
+                        })
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .when(enabled, |el| el.bg(active_style.accent))
+                                .when(!enabled, |el| el.bg(BORDER)),
+                        )
+                        .child(layer.label())
+                        .on_click(listener),
+                )
+            },
+        );
         div()
             .w(px(210.))
             .flex()
@@ -555,8 +587,10 @@ impl BajangApp {
     }
 
     fn render_chart(&mut self, cx: &mut Context<Self>) -> Div {
+        let active_study = &self.defs[self.active_study].study;
         render_chart_panel(
             &self.chart,
+            active_study,
             cx,
             |this, idx, cx| {
                 if this.chart.symbol_index != idx {

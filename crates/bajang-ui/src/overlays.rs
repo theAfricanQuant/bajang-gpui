@@ -1,0 +1,991 @@
+//! Study-driven IB12 overlay computation and GPUI drawing helpers.
+//!
+//! Reuses `bajang_core::studies::measure_ib12` directly for all IB12 level and
+//! outcome calculations so overlay math never diverges from Study Data.
+
+use bajang_core::studies::{measure_ib12, Outcome, SessionRow, Study, IB_BARS};
+use bajang_data::{Bar, Timeframe};
+use gpui::*;
+
+use crate::theme::{c, DOWN_FG, UP_FG};
+
+// ---------------------------------------------------------------- toggles ---
+
+/// Live visibility toggles for each IB12 overlay layer on the active study.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OverlayToggles {
+    pub session_box: bool,
+    pub ib_levels: bool,
+    pub half_ext: bool,
+    pub break_markers: bool,
+}
+
+impl Default for OverlayToggles {
+    fn default() -> Self {
+        Self {
+            session_box: true,
+            ib_levels: true,
+            half_ext: true,
+            break_markers: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayLayer {
+    SessionBox,
+    IbLevels,
+    HalfExt,
+    BreakMarkers,
+}
+
+impl OverlayLayer {
+    pub const ALL: [OverlayLayer; 4] = [
+        OverlayLayer::SessionBox,
+        OverlayLayer::IbLevels,
+        OverlayLayer::HalfExt,
+        OverlayLayer::BreakMarkers,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OverlayLayer::SessionBox => "Session Box",
+            OverlayLayer::IbLevels => "IB High/Low",
+            OverlayLayer::HalfExt => "0.5x Ext",
+            OverlayLayer::BreakMarkers => "Break Markers",
+        }
+    }
+
+    pub fn is_enabled(self, toggles: &OverlayToggles) -> bool {
+        match self {
+            OverlayLayer::SessionBox => toggles.session_box,
+            OverlayLayer::IbLevels => toggles.ib_levels,
+            OverlayLayer::HalfExt => toggles.half_ext,
+            OverlayLayer::BreakMarkers => toggles.break_markers,
+        }
+    }
+
+    pub fn toggle(self, toggles: &mut OverlayToggles) {
+        match self {
+            OverlayLayer::SessionBox => toggles.session_box = !toggles.session_box,
+            OverlayLayer::IbLevels => toggles.ib_levels = !toggles.ib_levels,
+            OverlayLayer::HalfExt => toggles.half_ext = !toggles.half_ext,
+            OverlayLayer::BreakMarkers => toggles.break_markers = !toggles.break_markers,
+        }
+    }
+}
+
+// ------------------------------------------------------------ study style ---
+
+/// Distinct visual identity for each study's overlay layer.
+#[derive(Debug, Clone, Copy)]
+pub struct StudyOverlayStyle {
+    pub short_name: &'static str,
+    pub accent: Rgba,
+    pub box_fill: Rgba,
+    pub box_border: Rgba,
+    pub badge_bg: Rgba,
+    pub ext_color: Rgba,
+}
+
+fn with_alpha(color: Rgba, a: f32) -> Rgba {
+    Rgba {
+        r: color.r,
+        g: color.g,
+        b: color.b,
+        a,
+    }
+}
+
+pub fn study_style(study: &Study) -> StudyOverlayStyle {
+    if study.provenance_kind == "illustrative" {
+        let accent = c(0xa78bfa); // Purple for June (Illustrative)
+        StudyOverlayStyle {
+            short_name: "June",
+            accent,
+            box_fill: with_alpha(accent, 0.13),
+            box_border: with_alpha(accent, 0.42),
+            badge_bg: with_alpha(accent, 0.18),
+            ext_color: with_alpha(accent, 0.65),
+        }
+    } else if study.study_key.contains("ny-open") {
+        let accent = c(0xfbbf24); // Amber for New York Open
+        StudyOverlayStyle {
+            short_name: "New York",
+            accent,
+            box_fill: with_alpha(accent, 0.12),
+            box_border: with_alpha(accent, 0.42),
+            badge_bg: with_alpha(accent, 0.18),
+            ext_color: with_alpha(accent, 0.65),
+        }
+    } else {
+        let accent = c(0x60a5fa); // Blue for London Open
+        StudyOverlayStyle {
+            short_name: "London",
+            accent,
+            box_fill: with_alpha(accent, 0.12),
+            box_border: with_alpha(accent, 0.42),
+            badge_bg: with_alpha(accent, 0.18),
+            ext_color: with_alpha(accent, 0.65),
+        }
+    }
+}
+
+/// UTC session start minute-of-day on 5m bars for empirical studies.
+/// Returns `None` for illustrative studies (which use fixture `SessionRow`s).
+pub fn study_session_start_utc_minutes(study: &Study) -> Option<i64> {
+    if study.provenance_kind == "illustrative" {
+        None
+    } else if study.study_key.contains("ny-open") {
+        Some(13 * 60 + 30) // 13:30 UTC
+    } else {
+        Some(8 * 60) // 08:00 UTC
+    }
+}
+
+// ------------------------------------------------------------ overlay data ---
+
+/// One computed IB12 overlay segment aligned to indices inside `bars`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IbOverlay {
+    pub date: String,
+    pub study_label: &'static str,
+    pub is_fixture: bool,
+    pub ib_start_idx: usize,
+    /// Exclusive bar index of the end of the IB window.
+    pub ib_end_idx: usize,
+    /// Exclusive bar index of the end of the session (where horizontal lines stop).
+    pub session_end_idx: usize,
+    pub ib_high: f64,
+    pub ib_low: f64,
+    pub half_ext_up: f64,
+    pub half_ext_down: f64,
+    pub outcome: Outcome,
+    pub reached_half_ib_ext: bool,
+    pub first_break_up_idx: Option<usize>,
+    pub first_break_down_idx: Option<usize>,
+}
+
+/// Full result of computing overlays for the active study against loaded bars.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayComputation {
+    pub overlays: Vec<IbOverlay>,
+    pub status_chip: Option<String>,
+    pub is_illustrative: bool,
+}
+
+impl OverlayComputation {
+    /// Latest computed overlay segment (used for chart header badge & axis tags).
+    pub fn latest(&self) -> Option<&IbOverlay> {
+        self.overlays.last()
+    }
+}
+
+fn effective_price_digits(study_digits: u32, sample_price: f64) -> u32 {
+    if sample_price.is_finite() && sample_price.abs() < 2.0 {
+        study_digits.max(5)
+    } else {
+        study_digits
+    }
+}
+
+fn to_price_units(price: f64, scale: f64) -> i64 {
+    (price * scale).round() as i64
+}
+
+/// Exact integer-derived 0.5x IB extension levels matching `measure_ib12`.
+fn half_extensions_from_units(ib_high_u: i64, ib_low_u: i64, scale: f64) -> (f64, f64) {
+    let half_width = (ib_high_u - ib_low_u) as i128 as f64 * 0.5;
+    let ext_up = (ib_high_u as f64 + half_width) / scale;
+    let ext_down = (ib_low_u as f64 - half_width) / scale;
+    (ext_up, ext_down)
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
+}
+
+fn iso_date_from_day(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn fixture_session_overlay(
+    row: &SessionRow,
+    study_label: &'static str,
+    price_digits: u32,
+    ib_start_idx: usize,
+    session_end_idx: usize,
+) -> Option<IbOverlay> {
+    if row.outcome == Outcome::Excluded {
+        return None;
+    }
+    let (ib_high, ib_low) = (row.ib_high?, row.ib_low?);
+    let digits = effective_price_digits(price_digits, ib_high);
+    let scale = 10f64.powi(digits as i32);
+    let ib_high_u = to_price_units(ib_high, scale);
+    let ib_low_u = to_price_units(ib_low, scale);
+    let (half_ext_up, half_ext_down) = half_extensions_from_units(ib_high_u, ib_low_u, scale);
+
+    let post_idx = if session_end_idx > ib_start_idx + 1 {
+        Some(ib_start_idx + 1)
+    } else {
+        None
+    };
+    let (first_break_up_idx, first_break_down_idx) = match row.outcome {
+        Outcome::SingleUp => (post_idx, None),
+        Outcome::SingleDown => (None, post_idx),
+        Outcome::DoubleBreak => (post_idx, post_idx),
+        Outcome::NoBreak | Outcome::Excluded => (None, None),
+    };
+
+    Some(IbOverlay {
+        date: row.date.clone(),
+        study_label,
+        is_fixture: true,
+        ib_start_idx,
+        ib_end_idx: ib_start_idx + 1,
+        session_end_idx,
+        ib_high: ib_high_u as f64 / scale,
+        ib_low: ib_low_u as f64 / scale,
+        half_ext_up,
+        half_ext_down,
+        outcome: row.outcome,
+        reached_half_ib_ext: row.reached_half_ib_ext.unwrap_or(false),
+        first_break_up_idx,
+        first_break_down_idx,
+    })
+}
+
+/// Computes fixture overlays aligned to `fixture_bars_from_study` (3 bars per
+/// valid session row).
+fn compute_fixture_overlays(study: &Study, bars: &[Bar], is_illustrative: bool) -> OverlayComputation {
+    let style = study_style(study);
+    let mut overlays = Vec::new();
+    let mut bar_cursor = 0usize;
+
+    for row in &study.sessions {
+        let has_fixture_bar =
+            row.ib_high.is_some() && row.ib_low.is_some() && row.outcome != Outcome::Excluded;
+
+        if has_fixture_bar && bar_cursor + 3 <= bars.len() {
+            if let Some(ov) = fixture_session_overlay(
+                row,
+                style.short_name,
+                study.price_digits,
+                bar_cursor,
+                bar_cursor + 3,
+            ) {
+                overlays.push(ov);
+            }
+            bar_cursor += 3;
+        }
+    }
+
+    // Illustrative June rows have `post_high/post_low == None`, so build
+    // synthetic overlays from the study's non-excluded `SessionRow`s cleanly.
+    if overlays.is_empty() {
+        let valid_rows: Vec<&SessionRow> = study
+            .sessions
+            .iter()
+            .filter(|r| r.outcome != Outcome::Excluded && r.ib_high.is_some() && r.ib_low.is_some())
+            .collect();
+        if let Some(last_row) = valid_rows.last() {
+            let n = bars.len();
+            let (ib_start, session_end) = if n >= 3 {
+                (n.saturating_sub(3), n)
+            } else {
+                (0, n)
+            };
+            if let Some(ov) = fixture_session_overlay(
+                last_row,
+                style.short_name,
+                study.price_digits,
+                ib_start,
+                session_end,
+            ) {
+                overlays.push(ov);
+            }
+        }
+    }
+
+    let status_chip = if is_illustrative {
+        Some("Illustrative fixture".to_string())
+    } else {
+        Some("Offline fixture".to_string())
+    };
+
+    OverlayComputation {
+        overlays,
+        status_chip,
+        is_illustrative,
+    }
+}
+
+/// Computes IB12 overlays for `study` over `bars` at `timeframe`.
+///
+/// - When `is_offline_fixture` is true or `study` is illustrative (June), builds
+///   overlays cleanly from the study's `SessionRow` fixture data.
+/// - On non-5m live timeframes, returns no overlays with an explanatory chip.
+/// - On live 5m bars, locates each UTC session window (`08:00` London, `13:30`
+///   New York), calls `bajang_core::studies::measure_ib12`, and detects first
+///   upside/downside break candles.
+pub fn compute_overlays(
+    study: &Study,
+    timeframe: Timeframe,
+    bars: &[Bar],
+    is_offline_fixture: bool,
+) -> OverlayComputation {
+    let is_illustrative = study.provenance_kind == "illustrative";
+
+    if is_illustrative || is_offline_fixture {
+        return compute_fixture_overlays(study, bars, is_illustrative);
+    }
+
+    if timeframe != Timeframe::M5 {
+        return OverlayComputation {
+            overlays: Vec::new(),
+            status_chip: Some("IB12 overlays use 5m bars".to_string()),
+            is_illustrative: false,
+        };
+    }
+
+    if bars.len() < IB_BARS {
+        return OverlayComputation {
+            overlays: Vec::new(),
+            status_chip: Some("Need 12+ 5m bars for IB12".to_string()),
+            is_illustrative: false,
+        };
+    }
+
+    let style = study_style(study);
+    let Some(start_min) = study_session_start_utc_minutes(study) else {
+        return compute_fixture_overlays(study, bars, true);
+    };
+    let hh = start_min / 60;
+    let mm = start_min % 60;
+
+    // Partition bars by UTC day index.
+    let mut day_runs: Vec<(i64, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < bars.len() {
+        let day = bars[i].timestamp.div_euclid(86_400);
+        let start = i;
+        i += 1;
+        while i < bars.len() && bars[i].timestamp.div_euclid(86_400) == day {
+            i += 1;
+        }
+        day_runs.push((day, start, i));
+    }
+
+    let mut overlays = Vec::new();
+    let mut saw_partial_session = false;
+
+    for (day, run_start, run_end) in day_runs {
+        // Locate the first bar at or after the study's UTC session start minute.
+        let mut session_start = None;
+        for idx in run_start..run_end {
+            let secs = bars[idx].timestamp.rem_euclid(86_400);
+            let min_of_day = secs / 60;
+            if min_of_day == start_min {
+                session_start = Some(idx);
+                break;
+            }
+        }
+        let Some(ib_start_idx) = session_start else {
+            continue;
+        };
+
+        let session_len = run_end - ib_start_idx;
+        if session_len < IB_BARS {
+            saw_partial_session = true;
+            continue;
+        }
+
+        let sample_price = bars[ib_start_idx].close;
+        let digits = effective_price_digits(study.price_digits, sample_price);
+        let scale = 10f64.powi(digits as i32);
+
+        let pairs: Vec<(i64, i64)> = bars[ib_start_idx..run_end]
+            .iter()
+            .map(|b| (to_price_units(b.high, scale), to_price_units(b.low, scale)))
+            .collect();
+
+        // Guard against `measure_ib12` integer overflow when `later_bars` is empty
+        // (exactly 12 bars): `post_high = i64::MIN` would underflow `post_high - ib_high`.
+        let (ib_high, ib_low, outcome, reached_half_ib_ext) = if pairs.len() > IB_BARS {
+            let m = measure_ib12(&pairs, digits);
+            (m.ib_high, m.ib_low, m.outcome, m.reached_half_ib_ext)
+        } else {
+            let ib_h_u = pairs[..IB_BARS].iter().map(|p| p.0).max().unwrap_or(0);
+            let ib_l_u = pairs[..IB_BARS].iter().map(|p| p.1).min().unwrap_or(0);
+            (
+                ib_h_u as f64 / scale,
+                ib_l_u as f64 / scale,
+                Outcome::NoBreak,
+                false,
+            )
+        };
+
+        let ib_high_u = pairs[..IB_BARS].iter().map(|p| p.0).max().unwrap_or(0);
+        let ib_low_u = pairs[..IB_BARS].iter().map(|p| p.1).min().unwrap_or(0);
+        let (half_ext_up, half_ext_down) = half_extensions_from_units(ib_high_u, ib_low_u, scale);
+
+        let mut first_break_up_idx = None;
+        let mut first_break_down_idx = None;
+        for (offset, &(high_u, low_u)) in pairs[IB_BARS..].iter().enumerate() {
+            let abs_idx = ib_start_idx + IB_BARS + offset;
+            if first_break_up_idx.is_none() && high_u > ib_high_u {
+                first_break_up_idx = Some(abs_idx);
+            }
+            if first_break_down_idx.is_none() && low_u < ib_low_u {
+                first_break_down_idx = Some(abs_idx);
+            }
+            if first_break_up_idx.is_some() && first_break_down_idx.is_some() {
+                break;
+            }
+        }
+
+        overlays.push(IbOverlay {
+            date: iso_date_from_day(day),
+            study_label: style.short_name,
+            is_fixture: false,
+            ib_start_idx,
+            ib_end_idx: ib_start_idx + IB_BARS,
+            session_end_idx: run_end,
+            ib_high,
+            ib_low,
+            half_ext_up,
+            half_ext_down,
+            outcome,
+            reached_half_ib_ext,
+            first_break_up_idx,
+            first_break_down_idx,
+        });
+    }
+
+    let status_chip = if overlays.is_empty() {
+        if saw_partial_session {
+            Some(format!("{} {hh:02}:{mm:02} UTC has <12 IB bars", style.short_name))
+        } else {
+            Some(format!("No {} {hh:02}:{mm:02} UTC session in bars", style.short_name))
+        }
+    } else {
+        None
+    };
+
+    OverlayComputation {
+        overlays,
+        status_chip,
+        is_illustrative: false,
+    }
+}
+
+/// Formats a compact active-study badge for the chart header.
+pub fn format_header_badge(
+    study: &Study,
+    computation: &OverlayComputation,
+    format_price_fn: impl Fn(f64) -> String,
+) -> String {
+    let style = study_style(study);
+    let Some(ov) = computation.latest() else {
+        return format!("{} IB12", style.short_name);
+    };
+    let outcome_label = match ov.outcome {
+        Outcome::SingleUp => "Single Up",
+        Outcome::SingleDown => "Single Down",
+        Outcome::DoubleBreak => "Double Break",
+        Outcome::NoBreak => "No Break",
+        Outcome::Excluded => "Excluded",
+    };
+    format!(
+        "{} IB12 · H {} · L {} · {}",
+        style.short_name,
+        format_price_fn(ov.ib_high),
+        format_price_fn(ov.ib_low),
+        outcome_label
+    )
+}
+
+// --------------------------------------------------------- gpui rendering ---
+
+/// Collects visible overlay levels that should be considered when framing the
+/// chart's y-axis so candlesticks remain legible.
+pub fn visible_overlay_levels(
+    overlays: &[IbOverlay],
+    visible_range: &std::ops::Range<usize>,
+    toggles: &OverlayToggles,
+) -> Vec<f64> {
+    if !toggles.ib_levels && !toggles.half_ext && !toggles.session_box {
+        return Vec::new();
+    }
+    let mut levels = Vec::new();
+    for ov in overlays {
+        if ov.session_end_idx <= visible_range.start || ov.ib_start_idx >= visible_range.end {
+            continue;
+        }
+        if toggles.ib_levels || toggles.session_box {
+            levels.push(ov.ib_high);
+            levels.push(ov.ib_low);
+        }
+        if toggles.half_ext {
+            levels.push(ov.half_ext_up);
+            levels.push(ov.half_ext_down);
+        }
+    }
+    levels
+}
+
+/// Paints a horizontal dashed line inside `[x_start, x_end]`.
+fn paint_dashed_hline(
+    window: &mut Window,
+    x_start: f32,
+    x_end: f32,
+    y: f32,
+    thickness: f32,
+    dash_w: f32,
+    gap_w: f32,
+    color: Rgba,
+) {
+    let mut x = x_start;
+    while x < x_end {
+        let seg_w = (x_end - x).min(dash_w);
+        window.paint_quad(fill(
+            Bounds::new(point(px(x), px(y)), size(px(seg_w), px(thickness))),
+            color,
+        ));
+        x += dash_w + gap_w;
+    }
+}
+
+/// Paints the subtle Session Box rectangles BEHIND candlesticks.
+pub fn paint_session_boxes(
+    window: &mut Window,
+    overlays: &[IbOverlay],
+    visible_range: &std::ops::Range<usize>,
+    toggles: &OverlayToggles,
+    style: &StudyOverlayStyle,
+    plot_left: f32,
+    plot_width: f32,
+    slot_w: f32,
+    price_to_y: impl Fn(f64) -> f32,
+    plot_top: f32,
+    price_area_h: f32,
+) {
+    if !toggles.session_box {
+        return;
+    }
+    let plot_right = plot_left + plot_width;
+    let plot_bottom = plot_top + price_area_h;
+
+    for ov in overlays {
+        if ov.ib_end_idx <= visible_range.start || ov.ib_start_idx >= visible_range.end {
+            continue;
+        }
+        let vis_start = ov.ib_start_idx.saturating_sub(visible_range.start);
+        let vis_end = ov
+            .ib_end_idx
+            .saturating_sub(visible_range.start)
+            .min(visible_range.len());
+        let x1 = (plot_left + vis_start as f32 * slot_w).clamp(plot_left, plot_right);
+        let x2 = (plot_left + vis_end as f32 * slot_w).clamp(plot_left, plot_right);
+        if x2 <= x1 {
+            continue;
+        }
+        let y_top = price_to_y(ov.ib_high).clamp(plot_top, plot_bottom);
+        let y_bot = price_to_y(ov.ib_low).clamp(plot_top, plot_bottom);
+        let box_h = (y_bot - y_top).abs().max(2.0);
+        let box_y = y_top.min(y_bot);
+
+        // Filled region
+        window.paint_quad(fill(
+            Bounds::new(point(px(x1), px(box_y)), size(px(x2 - x1), px(box_h))),
+            style.box_fill,
+        ));
+        // Subtle top/bottom/side edges
+        window.paint_quad(fill(
+            Bounds::new(point(px(x1), px(box_y)), size(px(x2 - x1), px(1.0))),
+            style.box_border,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(point(px(x1), px(box_y + box_h - 1.0)), size(px(x2 - x1), px(1.0))),
+            style.box_border,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(point(px(x1), px(box_y)), size(px(1.0), px(box_h))),
+            style.box_border,
+        ));
+        window.paint_quad(fill(
+            Bounds::new(point(px(x2 - 1.0), px(box_y)), size(px(1.0), px(box_h))),
+            style.box_border,
+        ));
+    }
+}
+
+/// Paints IB High/Low lines, 0.5x extension lines, break markers, and right-axis
+/// level tags OVER candlesticks.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_overlay_lines_and_markers(
+    window: &mut Window,
+    cx: &mut App,
+    overlays: &[IbOverlay],
+    visible_range: &std::ops::Range<usize>,
+    visible_bars: &[Bar],
+    toggles: &OverlayToggles,
+    style: &StudyOverlayStyle,
+    plot_left: f32,
+    plot_width: f32,
+    plot_top: f32,
+    price_area_h: f32,
+    price_axis_width: f32,
+    slot_w: f32,
+    price_to_y: impl Fn(f64) -> f32,
+    format_price_fn: impl Fn(f64) -> String,
+) {
+    let plot_right = plot_left + plot_width;
+    let plot_bottom = plot_top + price_area_h;
+
+    let mut latest_visible: Option<&IbOverlay> = None;
+
+    for ov in overlays {
+        if ov.session_end_idx <= visible_range.start || ov.ib_start_idx >= visible_range.end {
+            continue;
+        }
+        latest_visible = Some(ov);
+
+        let vis_start = ov.ib_start_idx.saturating_sub(visible_range.start);
+        let vis_end = ov
+            .session_end_idx
+            .saturating_sub(visible_range.start)
+            .min(visible_range.len());
+        let x1 = (plot_left + vis_start as f32 * slot_w).clamp(plot_left, plot_right);
+        let x2 = (plot_left + vis_end as f32 * slot_w).clamp(plot_left, plot_right);
+        if x2 <= x1 {
+            continue;
+        }
+
+        // 0.5x IB extension dashed lines
+        if toggles.half_ext {
+            for ext_price in [ov.half_ext_up, ov.half_ext_down] {
+                let y = price_to_y(ext_price);
+                if y >= plot_top && y <= plot_bottom {
+                    paint_dashed_hline(window, x1, x2, y, 1.0, 6.0, 4.0, style.ext_color);
+                }
+            }
+        }
+
+        // Crisp IB High / Low solid lines
+        if toggles.ib_levels {
+            for level in [ov.ib_high, ov.ib_low] {
+                let y = price_to_y(level);
+                if y >= plot_top && y <= plot_bottom {
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(x1), px(y - 0.5)), size(px(x2 - x1), px(1.5))),
+                        style.accent,
+                    ));
+                }
+            }
+        }
+
+        // Break markers at the first upside/downside break candle
+        if toggles.break_markers {
+            if let Some(up_abs) = ov.first_break_up_idx {
+                if visible_range.contains(&up_abs) {
+                    let vis_i = up_abs - visible_range.start;
+                    let cx_pos = plot_left + (vis_i as f32 + 0.5) * slot_w;
+                    let bar_high = visible_bars[vis_i].high;
+                    let y = (price_to_y(bar_high) - 9.0).clamp(plot_top + 2.0, plot_bottom - 6.0);
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(cx_pos - 4.0), px(y - 4.0)), size(px(8.0), px(8.0))),
+                        UP_FG,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(cx_pos - 2.0), px(y - 2.0)), size(px(4.0), px(4.0))),
+                        c(0x0b0e14),
+                    ));
+                }
+            }
+            if let Some(dn_abs) = ov.first_break_down_idx {
+                if visible_range.contains(&dn_abs) {
+                    let vis_i = dn_abs - visible_range.start;
+                    let cx_pos = plot_left + (vis_i as f32 + 0.5) * slot_w;
+                    let bar_low = visible_bars[vis_i].low;
+                    let y = (price_to_y(bar_low) + 9.0).clamp(plot_top + 6.0, plot_bottom - 2.0);
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(cx_pos - 4.0), px(y - 4.0)), size(px(8.0), px(8.0))),
+                        DOWN_FG,
+                    ));
+                    window.paint_quad(fill(
+                        Bounds::new(point(px(cx_pos - 2.0), px(y - 2.0)), size(px(4.0), px(4.0))),
+                        c(0x0b0e14),
+                    ));
+                }
+            }
+        }
+    }
+
+    // Subtle right-axis price tags for the active (latest visible) overlay
+    if toggles.ib_levels {
+        if let Some(ov) = latest_visible {
+            for (tag, price) in [("H", ov.ib_high), ("L", ov.ib_low)] {
+                let y = price_to_y(price);
+                if y < plot_top || y > plot_bottom {
+                    continue;
+                }
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(plot_right + 1.0), px(y - 7.0)),
+                        size(px(price_axis_width - 2.0), px(14.0)),
+                    ),
+                    style.badge_bg,
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(plot_right + 1.0), px(y - 7.0)),
+                        size(px(2.0), px(14.0)),
+                    ),
+                    style.accent,
+                ));
+                let text = SharedString::from(format!("{tag} {}", format_price_fn(price)));
+                let run = TextRun {
+                    len: text.len(),
+                    font: font("sans-serif"),
+                    color: style.accent.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(text, px(9.5), &[run], None);
+                let _ = line.paint(
+                    point(px(plot_right + 6.0), px(y - 5.5)),
+                    px(12.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ tests ---
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bajang_core::studies::{august_london_study, august_new_york_study, june_study};
+
+    fn make_bar(ts: i64, open: f64, high: f64, low: f64, close: f64) -> Bar {
+        Bar {
+            timestamp: ts,
+            open,
+            high,
+            low,
+            close,
+            volume: 100.0,
+        }
+    }
+
+    fn day_ts(day_index: i64, hour: i64, minute: i64) -> i64 {
+        // 2026-08-03T00:00:00Z + day_index * 86400 + hour * 3600 + minute * 60
+        1_785_715_200 + day_index * 86_400 + hour * 3_600 + minute * 60
+    }
+
+    /// Builds a 5m session starting at `(hour, minute)` with `IB_BARS` bars
+    /// inside `[low, high]`, followed by `post_bars` (high, low) pairs.
+    fn build_session_bars(
+        day_index: i64,
+        hour: i64,
+        minute: i64,
+        ib_high: f64,
+        ib_low: f64,
+        post_bars: &[(f64, f64)],
+    ) -> Vec<Bar> {
+        let start = day_ts(day_index, hour, minute);
+        let mid = (ib_high + ib_low) * 0.5;
+        let mut bars = Vec::with_capacity(IB_BARS + post_bars.len());
+        for i in 0..IB_BARS {
+            let h = if i == 2 { ib_high } else { mid + 1.0 };
+            let l = if i == 5 { ib_low } else { mid - 1.0 };
+            bars.push(make_bar(start + (i as i64) * 300, mid, h, l, mid));
+        }
+        for (j, &(h, l)) in post_bars.iter().enumerate() {
+            let ts = start + ((IB_BARS + j) as i64) * 300;
+            bars.push(make_bar(ts, mid, h, l, (h + l) * 0.5));
+        }
+        bars
+    }
+
+    #[::core::prelude::v1::test]
+    fn overlay_levels_match_measure_ib12_exactly() {
+        let study = august_london_study();
+        let bars = build_session_bars(
+            0,
+            8,
+            0,
+            3618.20,
+            3609.40,
+            &[(3617.00, 3610.00), (3620.50, 3612.00), (3623.00, 3615.00)],
+        );
+
+        let scale = 10f64.powi(study.price_digits as i32);
+        let pairs: Vec<(i64, i64)> = bars
+            .iter()
+            .map(|b| ((b.high * scale).round() as i64, (b.low * scale).round() as i64))
+            .collect();
+        let expected = measure_ib12(&pairs, study.price_digits);
+
+        let comp = compute_overlays(&study, Timeframe::M5, &bars, false);
+        assert_eq!(comp.overlays.len(), 1);
+        assert!(!comp.is_illustrative);
+        assert!(comp.status_chip.is_none());
+
+        let ov = &comp.overlays[0];
+        assert!((ov.ib_high - expected.ib_high).abs() < 1e-9);
+        assert!((ov.ib_low - expected.ib_low).abs() < 1e-9);
+        assert_eq!(ov.outcome, expected.outcome);
+        assert_eq!(ov.reached_half_ib_ext, expected.reached_half_ib_ext);
+        assert_eq!(ov.ib_start_idx, 0);
+        assert_eq!(ov.ib_end_idx, IB_BARS);
+        assert_eq!(ov.session_end_idx, bars.len());
+        // Width = 8.80, 0.5x = 4.40 -> up = 3622.60, down = 3605.00
+        assert!((ov.half_ext_up - 3622.60).abs() < 1e-9);
+        assert!((ov.half_ext_down - 3605.00).abs() < 1e-9);
+    }
+
+    #[::core::prelude::v1::test]
+    fn london_and_new_york_select_distinct_utc_windows() {
+        let mut bars = build_session_bars(0, 8, 0, 3610.0, 3600.0, &[(3612.0, 3602.0)]);
+        // Gap bars between London and NY are not needed; NY starts at 13:30 UTC.
+        bars.extend(build_session_bars(
+            0,
+            13,
+            30,
+            3650.0,
+            3635.0,
+            &[(3648.0, 3630.0)],
+        ));
+
+        let london = august_london_study();
+        let ny = august_new_york_study();
+
+        let london_comp = compute_overlays(&london, Timeframe::M5, &bars, false);
+        assert_eq!(london_comp.overlays.len(), 1);
+        assert_eq!(london_comp.overlays[0].ib_start_idx, 0);
+        assert!((london_comp.overlays[0].ib_high - 3610.0).abs() < 1e-9);
+        assert_eq!(london_comp.overlays[0].outcome, Outcome::SingleUp);
+
+        let ny_comp = compute_overlays(&ny, Timeframe::M5, &bars, false);
+        assert_eq!(ny_comp.overlays.len(), 1);
+        assert_eq!(ny_comp.overlays[0].ib_start_idx, 13);
+        assert!((ny_comp.overlays[0].ib_high - 3650.0).abs() < 1e-9);
+        assert_eq!(ny_comp.overlays[0].outcome, Outcome::SingleDown);
+    }
+
+    #[::core::prelude::v1::test]
+    fn break_markers_detect_all_four_outcomes() {
+        let study = august_london_study();
+
+        // SingleUp
+        let up_bars = build_session_bars(
+            0,
+            8,
+            0,
+            100.0,
+            90.0,
+            &[(99.0, 91.0), (102.0, 95.0), (106.0, 99.0)],
+        );
+        let up_ov = &compute_overlays(&study, Timeframe::M5, &up_bars, false).overlays[0];
+        assert_eq!(up_ov.outcome, Outcome::SingleUp);
+        assert_eq!(up_ov.first_break_up_idx, Some(IB_BARS + 1));
+        assert_eq!(up_ov.first_break_down_idx, None);
+
+        // SingleDown
+        let dn_bars = build_session_bars(
+            0,
+            8,
+            0,
+            100.0,
+            90.0,
+            &[(99.0, 90.0), (98.0, 88.5)],
+        );
+        let dn_ov = &compute_overlays(&study, Timeframe::M5, &dn_bars, false).overlays[0];
+        assert_eq!(dn_ov.outcome, Outcome::SingleDown);
+        assert_eq!(dn_ov.first_break_up_idx, None);
+        assert_eq!(dn_ov.first_break_down_idx, Some(IB_BARS + 1));
+
+        // DoubleBreak
+        let db_bars = build_session_bars(
+            0,
+            8,
+            0,
+            100.0,
+            90.0,
+            &[(101.0, 92.0), (99.0, 91.0), (97.0, 87.0)],
+        );
+        let db_ov = &compute_overlays(&study, Timeframe::M5, &db_bars, false).overlays[0];
+        assert_eq!(db_ov.outcome, Outcome::DoubleBreak);
+        assert_eq!(db_ov.first_break_up_idx, Some(IB_BARS));
+        assert_eq!(db_ov.first_break_down_idx, Some(IB_BARS + 2));
+
+        // NoBreak
+        let nb_bars = build_session_bars(
+            0,
+            8,
+            0,
+            100.0,
+            90.0,
+            &[(100.0, 90.0), (99.5, 90.5)],
+        );
+        let nb_ov = &compute_overlays(&study, Timeframe::M5, &nb_bars, false).overlays[0];
+        assert_eq!(nb_ov.outcome, Outcome::NoBreak);
+        assert_eq!(nb_ov.first_break_up_idx, None);
+        assert_eq!(nb_ov.first_break_down_idx, None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn handles_empty_short_exact12_non5m_and_illustrative_safely() {
+        let london = august_london_study();
+        let june = june_study();
+
+        // Empty bars
+        let empty = compute_overlays(&london, Timeframe::M5, &[], false);
+        assert!(empty.overlays.is_empty());
+        assert!(empty.status_chip.is_some());
+
+        // Short (< 12 bars)
+        let short_bars = build_session_bars(0, 8, 0, 100.0, 90.0, &[])[..7].to_vec();
+        let short = compute_overlays(&london, Timeframe::M5, &short_bars, false);
+        assert!(short.overlays.is_empty());
+        assert!(short.status_chip.is_some());
+
+        // Exact 12 bars (0 post-IB bars) must not overflow in measure_ib12
+        let exact12 = build_session_bars(0, 8, 0, 100.0, 90.0, &[]);
+        assert_eq!(exact12.len(), IB_BARS);
+        let ex_comp = compute_overlays(&london, Timeframe::M5, &exact12, false);
+        assert_eq!(ex_comp.overlays.len(), 1);
+        assert_eq!(ex_comp.overlays[0].outcome, Outcome::NoBreak);
+
+        // Non-5m timeframe
+        let full = build_session_bars(0, 8, 0, 100.0, 90.0, &[(105.0, 95.0)]);
+        let h1 = compute_overlays(&london, Timeframe::H1, &full, false);
+        assert!(h1.overlays.is_empty());
+        assert_eq!(h1.status_chip.as_deref(), Some("IB12 overlays use 5m bars"));
+
+        // June (Illustrative) always produces labeled illustrative overlay
+        let june_comp = compute_overlays(&june, Timeframe::M5, &full, false);
+        assert!(june_comp.is_illustrative);
+        assert_eq!(june_comp.status_chip.as_deref(), Some("Illustrative fixture"));
+        assert!(!june_comp.overlays.is_empty());
+    }
+}
