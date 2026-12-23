@@ -29,6 +29,12 @@ pub struct OverlayToggles {
     pub ib_levels: bool,
     pub half_ext: bool,
     pub break_markers: bool,
+    /// Slice 8b: subtle 25% / 50% / 75% midlines inside the IB range.
+    /// Off by default.
+    pub quadrants: bool,
+    /// Slice 8b: ±1.0× IB-width projection lines beyond IB High/Low.
+    /// Off by default.
+    pub ext_1x: bool,
 }
 
 impl Default for OverlayToggles {
@@ -38,6 +44,8 @@ impl Default for OverlayToggles {
             ib_levels: true,
             half_ext: true,
             break_markers: true,
+            quadrants: false,
+            ext_1x: false,
         }
     }
 }
@@ -99,7 +107,7 @@ pub struct StudyOverlayStyle {
     pub ext_color: Rgba,
 }
 
-fn with_alpha(color: Rgba, a: f32) -> Rgba {
+pub fn with_alpha(color: Rgba, a: f32) -> Rgba {
     Rgba {
         r: color.r,
         g: color.g,
@@ -672,7 +680,11 @@ pub fn visible_overlay_levels(
     visible_range: &std::ops::Range<usize>,
     toggles: &OverlayToggles,
 ) -> Vec<f64> {
-    if !toggles.ib_levels && !toggles.half_ext && !toggles.session_box {
+    if !toggles.ib_levels
+        && !toggles.half_ext
+        && !toggles.session_box
+        && !toggles.ext_1x
+    {
         return Vec::new();
     }
     let mut levels = Vec::new();
@@ -688,12 +700,17 @@ pub fn visible_overlay_levels(
             levels.push(ov.half_ext_up);
             levels.push(ov.half_ext_down);
         }
+        if toggles.ext_1x {
+            let width = ov.ib_high - ov.ib_low;
+            levels.push(ov.ib_high + width);
+            levels.push(ov.ib_low - width);
+        }
     }
     levels
 }
 
 /// Paints a horizontal dashed line inside `[x_start, x_end]`.
-fn paint_dashed_hline(
+pub fn paint_dashed_hline(
     window: &mut Window,
     x_start: f32,
     x_end: f32,

@@ -15,9 +15,15 @@ use bajang_data::{fetch_yahoo_bars, Bar, DataError, FileBarCache, Timeframe};
 use gpui::prelude::*;
 use gpui::*;
 
+use crate::extra_studies::{
+    ib_study_status, paint_gap_fill, paint_ib_quadrants_and_ext, paint_midnight_open,
+    paint_session_pivots, paint_weekly_open, status_meta, to_ohlcv_bars, ExtraStudy,
+    ExtraStudyData,
+};
 use crate::overlays::{
     compute_overlays, format_header_badge, paint_overlay_lines_and_markers, paint_session_boxes,
-    study_style, visible_overlay_levels, OverlayToggles, DEFAULT_IB_BARS,
+    study_style, visible_overlay_levels, with_alpha, OverlayComputation, OverlayToggles,
+    StudyOverlayStyle, DEFAULT_IB_BARS,
 };
 use crate::theme::{
     c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG,
@@ -178,20 +184,6 @@ impl IndicatorKind {
             IndicatorKind::Rsi14 => toggles.rsi14 = !toggles.rsi14,
         }
     }
-}
-
-/// Converts `bajang_data::Bar` slices into `bajang_core::indicators::OhlcvBar`.
-pub fn to_ohlcv_bars(bars: &[Bar]) -> Vec<OhlcvBar> {
-    bars.iter()
-        .map(|b| OhlcvBar {
-            timestamp: b.timestamp,
-            open: b.open,
-            high: b.high,
-            low: b.low,
-            close: b.close,
-            volume: b.volume,
-        })
-        .collect()
 }
 
 /// Precomputed indicator series aligned 1:1 with `bars`.
@@ -1001,6 +993,7 @@ impl ChartState {
 pub fn render_chart_panel<V: 'static>(
     state: &ChartState,
     active_study: &Study,
+    active_extra: Option<ExtraStudy>,
     cx: &mut Context<V>,
     on_select_symbol: impl Fn(&mut V, usize, &mut Context<V>) + 'static + Clone,
     on_select_tf: impl Fn(&mut V, Timeframe, &mut Context<V>) + 'static + Clone,
@@ -1023,11 +1016,52 @@ pub fn render_chart_panel<V: 'static>(
     let badge_label = state.source.badge_text();
 
     let is_offline = state.source == DataSource::OfflineFixture;
-    let overlay_comp = compute_overlays(active_study, tf, &state.bars, is_offline, state.ib_bars);
-    let overlay_style = study_style(active_study);
-    let study_badge_text =
-        format_header_badge(active_study, &overlay_comp, state.ib_bars, format_price);
+    // Extra studies (Slice 8b) draw only their own overlays; session studies
+    // keep the IB machinery.
+    let overlay_comp = match active_extra {
+        Some(_) => OverlayComputation {
+            overlays: Vec::new(),
+            status_chip: None,
+            is_illustrative: false,
+        },
+        None => compute_overlays(active_study, tf, &state.bars, is_offline, state.ib_bars),
+    };
+    let extra_data: Option<ExtraStudyData> =
+        active_extra.map(|_| ExtraStudyData::compute(&state.bars));
+    let (overlay_style, study_badge_text) = match active_extra {
+        Some(es) => {
+            let accent = es.accent();
+            (
+                StudyOverlayStyle {
+                    short_name: es.label(),
+                    accent,
+                    box_fill: with_alpha(accent, 0.12),
+                    box_border: with_alpha(accent, 0.45),
+                    badge_bg: ROW_ALT,
+                    ext_color: accent,
+                },
+                es.label().to_string(),
+            )
+        }
+        None => (
+            study_style(active_study),
+            format_header_badge(active_study, &overlay_comp, state.ib_bars, format_price),
+        ),
+    };
     let overlay_status_chip = overlay_comp.status_chip.clone();
+    // Live StudyStatus pill: Gap Fill uses the core study status; session
+    // studies derive Forming / In Play / Completed from the latest overlay.
+    let status_pill: Option<(&'static str, Rgba, Rgba)> = match active_extra {
+        Some(ExtraStudy::GapFill) => extra_data
+            .as_ref()
+            .and_then(|d| d.gap_fill)
+            .map(|g| status_meta(g.status)),
+        _ => overlay_comp
+            .overlays
+            .last()
+            .and_then(|ov| ib_study_status(ov, &state.bars))
+            .map(status_meta),
+    };
 
     let ind_toggles = state.indicator_toggles;
     let ind_active_count = ind_toggles.active_count();
@@ -1184,6 +1218,19 @@ pub fn render_chart_panel<V: 'static>(
                 .text_color(overlay_style.accent)
                 .child(study_badge_text),
         )
+        .when_some(status_pill, |el, (label, fg, bg)| {
+            el.child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(bg)
+                    .text_color(fg)
+                    .child(label),
+            )
+        })
         .when_some(overlay_status_chip, |el, chip| {
             el.child(
                 div()
@@ -1420,6 +1467,8 @@ pub fn render_chart_panel<V: 'static>(
     let toggles_for_canvas = state.overlay_toggles;
     let style_for_canvas = overlay_style;
     let visible_range_for_canvas = range.clone();
+    let all_bars_for_canvas: Vec<Bar> = state.bars.clone();
+    let extra_canvas: Option<(ExtraStudy, ExtraStudyData)> = active_extra.zip(extra_data);
 
     let vis_sma20: Option<Vec<Option<f64>>> = indicators.sma20.map(|s| s[range.clone()].to_vec());
     let vis_ema20: Option<Vec<Option<f64>>> = indicators.ema20.map(|s| s[range.clone()].to_vec());
@@ -1505,11 +1554,14 @@ pub fn render_chart_panel<V: 'static>(
             };
             let vol_gap = if has_volume { 6.0 } else { 0.0 };
             let price_area_h = (upper_height - vol_area_h - vol_gap).max(10.0);
-            let extra_levels = visible_overlay_levels(
+            let mut extra_levels = visible_overlay_levels(
                 &overlays_for_canvas,
                 &visible_range_for_canvas,
                 &toggles_for_canvas,
             );
+            if let Some((es, ref data)) = extra_canvas {
+                extra_levels.extend(data.levels(es));
+            }
             let scale = PriceScale::from_bars_with_levels(
                 &visible_bars,
                 &extra_levels,
@@ -1657,6 +1709,99 @@ pub fn render_chart_panel<V: 'static>(
                 |p| scale.price_to_y(p),
                 format_price,
             );
+
+            // Slice 8b IB extras: quadrant midlines + ±1.0x IB-width projections
+            paint_ib_quadrants_and_ext(
+                window,
+                &overlays_for_canvas,
+                &visible_range_for_canvas,
+                &toggles_for_canvas,
+                &style_for_canvas,
+                plot_left,
+                plot_width,
+                plot_top,
+                price_area_h,
+                slot_w,
+                |p| scale.price_to_y(p),
+            );
+
+            // Slice 8b extra studies: only the active study's overlays are drawn
+            if let Some((es, ref data)) = extra_canvas {
+                let plot_bottom = plot_top + price_area_h;
+                match es {
+                    ExtraStudy::GapFill => {
+                        if let Some(g) = &data.gap_fill {
+                            paint_gap_fill(
+                                window,
+                                cx,
+                                g,
+                                &all_bars_for_canvas,
+                                &visible_range_for_canvas,
+                                plot_left,
+                                plot_width,
+                                plot_top,
+                                price_area_h,
+                                PRICE_AXIS_WIDTH,
+                                slot_w,
+                                |p| scale.price_to_y(p),
+                                format_price,
+                            );
+                        }
+                    }
+                    ExtraStudy::MidnightOpen => {
+                        if let Some((idx, price)) = data.midnight_open {
+                            paint_midnight_open(
+                                window,
+                                cx,
+                                idx,
+                                price,
+                                &visible_range_for_canvas,
+                                plot_left,
+                                plot_width,
+                                plot_top,
+                                price_area_h,
+                                PRICE_AXIS_WIDTH,
+                                slot_w,
+                                |p| scale.price_to_y(p),
+                                format_price,
+                            );
+                        }
+                    }
+                    ExtraStudy::WeeklyOpen => {
+                        if let Some((idx, price)) = data.weekly_open {
+                            paint_weekly_open(
+                                window,
+                                cx,
+                                idx,
+                                price,
+                                plot_left,
+                                plot_width,
+                                plot_top,
+                                plot_bottom,
+                                PRICE_AXIS_WIDTH,
+                                |p| scale.price_to_y(p),
+                                format_price,
+                            );
+                        }
+                    }
+                    ExtraStudy::SessionPivots => {
+                        if let Some(pivots) = &data.pivots {
+                            paint_session_pivots(
+                                window,
+                                cx,
+                                pivots,
+                                plot_left,
+                                plot_width,
+                                plot_top,
+                                plot_bottom,
+                                PRICE_AXIS_WIDTH,
+                                |p| scale.price_to_y(p),
+                                format_price,
+                            );
+                        }
+                    }
+                }
+            }
 
             // Indicator line overlays (SMA 20, EMA 20, VWAP)
             let price_bottom = plot_top + price_area_h;
