@@ -61,10 +61,6 @@ pub const SYMBOL_PRESETS: &[SymbolPreset] = &[
         label: "Gold Futures",
     },
     SymbolPreset {
-        ticker: "XAUUSD=X",
-        label: "XAU/USD",
-    },
-    SymbolPreset {
         ticker: "SPY",
         label: "SPY",
     },
@@ -623,7 +619,11 @@ pub struct ChartState {
 
 impl ChartState {
     pub fn new(initial_study: &Study) -> Self {
-        let symbol = SYMBOL_PRESETS[0].ticker;
+        let default_symbol_idx = SYMBOL_PRESETS
+            .iter()
+            .position(|p| p.ticker == "GC=F")
+            .unwrap_or(0);
+        let symbol = SYMBOL_PRESETS[default_symbol_idx].ticker;
         let tf = Timeframe::M5;
 
         // Immediately hydrate from disk cache if present (no network wait),
@@ -667,7 +667,7 @@ impl ChartState {
         viewport.clamp(bars.len());
 
         Self {
-            symbol_index: 0,
+            symbol_index: default_symbol_idx,
             timeframe: tf,
             bars,
             source,
