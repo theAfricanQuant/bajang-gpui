@@ -1,7 +1,9 @@
 //! Study-driven IB12 overlay computation and GPUI drawing helpers.
 //!
-//! Reuses `bajang_core::studies::measure_ib12` directly for all IB12 level and
-//! outcome calculations so overlay math never diverges from Study Data.
+//! Uses `bajang_core::studies::measure_ib12` for IB12 level and 0.5x extension
+//! parity, while live break detection and outcome classification require a
+//! candle **close** strictly beyond IB High (`close > ib_high`) or IB Low
+//! (`close < ib_low`). Wick-only pokes never trigger a break or marker.
 
 use bajang_core::studies::{measure_ib12, Outcome, SessionRow, Study, IB_BARS};
 use bajang_data::{Bar, Timeframe};
@@ -282,6 +284,47 @@ fn half_extensions_from_units(ib_high_u: i64, ib_low_u: i64, scale: f64) -> (f64
     (ext_up, ext_down)
 }
 
+/// Detects IB breaks confirmed strictly by candle **close**:
+/// - upside break: `bar.close > ib_high`
+/// - downside break: `bar.close < ib_low`
+///
+/// Wick-only pokes (`high > ib_high` with `close <= ib_high`, or
+/// `low < ib_low` with `close >= ib_low`) never count as a break or place a
+/// break marker.
+fn detect_close_breaks(
+    session_bars: &[Bar],
+    ib_bars: usize,
+    ib_high_u: i64,
+    ib_low_u: i64,
+    ib_start_idx: usize,
+    scale: f64,
+) -> (Outcome, Option<usize>, Option<usize>) {
+    let mut first_break_up_idx = None;
+    let mut first_break_down_idx = None;
+    if session_bars.len() > ib_bars {
+        for (offset, bar) in session_bars[ib_bars..].iter().enumerate() {
+            let close_u = to_price_units(bar.close, scale);
+            let abs_idx = ib_start_idx + ib_bars + offset;
+            if first_break_up_idx.is_none() && close_u > ib_high_u {
+                first_break_up_idx = Some(abs_idx);
+            }
+            if first_break_down_idx.is_none() && close_u < ib_low_u {
+                first_break_down_idx = Some(abs_idx);
+            }
+            if first_break_up_idx.is_some() && first_break_down_idx.is_some() {
+                break;
+            }
+        }
+    }
+    let outcome = match (first_break_up_idx.is_some(), first_break_down_idx.is_some()) {
+        (false, false) => Outcome::NoBreak,
+        (true, false) => Outcome::SingleUp,
+        (false, true) => Outcome::SingleDown,
+        (true, true) => Outcome::DoubleBreak,
+    };
+    (outcome, first_break_up_idx, first_break_down_idx)
+}
+
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -504,7 +547,8 @@ pub fn compute_overlays(
         let digits = effective_price_digits(study.price_digits, sample_price);
         let scale = 10f64.powi(digits as i32);
 
-        let pairs: Vec<(i64, i64)> = bars[ib_start_idx..run_end]
+        let session_bars = &bars[ib_start_idx..run_end];
+        let pairs: Vec<(i64, i64)> = session_bars
             .iter()
             .map(|b| (to_price_units(b.high, scale), to_price_units(b.low, scale)))
             .collect();
@@ -513,33 +557,20 @@ pub fn compute_overlays(
         let ib_low_u = pairs[..ib_bars].iter().map(|p| p.1).min().unwrap_or(0);
         let (half_ext_up, half_ext_down) = half_extensions_from_units(ib_high_u, ib_low_u, scale);
 
-        // When ib_bars == 12 with non-empty post-IB bars, delegate directly to
-        // `bajang_core::studies::measure_ib12` to preserve 100% parity.
-        // For all other ib_bars (or empty post-IB bars), use the exact same
-        // integer-unit rules without triggering `measure_ib12`'s empty-later underflow.
-        let (ib_high, ib_low, outcome, reached_half_ib_ext) =
+        // When ib_bars == 12 with non-empty post-IB bars, reuse
+        // `bajang_core::studies::measure_ib12` for exact IB High/Low levels and
+        // 0.5x extension reach (leaving `measure_ib12` untouched). Live break
+        // markers and outcome classification ALWAYS use close-confirmed breaks.
+        let (ib_high, ib_low, reached_half_ib_ext) =
             if ib_bars == IB_BARS && pairs.len() > IB_BARS {
                 let m = measure_ib12(&pairs, digits);
-                (m.ib_high, m.ib_low, m.outcome, m.reached_half_ib_ext)
+                (m.ib_high, m.ib_low, m.reached_half_ib_ext)
             } else if pairs.len() == ib_bars {
-                (
-                    ib_high_u as f64 / scale,
-                    ib_low_u as f64 / scale,
-                    Outcome::NoBreak,
-                    false,
-                )
+                (ib_high_u as f64 / scale, ib_low_u as f64 / scale, false)
             } else {
                 let later = &pairs[ib_bars..];
                 let post_high_u = later.iter().map(|p| p.0).max().unwrap_or(ib_high_u);
                 let post_low_u = later.iter().map(|p| p.1).min().unwrap_or(ib_low_u);
-                let broke_up = post_high_u > ib_high_u;
-                let broke_down = post_low_u < ib_low_u;
-                let outcome = match (broke_up, broke_down) {
-                    (false, false) => Outcome::NoBreak,
-                    (true, false) => Outcome::SingleUp,
-                    (false, true) => Outcome::SingleDown,
-                    (true, true) => Outcome::DoubleBreak,
-                };
                 let width = (ib_high_u as i128) - (ib_low_u as i128);
                 let up_reach = (post_high_u as i128) - (ib_high_u as i128);
                 let dn_reach = (ib_low_u as i128) - (post_low_u as i128);
@@ -547,25 +578,18 @@ pub fn compute_overlays(
                 (
                     ib_high_u as f64 / scale,
                     ib_low_u as f64 / scale,
-                    outcome,
                     reached_half_ib_ext,
                 )
             };
 
-        let mut first_break_up_idx = None;
-        let mut first_break_down_idx = None;
-        for (offset, &(high_u, low_u)) in pairs[ib_bars..].iter().enumerate() {
-            let abs_idx = ib_start_idx + ib_bars + offset;
-            if first_break_up_idx.is_none() && high_u > ib_high_u {
-                first_break_up_idx = Some(abs_idx);
-            }
-            if first_break_down_idx.is_none() && low_u < ib_low_u {
-                first_break_down_idx = Some(abs_idx);
-            }
-            if first_break_up_idx.is_some() && first_break_down_idx.is_some() {
-                break;
-            }
-        }
+        let (outcome, first_break_up_idx, first_break_down_idx) = detect_close_breaks(
+            session_bars,
+            ib_bars,
+            ib_high_u,
+            ib_low_u,
+            ib_start_idx,
+            scale,
+        );
 
         overlays.push(IbOverlay {
             date: iso_date_from_day(day),
@@ -925,14 +949,14 @@ mod tests {
     }
 
     /// Builds a 5m session starting at `(hour, minute)` with `IB_BARS` bars
-    /// inside `[low, high]`, followed by `post_bars` (high, low) pairs.
-    fn build_session_bars(
+    /// inside `[low, high]`, followed by `post_bars` `(high, low, close)` tuples.
+    fn build_session_bars_with_closes(
         day_index: i64,
         hour: i64,
         minute: i64,
         ib_high: f64,
         ib_low: f64,
-        post_bars: &[(f64, f64)],
+        post_bars: &[(f64, f64, f64)],
     ) -> Vec<Bar> {
         let start = day_ts(day_index, hour, minute);
         let mid = (ib_high + ib_low) * 0.5;
@@ -942,11 +966,28 @@ mod tests {
             let l = if i == 5 { ib_low } else { mid - 1.0 };
             bars.push(make_bar(start + (i as i64) * 300, mid, h, l, mid));
         }
-        for (j, &(h, l)) in post_bars.iter().enumerate() {
+        for (j, &(h, l, c)) in post_bars.iter().enumerate() {
             let ts = start + ((IB_BARS + j) as i64) * 300;
-            bars.push(make_bar(ts, mid, h, l, (h + l) * 0.5));
+            bars.push(make_bar(ts, mid, h, l, c));
         }
         bars
+    }
+
+    /// Builds a 5m session starting at `(hour, minute)` with `IB_BARS` bars
+    /// inside `[low, high]`, followed by `post_bars` `(high, low)` pairs.
+    fn build_session_bars(
+        day_index: i64,
+        hour: i64,
+        minute: i64,
+        ib_high: f64,
+        ib_low: f64,
+        post_bars: &[(f64, f64)],
+    ) -> Vec<Bar> {
+        let with_closes: Vec<(f64, f64, f64)> = post_bars
+            .iter()
+            .map(|&(h, l)| (h, l, (h + l) * 0.5))
+            .collect();
+        build_session_bars_with_closes(day_index, hour, minute, ib_high, ib_low, &with_closes)
     }
 
     #[::core::prelude::v1::test]
@@ -990,14 +1031,21 @@ mod tests {
     #[::core::prelude::v1::test]
     fn london_and_new_york_select_distinct_utc_windows() {
         // 2026-08-03 is summer DST: London 07:00 UTC (BST), New York 13:30 UTC (EDT).
-        let mut bars = build_session_bars(0, 7, 0, 3610.0, 3600.0, &[(3612.0, 3602.0)]);
-        bars.extend(build_session_bars(
+        let mut bars = build_session_bars_with_closes(
+            0,
+            7,
+            0,
+            3610.0,
+            3600.0,
+            &[(3612.0, 3602.0, 3611.2)],
+        );
+        bars.extend(build_session_bars_with_closes(
             0,
             13,
             30,
             3650.0,
             3635.0,
-            &[(3648.0, 3630.0)],
+            &[(3648.0, 3630.0, 3633.5)],
         ));
 
         let london = august_london_study();
@@ -1021,13 +1069,13 @@ mod tests {
         let study = august_london_study();
 
         // SingleUp (2026-08-03 is BST -> London 07:00 UTC)
-        let up_bars = build_session_bars(
+        let up_bars = build_session_bars_with_closes(
             0,
             7,
             0,
             100.0,
             90.0,
-            &[(99.0, 91.0), (102.0, 95.0), (106.0, 99.0)],
+            &[(99.0, 91.0, 95.0), (102.0, 95.0, 101.0), (106.0, 99.0, 104.0)],
         );
         let up_ov = &compute_overlays(&study, Timeframe::M5, &up_bars, false, DEFAULT_IB_BARS).overlays[0];
         assert_eq!(up_ov.outcome, Outcome::SingleUp);
@@ -1035,13 +1083,13 @@ mod tests {
         assert_eq!(up_ov.first_break_down_idx, None);
 
         // SingleDown
-        let dn_bars = build_session_bars(
+        let dn_bars = build_session_bars_with_closes(
             0,
             7,
             0,
             100.0,
             90.0,
-            &[(99.0, 90.0), (98.0, 88.5)],
+            &[(99.0, 90.0, 94.0), (98.0, 88.5, 89.2)],
         );
         let dn_ov = &compute_overlays(&study, Timeframe::M5, &dn_bars, false, DEFAULT_IB_BARS).overlays[0];
         assert_eq!(dn_ov.outcome, Outcome::SingleDown);
@@ -1049,13 +1097,13 @@ mod tests {
         assert_eq!(dn_ov.first_break_down_idx, Some(IB_BARS + 1));
 
         // DoubleBreak
-        let db_bars = build_session_bars(
+        let db_bars = build_session_bars_with_closes(
             0,
             7,
             0,
             100.0,
             90.0,
-            &[(101.0, 92.0), (99.0, 91.0), (97.0, 87.0)],
+            &[(101.0, 92.0, 100.5), (99.0, 91.0, 95.0), (97.0, 87.0, 88.5)],
         );
         let db_ov = &compute_overlays(&study, Timeframe::M5, &db_bars, false, DEFAULT_IB_BARS).overlays[0];
         assert_eq!(db_ov.outcome, Outcome::DoubleBreak);
@@ -1063,18 +1111,74 @@ mod tests {
         assert_eq!(db_ov.first_break_down_idx, Some(IB_BARS + 2));
 
         // NoBreak
-        let nb_bars = build_session_bars(
+        let nb_bars = build_session_bars_with_closes(
             0,
             7,
             0,
             100.0,
             90.0,
-            &[(100.0, 90.0), (99.5, 90.5)],
+            &[(100.0, 90.0, 95.0), (99.5, 90.5, 94.0)],
         );
         let nb_ov = &compute_overlays(&study, Timeframe::M5, &nb_bars, false, DEFAULT_IB_BARS).overlays[0];
         assert_eq!(nb_ov.outcome, Outcome::NoBreak);
         assert_eq!(nb_ov.first_break_up_idx, None);
         assert_eq!(nb_ov.first_break_down_idx, None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn wick_only_pokes_do_not_trigger_close_based_breaks() {
+        let study = august_london_study();
+
+        // Upside wick above IB High (100.0), close at or below 100.0 -> NoBreak
+        let wick_up = build_session_bars_with_closes(
+            0,
+            7,
+            0,
+            100.0,
+            90.0,
+            &[(103.5, 95.0, 99.8), (102.0, 96.0, 100.0)],
+        );
+        let up_ov =
+            &compute_overlays(&study, Timeframe::M5, &wick_up, false, DEFAULT_IB_BARS).overlays[0];
+        assert_eq!(up_ov.outcome, Outcome::NoBreak);
+        assert_eq!(up_ov.first_break_up_idx, None);
+        assert_eq!(up_ov.first_break_down_idx, None);
+
+        // Downside wick below IB Low (90.0), close at or above 90.0 -> NoBreak
+        let wick_dn = build_session_bars_with_closes(
+            0,
+            7,
+            0,
+            100.0,
+            90.0,
+            &[(96.0, 86.5, 90.2), (95.0, 88.0, 90.0)],
+        );
+        let dn_ov =
+            &compute_overlays(&study, Timeframe::M5, &wick_dn, false, DEFAULT_IB_BARS).overlays[0];
+        assert_eq!(dn_ov.outcome, Outcome::NoBreak);
+        assert_eq!(dn_ov.first_break_up_idx, None);
+        assert_eq!(dn_ov.first_break_down_idx, None);
+
+        // Early wick-only pokes on both sides followed by a later close-confirmed
+        // upside break and then downside break: markers land on exact close bars.
+        let mixed = build_session_bars_with_closes(
+            0,
+            7,
+            0,
+            100.0,
+            90.0,
+            &[
+                (104.0, 94.0, 99.5),  // bar IB+0: wick-only up (ignored)
+                (96.0, 87.0, 90.5),   // bar IB+1: wick-only down (ignored)
+                (102.0, 97.0, 100.8), // bar IB+2: close-confirmed up break
+                (95.0, 88.0, 89.1),   // bar IB+3: close-confirmed down break
+            ],
+        );
+        let mixed_ov =
+            &compute_overlays(&study, Timeframe::M5, &mixed, false, DEFAULT_IB_BARS).overlays[0];
+        assert_eq!(mixed_ov.outcome, Outcome::DoubleBreak);
+        assert_eq!(mixed_ov.first_break_up_idx, Some(IB_BARS + 2));
+        assert_eq!(mixed_ov.first_break_down_idx, Some(IB_BARS + 3));
     }
 
     #[::core::prelude::v1::test]
@@ -1133,8 +1237,12 @@ mod tests {
         let mut dec_ny_bars = Vec::new();
         for i in 0..(IB_BARS + 2) {
             let ts = dec_base + (14 * 60 + 30) * 60 + (i as i64) * 300;
-            let h = if i == IB_BARS + 1 { 235.0 } else { 230.0 };
-            dec_ny_bars.push(make_bar(ts, 228.0, h, 225.0, 229.0));
+            let (h, c) = if i == IB_BARS + 1 {
+                (235.0, 233.0)
+            } else {
+                (230.0, 229.0)
+            };
+            dec_ny_bars.push(make_bar(ts, 228.0, h, 225.0, c));
         }
         let dec_comp = compute_overlays(&ny, Timeframe::M5, &dec_ny_bars, false, DEFAULT_IB_BARS);
         assert_eq!(dec_comp.overlays.len(), 1);
@@ -1231,17 +1339,17 @@ mod tests {
         let dec_day = days_from_civil(2026, 12, 22);
         let start = dec_day * 86_400 + (14 * 60 + 30) * 60;
 
-        // Build 26 bars (first bar 100..110, bar 1 breaks up to 116 -> >=0.5x ext,
-        // bar 24 stays inside, bar 25 breaks down to 92).
+        // Build 26 bars (first bar 100..110, bar 1 closes above 110 at 112 -> >=0.5x ext,
+        // bar 24 stays inside, bar 25 closes below 100 at 94).
         let mut bars = Vec::with_capacity(26);
         for i in 0..26 {
-            let (h, l) = match i {
-                0 => (110.0, 100.0),
-                1 => (116.0, 101.0),
-                25 => (108.0, 92.0),
-                _ => (109.0, 101.0),
+            let (h, l, c) = match i {
+                0 => (110.0, 100.0, 105.0),
+                1 => (116.0, 101.0, 112.0),
+                25 => (108.0, 92.0, 94.0),
+                _ => (109.0, 101.0, 105.0),
             };
-            bars.push(make_bar(start + (i as i64) * 300, 105.0, h, l, 105.0));
+            bars.push(make_bar(start + (i as i64) * 300, 105.0, h, l, c));
         }
 
         // ib_bars = 1 -> IB is bar 0 (100..110, width 10, half_ext 115/95), DoubleBreak

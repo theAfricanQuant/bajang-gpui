@@ -113,10 +113,28 @@ enum Status {
 
 const R_PRESETS: [f64; 6] = [-1.0, -0.5, 0.5, 1.0, 1.5, 2.0];
 
+struct SimpleTooltip(&'static str);
+
+impl Render for SimpleTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .text_xs()
+            .text_color(TEXT)
+            .child(self.0)
+    }
+}
+
 struct BajangApp {
     defs: Vec<StudyDef>,
     active_study: usize,
     center_view: CenterView,
+    studies_open: bool,
     journal_open: bool,
     entries: Vec<JournalEntry>,
     stats: JournalStats,
@@ -168,6 +186,7 @@ impl BajangApp {
             defs,
             active_study: default_study,
             center_view: CenterView::Chart,
+            studies_open: true,
             journal_open: true,
             entries,
             stats,
@@ -284,15 +303,19 @@ impl BajangApp {
 
     // ------------------------------------------------------------- render ---
 
-    /// Top bar: brand, active symbol/timeframe pill, journal drawer toggle,
-    /// and a status badge (saved count or storage error).
+    /// Top bar: brand, active symbol/timeframe pill, left/right sidebar
+    /// toggle pills, and a status badge (saved count or storage error).
     fn render_top_bar(&mut self, cx: &mut Context<Self>) -> Div {
         let pill = format!(
             "{} · {}",
             self.chart.active_symbol(),
             timeframe_label(self.chart.timeframe)
         );
-        let drawer_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+        let studies_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+            this.studies_open = !this.studies_open;
+            cx.notify();
+        });
+        let journal_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
             this.journal_open = !this.journal_open;
             cx.notify();
         });
@@ -349,25 +372,48 @@ impl BajangApp {
             .child(div().flex_1())
             .child(
                 div()
-                    .id("journal-drawer-toggle")
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(self.journal_open, |el| {
-                        el.bg(ACCENT).text_color(ACCENT_DARK)
-                    })
-                    .when(!self.journal_open, |el| {
-                        el.bg(ROW_ALT).border_1().border_color(BORDER).text_color(MUTED)
-                    })
-                    .child(if self.journal_open {
-                        "Hide Journal"
-                    } else {
-                        "Show Journal"
-                    })
-                    .on_click(drawer_listener),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("studies-rail-toggle")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(self.studies_open, |el| {
+                                el.bg(ACCENT).text_color(ACCENT_DARK)
+                            })
+                            .when(!self.studies_open, |el| {
+                                el.bg(ROW_ALT).border_1().border_color(BORDER).text_color(MUTED)
+                            })
+                            .tooltip(|_window, cx| cx.new(|_| SimpleTooltip("Studies rail")).into())
+                            .child("◧")
+                            .on_click(studies_listener),
+                    )
+                    .child(
+                        div()
+                            .id("journal-drawer-toggle")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(self.journal_open, |el| {
+                                el.bg(ACCENT).text_color(ACCENT_DARK)
+                            })
+                            .when(!self.journal_open, |el| {
+                                el.bg(ROW_ALT).border_1().border_color(BORDER).text_color(MUTED)
+                            })
+                            .tooltip(|_window, cx| cx.new(|_| SimpleTooltip("Practice Journal")).into())
+                            .child("◨")
+                            .on_click(journal_listener),
+                    ),
             )
             .child(badge)
     }
@@ -786,6 +832,14 @@ impl BajangApp {
                     cx.notify();
                 }
             },
+            |this, cx| {
+                this.chart.indicators_open = !this.chart.indicators_open;
+                cx.notify();
+            },
+            |this, kind, cx| {
+                kind.toggle(&mut this.chart.indicator_toggles);
+                cx.notify();
+            },
         )
     }
 
@@ -1132,7 +1186,9 @@ impl Render for BajangApp {
                     .flex_row()
                     .flex_1()
                     .overflow_hidden()
-                    .child(self.render_study_rail(cx))
+                    .when(self.studies_open, |el| {
+                        el.child(self.render_study_rail(cx))
+                    })
                     .child(self.render_center(cx))
                     .when(self.journal_open, |el| {
                         el.child(self.render_journal_drawer(cx))
