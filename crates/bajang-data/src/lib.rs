@@ -12,3 +12,5 @@ pub mod yahoo;
 pub use cache::FileBarCache;
 pub use types::{Bar, DataError, Timeframe};
 pub use yahoo::{fetch_yahoo_bars, parse_yahoo_chart_json, yahoo_chart_url};
+
+pub mod fortress;

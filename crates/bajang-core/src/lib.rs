@@ -31,3 +31,5 @@ mod tests {
         assert_eq!(app_name(), "Bajang");
     }
 }
+
+pub mod ib_stats;
