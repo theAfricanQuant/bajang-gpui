@@ -1,6 +1,6 @@
 //! Durable chart state with guarded reads and atomic replacement.
 use crate::drawings::{Drawing, DrawingStore};
-use crate::indicator_ui::IndicatorListState;
+use crate::indicator_ui::{IndicatorInstance, IndicatorListState};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -17,6 +17,17 @@ pub struct ChartPersistState {
     pub show_volume: bool,
     #[serde(default)]
     pub show_session_demarcators: bool,
+    #[serde(default)]
+    pub templates: Vec<ChartTemplate>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ChartTemplate {
+    pub name: String,
+    pub indicators: Vec<IndicatorInstance>,
+    pub show_volume: bool,
+    pub show_session_demarcators: bool,
+    pub ib_bars: usize,
 }
 
 fn default_true() -> bool {
@@ -29,7 +40,15 @@ impl Default for ChartPersistState {
             indicators: IndicatorListState::default(),
             show_volume: true,
             show_session_demarcators: false,
+            templates: Vec::new(),
         }
+    }
+}
+
+impl ChartTemplate {
+    pub fn apply_to(&self, indicators: &mut IndicatorListState) -> usize {
+        indicators.replace_with_fresh_ids(&self.indicators);
+        crate::overlays::clamp_ib_bars(self.ib_bars)
     }
 }
 
@@ -170,6 +189,46 @@ mod tests {
         let loaded = load(&p).unwrap();
         assert!(loaded.show_volume);
         assert!(!loaded.show_session_demarcators);
+        assert!(loaded.templates.is_empty());
+    }
+    #[test]
+    fn templates_round_trip() {
+        let p = dir().join("chart_state.json");
+        let mut state = ChartPersistState::default();
+        let mut list = IndicatorListState::default();
+        list.add_ma();
+        state.templates.push(ChartTemplate {
+            name: "Setup 1".into(),
+            indicators: list.items,
+            show_volume: false,
+            show_session_demarcators: true,
+            ib_bars: 9,
+        });
+        save(&p, &state).unwrap();
+        assert_eq!(load(&p).unwrap().templates, state.templates);
+    }
+    #[test]
+    fn applying_template_uses_fresh_ids_clears_editing_and_clamps_ib() {
+        let mut current = IndicatorListState::default();
+        let old_id = current.add_ma();
+        current.toggle_editing(old_id);
+        let mut source = IndicatorListState::default();
+        source.add_vwap();
+        let template = ChartTemplate {
+            name: "Setup 1".into(),
+            indicators: source.items,
+            show_volume: true,
+            show_session_demarcators: false,
+            ib_bars: 99,
+        };
+        assert_eq!(template.apply_to(&mut current), 25);
+        assert!(current.editing_id.is_none());
+        assert_ne!(current.items[0].id, old_id);
+        assert_eq!(
+            current.items[0].kind,
+            crate::indicator_ui::IndicatorType::Vwap
+        );
+        assert_eq!(crate::overlays::clamp_ib_bars(0), 1);
     }
     #[test]
     fn round_trip_and_next_id() {

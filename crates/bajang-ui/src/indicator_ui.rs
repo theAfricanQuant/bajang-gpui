@@ -106,6 +106,19 @@ impl IndicatorListState {
         self.items.clear();
         self.editing_id = None;
     }
+    /// Replace the current setup while assigning ids that have never been used
+    /// by this list, so callbacks and editing state cannot target stale items.
+    pub fn replace_with_fresh_ids(&mut self, items: &[IndicatorInstance]) {
+        self.clear_all();
+        for item in items {
+            let id = self.add(item.kind);
+            if let Some(inserted) = self.items.last_mut() {
+                inserted.id = id;
+                inserted.visible = item.visible;
+                inserted.color_hex = item.color_hex;
+            }
+        }
+    }
     pub fn set_ma_kind(&mut self, id: u64, kind: MaKind) {
         if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
             if let IndicatorType::Ma { period, .. } = i.kind {
