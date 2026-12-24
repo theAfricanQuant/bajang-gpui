@@ -6,6 +6,7 @@
 use bajang_core::gap_fill::{compute_latest_gap_fill, GapFillStudy, StudyStatus};
 use bajang_core::indicators::OhlcvBar;
 use bajang_core::levels::{latest_midnight_open_et, latest_weekly_open, prior_day_pivots};
+use bajang_core::patterns::{inside_bar_indices, latest_opening_candle_continuation, latest_outside_day, OpeningCandleContinuation, OutsideDayResult};
 use bajang_core::studies::Outcome;
 use bajang_data::Bar;
 use gpui::*;
@@ -66,14 +67,20 @@ pub enum ExtraStudy {
     MidnightOpen,
     WeeklyOpen,
     SessionPivots,
+    InsideBars,
+    OutsideDay,
+    OpeningCandle,
 }
 
 impl ExtraStudy {
-    pub const ALL: [ExtraStudy; 4] = [
+    pub const ALL: [ExtraStudy; 7] = [
         ExtraStudy::GapFill,
         ExtraStudy::MidnightOpen,
         ExtraStudy::WeeklyOpen,
         ExtraStudy::SessionPivots,
+        ExtraStudy::InsideBars,
+        ExtraStudy::OutsideDay,
+        ExtraStudy::OpeningCandle,
     ];
 
     pub fn label(self) -> &'static str {
@@ -82,6 +89,9 @@ impl ExtraStudy {
             ExtraStudy::MidnightOpen => "Midnight Open",
             ExtraStudy::WeeklyOpen => "Weekly Open",
             ExtraStudy::SessionPivots => "Session Pivots",
+            ExtraStudy::InsideBars => "Inside Bars",
+            ExtraStudy::OutsideDay => "Outside Day",
+            ExtraStudy::OpeningCandle => "Opening Candle",
         }
     }
 
@@ -91,6 +101,9 @@ impl ExtraStudy {
             ExtraStudy::MidnightOpen => "00:00 ET session open",
             ExtraStudy::WeeklyOpen => "ISO week open",
             ExtraStudy::SessionPivots => "Prior-day PP / R1 / S1 / R2 / S2",
+            ExtraStudy::InsideBars => "Contained candle ranges",
+            ExtraStudy::OutsideDay => "Prior-day range breaks",
+            ExtraStudy::OpeningCandle => "Opening range continuation",
         }
     }
 
@@ -100,6 +113,9 @@ impl ExtraStudy {
             ExtraStudy::MidnightOpen => "midnight-open",
             ExtraStudy::WeeklyOpen => "weekly-open",
             ExtraStudy::SessionPivots => "session-pivots",
+            ExtraStudy::InsideBars => "inside-bars",
+            ExtraStudy::OutsideDay => "outside-day",
+            ExtraStudy::OpeningCandle => "opening-candle",
         }
     }
 
@@ -109,6 +125,9 @@ impl ExtraStudy {
             ExtraStudy::MidnightOpen => MIDNIGHT_COLOR,
             ExtraStudy::WeeklyOpen => WEEKLY_COLOR,
             ExtraStudy::SessionPivots => PIVOT_PP_COLOR,
+            ExtraStudy::InsideBars => c(0xfbbf24),
+            ExtraStudy::OutsideDay => c(0x38bdf8),
+            ExtraStudy::OpeningCandle => c(0x34d399),
         }
     }
 }
@@ -123,16 +142,25 @@ pub struct ExtraStudyData {
     /// `(bar index, price)` of the latest ISO week's open.
     pub weekly_open: Option<(usize, f64)>,
     pub pivots: Option<bajang_core::levels::SessionPivots>,
+    pub inside_bars: Vec<usize>,
+    pub outside_day: Option<OutsideDayResult>,
+    pub opening_candle: Option<OpeningCandleContinuation>,
 }
 
 impl ExtraStudyData {
-    pub fn compute(bars: &[Bar]) -> Self {
+    #[cfg(test)]
+    pub fn compute(bars: &[Bar]) -> Self { Self::compute_with_ib_bars(bars, 12) }
+
+    pub fn compute_with_ib_bars(bars: &[Bar], ib_bars: usize) -> Self {
         let ohlcv = to_ohlcv_bars(bars);
         Self {
             gap_fill: compute_latest_gap_fill(&ohlcv),
             midnight_open: latest_midnight_open_et(&ohlcv),
             weekly_open: latest_weekly_open(&ohlcv),
             pivots: prior_day_pivots(&ohlcv),
+            inside_bars: inside_bar_indices(&ohlcv),
+            outside_day: latest_outside_day(&ohlcv),
+            opening_candle: latest_opening_candle_continuation(&ohlcv, ib_bars),
         }
     }
 
@@ -153,6 +181,9 @@ impl ExtraStudyData {
             ExtraStudy::SessionPivots => self
                 .pivots
                 .map(|p| vec![p.pp, p.r1, p.s1, p.r2, p.s2]),
+            ExtraStudy::InsideBars => Some(Vec::new()),
+            ExtraStudy::OutsideDay => self.outside_day.map(|d| vec![d.prior_high, d.prior_low, d.high, d.low]),
+            ExtraStudy::OpeningCandle => self.opening_candle.map(|d| vec![d.high, d.low, d.open, d.close]),
         }
         .unwrap_or_default()
     }
@@ -197,7 +228,7 @@ pub fn ib_study_status(overlay: &IbOverlay, bars: &[Bar]) -> Option<StudyStatus>
 /// Small right-axis level tag (background chip + accent edge + label), drawn
 /// in the same style as the IB High/Low axis tags.
 #[allow(clippy::too_many_arguments)]
-fn paint_axis_tag(
+pub(crate) fn paint_axis_tag(
     window: &mut Window,
     cx: &mut App,
     plot_right: f32,
@@ -649,6 +680,27 @@ mod tests {
             close: c,
             volume: 100.0,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn inside_bars_wrapper_handles_empty_and_short_slices() {
+        assert!(ExtraStudyData::compute(&[]).inside_bars.is_empty());
+        let one = [Bar { timestamp: 0, open: 1.0, high: 2.0, low: 0.0, close: 1.0, volume: 0.0 }];
+        assert!(ExtraStudyData::compute(&one).inside_bars.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn outside_day_wrapper_handles_empty_and_short_slices() {
+        assert!(ExtraStudyData::compute(&[]).outside_day.is_none());
+        let one = [Bar { timestamp: 0, open: 1.0, high: 2.0, low: 0.0, close: 1.0, volume: 0.0 }];
+        assert!(ExtraStudyData::compute(&one).outside_day.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn opening_candle_wrapper_handles_empty_and_short_slices() {
+        assert!(ExtraStudyData::compute(&[]).opening_candle.is_none());
+        let one = [Bar { timestamp: 0, open: 1.0, high: 2.0, low: 0.0, close: 1.0, volume: 0.0 }];
+        assert_eq!(ExtraStudyData::compute(&one).opening_candle.map(|o| o.status), Some(StudyStatus::Forming));
     }
 
     #[::core::prelude::v1::test]

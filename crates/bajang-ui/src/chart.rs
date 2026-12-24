@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use bajang_core::indicators::{atr, ema, rsi, sma, vwap, OhlcvBar};
 use bajang_core::studies::{Outcome, Study};
+use bajang_core::patterns::CandleDirection;
 use bajang_data::{fetch_yahoo_bars, Bar, DataError, FileBarCache, Timeframe};
 use gpui::prelude::*;
 use gpui::*;
@@ -1027,7 +1028,7 @@ pub fn render_chart_panel<V: 'static>(
         None => compute_overlays(active_study, tf, &state.bars, is_offline, state.ib_bars),
     };
     let extra_data: Option<ExtraStudyData> =
-        active_extra.map(|_| ExtraStudyData::compute(&state.bars));
+        active_extra.map(|_| ExtraStudyData::compute_with_ib_bars(&state.bars, state.ib_bars));
     let (overlay_style, study_badge_text) = match active_extra {
         Some(es) => {
             let accent = es.accent();
@@ -1040,7 +1041,12 @@ pub fn render_chart_panel<V: 'static>(
                     badge_bg: ROW_ALT,
                     ext_color: accent,
                 },
-                es.label().to_string(),
+                match es {
+                    ExtraStudy::InsideBars => format!("Inside Bars · {} found", extra_data.as_ref().map(|d| d.inside_bars.len()).unwrap_or(0)),
+                    ExtraStudy::OutsideDay => extra_data.as_ref().and_then(|d| d.outside_day).map(|d| format!("Outside Day · {}", if d.is_outside { "Completed" } else if d.broke_high || d.broke_low { "Single Break" } else { "Inside" })).unwrap_or_else(|| "Outside Day · Inside".to_string()),
+                    ExtraStudy::OpeningCandle => extra_data.as_ref().and_then(|d| d.opening_candle).map(|d| format!("{} · {}", match d.direction { CandleDirection::Bullish => "Bullish", CandleDirection::Bearish => "Bearish", CandleDirection::Doji => "Doji" }, if d.status == bajang_core::gap_fill::StudyStatus::Forming { "Forming" } else if d.continued == Some(true) { "Continued" } else if d.continued == Some(false) { "Failed" } else { "Completed" })).unwrap_or_else(|| "Opening Candle · Forming".to_string()),
+                    _ => es.label().to_string(),
+                },
             )
         }
         None => (
@@ -1052,10 +1058,9 @@ pub fn render_chart_panel<V: 'static>(
     // Live StudyStatus pill: Gap Fill uses the core study status; session
     // studies derive Forming / In Play / Completed from the latest overlay.
     let status_pill: Option<(&'static str, Rgba, Rgba)> = match active_extra {
-        Some(ExtraStudy::GapFill) => extra_data
-            .as_ref()
-            .and_then(|d| d.gap_fill)
-            .map(|g| status_meta(g.status)),
+        Some(ExtraStudy::GapFill) => extra_data.as_ref().and_then(|d| d.gap_fill).map(|g| status_meta(g.status)),
+        Some(ExtraStudy::OutsideDay) => extra_data.as_ref().and_then(|d| d.outside_day).map(|d| status_meta(d.status)),
+        Some(ExtraStudy::OpeningCandle) => extra_data.as_ref().and_then(|d| d.opening_candle).map(|d| status_meta(d.status)),
         _ => overlay_comp
             .overlays
             .last()
@@ -1798,6 +1803,41 @@ pub fn render_chart_panel<V: 'static>(
                                 |p| scale.price_to_y(p),
                                 format_price,
                             );
+                        }
+                    }
+                    ExtraStudy::InsideBars => {
+                        for idx in &data.inside_bars {
+                            if *idx >= visible_range_for_canvas.start && *idx < visible_range_for_canvas.end {
+                                let x = plot_left + ((*idx - visible_range_for_canvas.start) as f32 + 0.5) * slot_w;
+                                window.paint_quad(fill(Bounds::new(point(px(x - 2.5), px(plot_bottom - 5.0)), size(px(5.0), px(5.0))), c(0xfbbf24)));
+                            }
+                        }
+                    }
+                    ExtraStudy::OutsideDay => {
+                        if let Some(d) = data.outside_day {
+                            for (label, price, color, dashed) in [("Prior High", d.prior_high, c(0x38bdf8), true), ("Prior Low", d.prior_low, c(0x38bdf8), true), ("Today High", d.high, c(0x34d399), false), ("Today Low", d.low, c(0xf87171), false)] {
+                                if label.starts_with("Today") && !(if label.ends_with("High") { d.broke_high } else { d.broke_low }) { continue; }
+                                let y = scale.price_to_y(price);
+                                if dashed { crate::overlays::paint_dashed_hline(window, plot_left, plot_left + plot_width, y, 1.0, 5.0, 4.0, color); }
+                                else { window.paint_quad(fill(Bounds::new(point(px(plot_left), px(y)), size(px(plot_width), px(1.0))), color)); }
+                                crate::extra_studies::paint_axis_tag(window, cx, plot_left + plot_width, y, PRICE_AXIS_WIDTH, format!("{} {}", if label.starts_with("Prior") { "P" } else { "T" }, format_price(price)).into(), ROW_ALT, color, TEXT);
+                            }
+                        }
+                    }
+                    ExtraStudy::OpeningCandle => {
+                        if let Some(d) = data.opening_candle {
+                            let color = match d.direction { CandleDirection::Bullish => BULL_COLOR, CandleDirection::Bearish => BEAR_COLOR, CandleDirection::Doji => MUTED };
+                            let day_indices: Vec<usize> = all_bars_for_canvas.iter().enumerate().filter(|(_, b)| b.timestamp.div_euclid(86_400) == d.date_key).map(|(i, _)| i).collect();
+                            if let Some(first) = day_indices.first() {
+                                let end_idx = day_indices.get(d.window_bars.saturating_sub(1)).copied().unwrap_or(*day_indices.last().unwrap_or(first));
+                                if *first < visible_range_for_canvas.end && end_idx >= visible_range_for_canvas.start {
+                                    let x0 = plot_left + (*first as isize - visible_range_for_canvas.start as isize).max(0) as f32 * slot_w;
+                                    let x1 = plot_left + ((end_idx + 1).saturating_sub(visible_range_for_canvas.start)) as f32 * slot_w;
+                                    let y0 = scale.price_to_y(d.high); let y1 = scale.price_to_y(d.low);
+                                    window.paint_quad(fill(Bounds::new(point(px(x0), px(y0.min(y1))), size(px((x1-x0).max(slot_w)), px((y1-y0).abs().max(1.0)))), with_alpha(color, 0.10)));
+                                }
+                            }
+                            for price in [d.open, d.close] { let y = scale.price_to_y(price); window.paint_quad(fill(Bounds::new(point(px(plot_left), px(y)), size(px(plot_width), px(1.0))), color)); }
                         }
                     }
                 }
