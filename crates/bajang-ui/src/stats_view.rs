@@ -1,5 +1,6 @@
 //! Fortress powered initial balance statistics view.
 use crate::theme::*;
+use bajang_core::extra_stats::{GapFillStatsReport, OpeningCandleStatsReport};
 use bajang_core::ib_stats::{
     compute_ib_by_color, compute_ib_decision_stats, IbColorBreakdown, IbOutcome, IbSession,
     IbStatsReport, Weekday,
@@ -34,6 +35,7 @@ impl From<StatsWindow> for StatsWindowKey {
 }
 
 pub struct StatsState {
+    pub study: StatsStudy,
     pub asset_idx: usize,
     pub window: StatsWindow,
     pub weekday: Option<Weekday>,
@@ -43,9 +45,17 @@ pub struct StatsState {
     pub error: Option<String>,
     pub source_label: String,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatsStudy {
+    #[default]
+    Ib,
+    GapFill,
+    OpeningCandle,
+}
 impl Default for StatsState {
     fn default() -> Self {
         Self {
+            study: StatsStudy::Ib,
             asset_idx: 0,
             window: StatsWindow::SixMonths,
             weekday: None,
@@ -211,8 +221,17 @@ pub fn render_body(
     source: &str,
     session: IbSession,
     day_by_day_open: bool,
+    study: StatsStudy,
+    gap_report: Option<&GapFillStatsReport>,
+    opening_report: Option<&OpeningCandleStatsReport>,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+) -> Stateful<Div> {
+    if study == StatsStudy::GapFill {
+        return render_extra(source, error, ExtraReport::Gap(gap_report));
+    }
+    if study == StatsStudy::OpeningCandle {
+        return render_extra(source, error, ExtraReport::Opening(opening_report, ib_bars));
+    }
     let metadata = source
         .split_once(" → ")
         .map(|(prefix, range)| {
@@ -993,9 +1012,191 @@ pub fn render_body(
         .child(toggle)
         .when(day_by_day_open, |el| el.child(table))
 }
+
+enum ExtraReport<'a> {
+    Gap(Option<&'a GapFillStatsReport>),
+    Opening(Option<&'a OpeningCandleStatsReport>, usize),
+}
+
+fn render_extra(source: &str, error: Option<&str>, report: ExtraReport<'_>) -> Stateful<Div> {
+    let (metadata, cards, bars, note) = match report {
+        ExtraReport::Gap(r) => {
+            let metadata = format!("{source} · UTC trading days");
+            let Some(r) = r else {
+                return extra_empty(metadata, error);
+            };
+            let cards = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(card(
+                    "Total Days",
+                    r.total_days.to_string(),
+                    "UTC trading days".into(),
+                ))
+                .child(card(
+                    "Gap Up / Down",
+                    format!("{} / {}", r.gap_up, r.gap_down),
+                    format!("{} flat", r.flat),
+                ))
+                .child(card(
+                    "100% Fill %",
+                    pct_str(r.filled_100, r.total_days),
+                    format!("{} / {}", r.filled_100, r.total_days),
+                ))
+                .child(card(
+                    "Avg Gap Size",
+                    price(r.avg_gap_size),
+                    "Fortress M5".into(),
+                ));
+            let bars = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child("Gap Direction & Fill Rates"),
+                )
+                .child(bar_row("Gap Up %", r.gap_up, r.total_days, UP_FG))
+                .child(bar_row("Gap Down %", r.gap_down, r.total_days, DOWN_FG))
+                .child(bar_row("Flat %", r.flat, r.total_days, MUTED))
+                .child(bar_row("50% Fill", r.filled_50, r.total_days, ACCENT))
+                .child(bar_row("75% Fill", r.filled_75, r.total_days, ACCENT))
+                .child(bar_row("100% Fill", r.filled_100, r.total_days, ACCENT));
+            (
+                metadata,
+                cards,
+                bars,
+                "Gap Fill uses UTC trading days and skips weekends.",
+            )
+        }
+        ExtraReport::Opening(r, ib_bars) => {
+            let metadata = format!("{source} · IB{ib_bars} · {}m", ib_bars * 5);
+            let Some(r) = r else {
+                return extra_empty(metadata, error);
+            };
+            let cont_total = r.bullish + r.bearish;
+            let cont_count = r.bullish_continued + r.bearish_continued;
+            let cards = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(card(
+                    "Total Days",
+                    r.total_days.to_string(),
+                    format!("IB{ib_bars} · {}m", ib_bars * 5),
+                ))
+                .child(card(
+                    "Bullish %",
+                    pct_str(r.bullish, r.total_days),
+                    format!("{} / {}", r.bullish, r.total_days),
+                ))
+                .child(card(
+                    "Bearish %",
+                    pct_str(r.bearish, r.total_days),
+                    format!("{} / {}", r.bearish, r.total_days),
+                ))
+                .child(card(
+                    "Avg Continuation %",
+                    pct_str(cont_count, cont_total),
+                    format!("{cont_count} / {cont_total}"),
+                ));
+            let bars = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child("Opening Candle Outcomes"),
+                )
+                .child(bar_row("Bullish %", r.bullish, r.total_days, UP_FG))
+                .child(bar_row("Bearish %", r.bearish, r.total_days, DOWN_FG))
+                .child(bar_row("Doji %", r.doji, r.total_days, MUTED))
+                .child(bar_row(
+                    "Bullish Continued %",
+                    r.bullish_continued,
+                    r.bullish,
+                    UP_FG,
+                ))
+                .child(bar_row(
+                    "Bearish Continued %",
+                    r.bearish_continued,
+                    r.bearish,
+                    DOWN_FG,
+                ));
+            (
+                metadata,
+                cards,
+                bars,
+                "Opening Candle uses the DST-aware New York 09:30–16:00 ET session.",
+            )
+        }
+    };
+    div()
+        .id("stats-scroll")
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .overflow_y_scroll()
+        .child(div().text_xs().text_color(MUTED).child(metadata))
+        .child(cards)
+        .child(bars)
+        .child(div().text_xs().text_color(MUTED).child(note))
+}
+
+fn extra_empty(metadata: String, error: Option<&str>) -> Stateful<Div> {
+    let root = div()
+        .id("stats-scroll")
+        .flex_1()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .overflow_y_scroll()
+        .child(div().text_xs().text_color(MUTED).child(metadata));
+    if let Some(e) = error {
+        root.child(
+            div()
+                .p_3()
+                .rounded_md()
+                .bg(DOWN_BG)
+                .text_color(DOWN_FG)
+                .child(e.to_string()),
+        )
+    } else {
+        root.child(
+            div()
+                .p_3()
+                .text_color(MUTED)
+                .child("No Fortress bars available for this selection."),
+        )
+    }
+}
 #[cfg(test)]
 mod tests {
-    use crate::stats_view::pct_str;
+    use crate::stats_view::{pct_str, StatsStudy};
+    #[test]
+    fn study_defaults_to_ib() {
+        assert_eq!(StatsStudy::default(), StatsStudy::Ib);
+    }
     #[test]
     fn pct_formatting() {
         assert_eq!(pct_str(0, 0), "0.0%");
