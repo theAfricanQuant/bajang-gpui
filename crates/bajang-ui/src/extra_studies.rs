@@ -6,7 +6,11 @@
 use bajang_core::gap_fill::{compute_latest_gap_fill, GapFillStudy, StudyStatus};
 use bajang_core::indicators::OhlcvBar;
 use bajang_core::levels::{latest_midnight_open_et, latest_weekly_open, prior_day_pivots};
-use bajang_core::patterns::{inside_bar_indices, latest_opening_candle_continuation, latest_outside_day, OpeningCandleContinuation, OutsideDayResult};
+use bajang_core::patterns::{
+    inside_bar_indices, latest_opening_candle_continuation, latest_outside_day,
+    OpeningCandleContinuation, OutsideDayResult,
+};
+use bajang_core::power_hour::{compute_power_hour, PowerHourDay, PowerHourSummary};
 use bajang_core::sessions::{compute_session_boxes, SessionBox};
 use bajang_core::studies::Outcome;
 use bajang_data::Bar;
@@ -50,10 +54,7 @@ pub fn to_ohlcv_bars(bars: &[Bar]) -> Vec<OhlcvBar> {
 /// this maps them back onto the full slice. Returns `None` for empty input and
 /// `Some(0)` for a single-day slice.
 pub fn latest_day_start_idx(bars: &[Bar]) -> Option<usize> {
-    let latest_day = bars
-        .iter()
-        .map(|b| b.timestamp.div_euclid(86_400))
-        .max()?;
+    let latest_day = bars.iter().map(|b| b.timestamp.div_euclid(86_400)).max()?;
     bars.iter()
         .position(|b| b.timestamp.div_euclid(86_400) == latest_day)
 }
@@ -72,10 +73,11 @@ pub enum ExtraStudy {
     OutsideDay,
     OpeningCandle,
     MarketSessions,
+    PowerHour,
 }
 
 impl ExtraStudy {
-    pub const ALL: [ExtraStudy; 8] = [
+    pub const ALL: [ExtraStudy; 9] = [
         ExtraStudy::GapFill,
         ExtraStudy::MidnightOpen,
         ExtraStudy::WeeklyOpen,
@@ -84,6 +86,7 @@ impl ExtraStudy {
         ExtraStudy::OutsideDay,
         ExtraStudy::OpeningCandle,
         ExtraStudy::MarketSessions,
+        ExtraStudy::PowerHour,
     ];
 
     pub fn label(self) -> &'static str {
@@ -96,6 +99,7 @@ impl ExtraStudy {
             ExtraStudy::OutsideDay => "Outside Day",
             ExtraStudy::OpeningCandle => "Opening Candle",
             ExtraStudy::MarketSessions => "Market Sessions",
+            ExtraStudy::PowerHour => "Power Hour",
         }
     }
 
@@ -109,6 +113,7 @@ impl ExtraStudy {
             ExtraStudy::OutsideDay => "Prior-day range breaks",
             ExtraStudy::OpeningCandle => "Opening range continuation",
             ExtraStudy::MarketSessions => "Asian / London / NY ranges",
+            ExtraStudy::PowerHour => "15:00–16:00 ET breakout",
         }
     }
 
@@ -122,6 +127,7 @@ impl ExtraStudy {
             ExtraStudy::OutsideDay => "outside-day",
             ExtraStudy::OpeningCandle => "opening-candle",
             ExtraStudy::MarketSessions => "market-sessions",
+            ExtraStudy::PowerHour => "power-hour",
         }
     }
 
@@ -135,6 +141,7 @@ impl ExtraStudy {
             ExtraStudy::OutsideDay => c(0x38bdf8),
             ExtraStudy::OpeningCandle => c(0x34d399),
             ExtraStudy::MarketSessions => c(0xa78bfa),
+            ExtraStudy::PowerHour => c(0xf97316),
         }
     }
 }
@@ -153,11 +160,14 @@ pub struct ExtraStudyData {
     pub outside_day: Option<OutsideDayResult>,
     pub opening_candle: Option<OpeningCandleContinuation>,
     pub session_boxes: Vec<SessionBox>,
+    pub power_hour: Option<(Vec<PowerHourDay>, PowerHourSummary)>,
 }
 
 impl ExtraStudyData {
     #[cfg(test)]
-    pub fn compute(bars: &[Bar]) -> Self { Self::compute_with_ib_bars(bars, 12) }
+    pub fn compute(bars: &[Bar]) -> Self {
+        Self::compute_with_ib_bars(bars, 12)
+    }
 
     pub fn compute_with_ib_bars(bars: &[Bar], ib_bars: usize) -> Self {
         let ohlcv = to_ohlcv_bars(bars);
@@ -170,6 +180,7 @@ impl ExtraStudyData {
             outside_day: latest_outside_day(&ohlcv),
             opening_candle: latest_opening_candle_continuation(&ohlcv, ib_bars),
             session_boxes: compute_session_boxes(&ohlcv),
+            power_hour: Some(compute_power_hour(&ohlcv)),
         }
     }
 
@@ -187,13 +198,30 @@ impl ExtraStudyData {
             }),
             ExtraStudy::MidnightOpen => self.midnight_open.map(|(_, p)| vec![p]),
             ExtraStudy::WeeklyOpen => self.weekly_open.map(|(_, p)| vec![p]),
-            ExtraStudy::SessionPivots => self
-                .pivots
-                .map(|p| vec![p.pp, p.r1, p.s1, p.r2, p.s2]),
+            ExtraStudy::SessionPivots => self.pivots.map(|p| vec![p.pp, p.r1, p.s1, p.r2, p.s2]),
             ExtraStudy::InsideBars => Some(Vec::new()),
-            ExtraStudy::OutsideDay => self.outside_day.map(|d| vec![d.prior_high, d.prior_low, d.high, d.low]),
-            ExtraStudy::OpeningCandle => self.opening_candle.map(|d| vec![d.high, d.low, d.open, d.close]),
-            ExtraStudy::MarketSessions => Some(self.session_boxes.iter().flat_map(|b| [b.high, b.low]).collect()),
+            ExtraStudy::OutsideDay => self
+                .outside_day
+                .map(|d| vec![d.prior_high, d.prior_low, d.high, d.low]),
+            ExtraStudy::OpeningCandle => self
+                .opening_candle
+                .map(|d| vec![d.high, d.low, d.open, d.close]),
+            ExtraStudy::MarketSessions => Some(
+                self.session_boxes
+                    .iter()
+                    .flat_map(|b| [b.high, b.low])
+                    .collect(),
+            ),
+            ExtraStudy::PowerHour => self
+                .power_hour
+                .as_ref()
+                .and_then(|(days, _)| days.first())
+                .map(|d| {
+                    [d.ref_high, d.ref_low, d.ph_high, d.ph_low]
+                        .into_iter()
+                        .filter(|price| price.is_finite())
+                        .collect()
+                }),
         }
         .unwrap_or_default()
     }
@@ -271,7 +299,9 @@ pub(crate) fn paint_axis_tag(
         underline: None,
         strikethrough: None,
     };
-    let line = window.text_system().shape_line(label, px(9.5), &[run], None);
+    let line = window
+        .text_system()
+        .shape_line(label, px(9.5), &[run], None);
     let _ = line.paint(
         point(px(plot_right + 6.0), px(y - 5.5)),
         px(12.0),
@@ -310,7 +340,9 @@ pub fn paint_gap_fill(
             return;
         }
         if dash {
-            crate::overlays::paint_dashed_hline(window, plot_left, plot_right, y, 1.0, 5.0, 4.0, color);
+            crate::overlays::paint_dashed_hline(
+                window, plot_left, plot_right, y, 1.0, 5.0, 4.0, color,
+            );
         } else {
             window.paint_quad(fill(
                 Bounds::new(
@@ -404,17 +436,11 @@ pub fn paint_gap_fill(
         };
         let y = y.clamp(plot_top + 2.0, plot_bottom - 2.0);
         window.paint_quad(fill(
-            Bounds::new(
-                point(px(cx_pos - 4.0), px(y - 4.0)),
-                size(px(8.0), px(8.0)),
-            ),
+            Bounds::new(point(px(cx_pos - 4.0), px(y - 4.0)), size(px(8.0), px(8.0))),
             color,
         ));
         window.paint_quad(fill(
-            Bounds::new(
-                point(px(cx_pos - 2.0), px(y - 2.0)),
-                size(px(4.0), px(4.0)),
-            ),
+            Bounds::new(point(px(cx_pos - 2.0), px(y - 2.0)), size(px(4.0), px(4.0))),
             c(0x0b0e14),
         ));
     };
@@ -473,17 +499,11 @@ pub fn paint_midnight_open(
         let vis_i = bar_idx - visible_range.start;
         let x = plot_left + (vis_i as f32 + 0.5) * slot_w;
         window.paint_quad(fill(
-            Bounds::new(
-                point(px(x), px(plot_top)),
-                size(px(1.0), px(price_area_h)),
-            ),
+            Bounds::new(point(px(x), px(plot_top)), size(px(1.0), px(price_area_h))),
             with_alpha(MIDNIGHT_COLOR, 0.30),
         ));
         window.paint_quad(fill(
-            Bounds::new(
-                point(px(x - 3.0), px(plot_top)),
-                size(px(7.0), px(3.0)),
-            ),
+            Bounds::new(point(px(x - 3.0), px(plot_top)), size(px(7.0), px(3.0))),
             MIDNIGHT_COLOR,
         ));
     }
@@ -695,22 +715,48 @@ mod tests {
     #[::core::prelude::v1::test]
     fn inside_bars_wrapper_handles_empty_and_short_slices() {
         assert!(ExtraStudyData::compute(&[]).inside_bars.is_empty());
-        let one = [Bar { timestamp: 0, open: 1.0, high: 2.0, low: 0.0, close: 1.0, volume: 0.0 }];
+        let one = [Bar {
+            timestamp: 0,
+            open: 1.0,
+            high: 2.0,
+            low: 0.0,
+            close: 1.0,
+            volume: 0.0,
+        }];
         assert!(ExtraStudyData::compute(&one).inside_bars.is_empty());
     }
 
     #[::core::prelude::v1::test]
     fn outside_day_wrapper_handles_empty_and_short_slices() {
         assert!(ExtraStudyData::compute(&[]).outside_day.is_none());
-        let one = [Bar { timestamp: 0, open: 1.0, high: 2.0, low: 0.0, close: 1.0, volume: 0.0 }];
+        let one = [Bar {
+            timestamp: 0,
+            open: 1.0,
+            high: 2.0,
+            low: 0.0,
+            close: 1.0,
+            volume: 0.0,
+        }];
         assert!(ExtraStudyData::compute(&one).outside_day.is_none());
     }
 
     #[::core::prelude::v1::test]
     fn opening_candle_wrapper_handles_empty_and_short_slices() {
         assert!(ExtraStudyData::compute(&[]).opening_candle.is_none());
-        let one = [Bar { timestamp: 0, open: 1.0, high: 2.0, low: 0.0, close: 1.0, volume: 0.0 }];
-        assert_eq!(ExtraStudyData::compute(&one).opening_candle.map(|o| o.status), Some(StudyStatus::Forming));
+        let one = [Bar {
+            timestamp: 0,
+            open: 1.0,
+            high: 2.0,
+            low: 0.0,
+            close: 1.0,
+            volume: 0.0,
+        }];
+        assert_eq!(
+            ExtraStudyData::compute(&one)
+                .opening_candle
+                .map(|o| o.status),
+            Some(StudyStatus::Forming)
+        );
     }
 
     #[::core::prelude::v1::test]
@@ -723,9 +769,18 @@ mod tests {
         ];
         let data = ExtraStudyData::compute(&bars);
         assert_eq!(data.session_boxes.len(), 3);
-        assert_eq!(data.session_boxes[0].session, bajang_core::sessions::MarketSession::Asian);
-        assert_eq!(data.session_boxes[1].session, bajang_core::sessions::MarketSession::London);
-        assert_eq!(data.session_boxes[2].session, bajang_core::sessions::MarketSession::NewYork);
+        assert_eq!(
+            data.session_boxes[0].session,
+            bajang_core::sessions::MarketSession::Asian
+        );
+        assert_eq!(
+            data.session_boxes[1].session,
+            bajang_core::sessions::MarketSession::London
+        );
+        assert_eq!(
+            data.session_boxes[2].session,
+            bajang_core::sessions::MarketSession::NewYork
+        );
         assert_eq!(data.levels(ExtraStudy::MarketSessions).len(), 6);
     }
 
@@ -800,5 +855,59 @@ mod tests {
         assert_eq!(day_start + gap.filled_100_idx.unwrap(), 2);
         assert_eq!(data.levels(ExtraStudy::GapFill).len(), 5);
         assert_eq!(data.levels(ExtraStudy::SessionPivots).len(), 5);
+    }
+
+    #[::core::prelude::v1::test]
+    fn power_hour_data_handles_empty_and_dst_seasons() {
+        let empty = ExtraStudyData::compute(&[]);
+        let (days, summary) = empty.power_hour.expect("computed empty result");
+        assert!(days.is_empty());
+        assert_eq!(summary.total_days, 0);
+
+        // March is EDT (13:30 UTC reference start); December is EST
+        // (14:30 UTC reference start). Each sample includes a PH bar.
+        let bars = vec![
+            Bar {
+                timestamp: 1_773_063_000,
+                open: 10.0,
+                high: 12.0,
+                low: 8.0,
+                close: 10.0,
+                volume: 1.0,
+            },
+            Bar {
+                timestamp: 1_773_083_400,
+                open: 10.0,
+                high: 13.0,
+                low: 9.0,
+                close: 12.0,
+                volume: 1.0,
+            },
+            Bar {
+                timestamp: 1_797_345_000,
+                open: 20.0,
+                high: 22.0,
+                low: 18.0,
+                close: 20.0,
+                volume: 1.0,
+            },
+            Bar {
+                timestamp: 1_797_366_000,
+                open: 20.0,
+                high: 23.0,
+                low: 19.0,
+                close: 21.0,
+                volume: 1.0,
+            },
+        ];
+        let (days, summary) = ExtraStudyData::compute(&bars)
+            .power_hour
+            .expect("power-hour result");
+        assert_eq!(summary.total_days, 2);
+        let latest = days.first().expect("latest DST sample");
+        assert_eq!(latest.ref_high, 22.0);
+        assert_eq!(latest.ref_low, 18.0);
+        assert_eq!(latest.ph_high, 23.0);
+        assert_eq!(latest.ph_low, 19.0);
     }
 }
