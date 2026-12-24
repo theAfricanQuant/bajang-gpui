@@ -1,5 +1,5 @@
 //! Direct reader for the local Fortress M5 Parquet datasets.
-use crate::{Bar, DataError};
+use crate::{Bar, DataError, Timeframe};
 use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::record::Field;
 use std::{
@@ -78,6 +78,40 @@ pub enum StatsWindow {
     ThreeYears,
     All,
 }
+
+/// Aggregate canonical M5 bars into coarser candles without filling gaps.
+pub fn resample_bars(bars: &[Bar], tf: Timeframe) -> Vec<Bar> {
+    let seconds = match tf {
+        Timeframe::M5 => {
+            return {
+                let mut sorted = bars.to_vec();
+                sorted.sort_by_key(|bar| bar.timestamp);
+                sorted
+            }
+        }
+        Timeframe::M15 => 900,
+        Timeframe::H1 => 3600,
+        Timeframe::D1 => 86400,
+    };
+    let mut sorted = bars.to_vec();
+    sorted.sort_by_key(|bar| bar.timestamp);
+    let mut out: Vec<Bar> = Vec::new();
+    for bar in sorted {
+        let bucket = bar.timestamp.div_euclid(seconds) * seconds;
+        if let Some(last) = out.last_mut().filter(|last| last.timestamp == bucket) {
+            last.high = last.high.max(bar.high);
+            last.low = last.low.min(bar.low);
+            last.close = bar.close;
+            last.volume += bar.volume;
+        } else {
+            out.push(Bar {
+                timestamp: bucket,
+                ..bar
+            });
+        }
+    }
+    out
+}
 impl StatsWindow {
     pub fn duration_secs(self) -> Option<i64> {
         match self {
@@ -144,7 +178,8 @@ pub fn load_fortress_bars(
             continue;
         };
         if [o, h, l, c].iter().all(|v| v.is_finite()) {
-            raw.push((t, o, h, l, c));
+            let v = col(&row, "volume").and_then(numeric).unwrap_or(0.0);
+            raw.push((t, o, h, l, c, v));
         }
     }
     if raw.is_empty() {
@@ -165,7 +200,7 @@ pub fn load_fortress_bars(
     let cutoff = window.duration_secs().map(|s| latest.saturating_sub(s));
     Ok(raw
         .into_iter()
-        .filter_map(|(t, o, h, l, c)| {
+        .filter_map(|(t, o, h, l, c, volume)| {
             let ts = t / divisor;
             if cutoff.is_some_and(|x| ts < x) {
                 None
@@ -176,7 +211,7 @@ pub fn load_fortress_bars(
                     high: h,
                     low: l,
                     close: c,
-                    volume: 0.0,
+                    volume,
                 })
             }
         })
@@ -185,6 +220,68 @@ pub fn load_fortress_bars(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn bar(timestamp: i64, open: f64, high: f64, low: f64, close: f64) -> Bar {
+        Bar {
+            timestamp,
+            open,
+            high,
+            low,
+            close,
+            volume: 2.0,
+        }
+    }
+
+    #[test]
+    fn resamples_ohlc_and_preserves_gaps() {
+        let bars = [
+            bar(0, 10., 12., 9., 11.),
+            bar(300, 11., 15., 10., 14.),
+            bar(1800, 20., 21., 19., 20.),
+        ];
+        let m15 = resample_bars(&bars, Timeframe::M15);
+        assert_eq!(m15.len(), 2);
+        assert_eq!(
+            m15[0],
+            Bar {
+                timestamp: 0,
+                open: 10.,
+                high: 15.,
+                low: 9.,
+                close: 14.,
+                volume: 4.
+            }
+        );
+        assert_eq!(m15[1].timestamp, 1800);
+        assert_eq!(
+            resample_bars(&bars, Timeframe::H1)[0],
+            Bar {
+                timestamp: 0,
+                open: 10.,
+                high: 21.,
+                low: 9.,
+                close: 20.,
+                volume: 6.
+            }
+        );
+        assert_eq!(
+            resample_bars(&bars, Timeframe::D1)[0],
+            Bar {
+                timestamp: 0,
+                open: 10.,
+                high: 21.,
+                low: 9.,
+                close: 20.,
+                volume: 6.
+            }
+        );
+    }
+
+    #[test]
+    fn resample_sorts_m5_and_handles_empty() {
+        let bars = [bar(300, 1., 1., 1., 1.), bar(0, 2., 2., 2., 2.)];
+        assert_eq!(resample_bars(&bars, Timeframe::M5)[0].timestamp, 0);
+        assert!(resample_bars(&[], Timeframe::H1).is_empty());
+    }
     #[test]
     fn typed_timestamps_are_read() {
         assert_eq!(
@@ -211,6 +308,5 @@ mod tests {
         );
         assert!(!bars.is_empty());
         assert!(bars.windows(2).all(|w| w[0].timestamp <= w[1].timestamp));
-        assert!(bars.iter().all(|b| b.volume == 0.0));
     }
 }

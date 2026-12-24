@@ -6,7 +6,6 @@
 
 use std::cell::Cell;
 use std::ops::Range;
-use std::path::PathBuf;
 use std::rc::Rc;
 
 use bajang_core::gap_fill::StudyStatus;
@@ -14,7 +13,8 @@ use bajang_core::indicators::{atr, ema, rsi, sma, vwap};
 use bajang_core::patterns::CandleDirection;
 use bajang_core::power_hour::PowerHourOutcome;
 use bajang_core::studies::{Outcome, Study};
-use bajang_data::{fetch_yahoo_bars, Bar, DataError, FileBarCache, Timeframe};
+use bajang_data::fortress::{load_fortress_bars, resample_bars, StatsWindow, FORTRESS_ASSETS};
+use bajang_data::{Bar, Timeframe};
 use gpui::prelude::*;
 use gpui::*;
 
@@ -33,7 +33,7 @@ use crate::overlays::{
 use crate::persist::ChartTemplate;
 use crate::theme::{
     c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, ROW_ALT, TEXT,
-    UP_BG, UP_FG, WARN_BG, WARN_FG,
+    UP_FG, WARN_BG, WARN_FG,
 };
 
 // ---------------------------------------------------------------- palette ---
@@ -68,24 +68,15 @@ pub struct SymbolPreset {
     pub label: &'static str,
 }
 
-pub const SYMBOL_PRESETS: &[SymbolPreset] = &[
-    SymbolPreset {
-        ticker: "GC=F",
-        label: "Gold Futures",
-    },
-    SymbolPreset {
-        ticker: "SPY",
-        label: "SPY",
-    },
-    SymbolPreset {
-        ticker: "EURUSD=X",
-        label: "EUR/USD",
-    },
-    SymbolPreset {
-        ticker: "AAPL",
-        label: "AAPL",
-    },
-];
+pub fn symbol_presets() -> Vec<SymbolPreset> {
+    FORTRESS_ASSETS
+        .iter()
+        .map(|asset| SymbolPreset {
+            ticker: asset.symbol,
+            label: asset.label,
+        })
+        .collect()
+}
 
 pub const TIMEFRAME_PRESETS: &[(&str, Timeframe)] = &[
     ("5m", Timeframe::M5),
@@ -94,7 +85,7 @@ pub const TIMEFRAME_PRESETS: &[(&str, Timeframe)] = &[
     ("1d", Timeframe::D1),
 ];
 
-pub const DEFAULT_VISIBLE_BARS: usize = 80;
+pub const DEFAULT_VISIBLE_BARS: usize = 180;
 pub const MIN_VISIBLE_BARS: usize = 12;
 pub const MAX_VISIBLE_BARS: usize = 400;
 
@@ -161,29 +152,6 @@ fn paint_series_line(
         if let Ok(path) = builder.build() {
             window.paint_path(path, color);
         }
-    }
-}
-
-// ------------------------------------------------------------------ cache ---
-
-pub fn cache_dir() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(PathBuf::from)?;
-    Some(
-        home.join(".local")
-            .join("share")
-            .join("bajang")
-            .join("cache"),
-    )
-}
-
-pub fn cache_ttl_secs(tf: Timeframe) -> i64 {
-    match tf {
-        Timeframe::M5 => 300,
-        Timeframe::M15 => 900,
-        Timeframe::H1 => 3_600,
-        Timeframe::D1 => 21_600,
     }
 }
 
@@ -558,24 +526,21 @@ pub fn fixture_bars_from_study(study: &Study, tf: Timeframe) -> Vec<Bar> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataSource {
-    LiveCached,
-    LiveFetched,
+    Fortress,
     OfflineFixture,
 }
 
 impl DataSource {
     pub fn badge_text(self) -> &'static str {
         match self {
-            DataSource::LiveCached => "Live Yahoo · cached",
-            DataSource::LiveFetched => "Live Yahoo · live",
+            DataSource::Fortress => "Fortress M5 · local",
             DataSource::OfflineFixture => "Offline fixture",
         }
     }
 
     pub fn badge_colors(self) -> (Rgba, Rgba) {
         match self {
-            DataSource::LiveCached => (NEUTRAL_BG, UP_FG),
-            DataSource::LiveFetched => (UP_BG, UP_FG),
+            DataSource::Fortress => (NEUTRAL_BG, UP_FG),
             DataSource::OfflineFixture => (WARN_BG, WARN_FG),
         }
     }
@@ -584,6 +549,7 @@ impl DataSource {
 pub enum FetchOutcome {
     Bars {
         bars: Vec<Bar>,
+        raw_m5: Option<Vec<Bar>>,
         source: DataSource,
         note: Option<String>,
         is_error: bool,
@@ -595,87 +561,19 @@ pub enum FetchOutcome {
 }
 
 /// Runs synchronously on a background thread (never on the UI thread).
-pub fn fetch_bars_task(symbol: String, tf: Timeframe, force_refresh: bool) -> FetchOutcome {
-    let cache = cache_dir().map(FileBarCache::new);
-    let ttl = cache_ttl_secs(tf);
-    let mut cache_read_err: Option<String> = None;
-
-    if !force_refresh {
-        if let Some(ref c) = cache {
-            match c.get(&symbol, tf, ttl) {
-                Ok(Some(bars)) if !bars.is_empty() => {
-                    return FetchOutcome::Bars {
-                        bars,
-                        source: DataSource::LiveCached,
-                        note: None,
-                        is_error: false,
-                    };
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    cache_read_err = Some(err.to_string());
-                }
-            }
-        }
-    }
-
-    match fetch_yahoo_bars(&symbol, tf) {
-        Ok(bars) => {
-            let mut notes = Vec::new();
-            let mut has_cache_err = false;
-            if let Some(read_err) = cache_read_err {
-                notes.push(format!("cache read failed: {read_err}"));
-                has_cache_err = true;
-            }
-            if let Some(ref c) = cache {
-                if let Err(err) = c.put(&symbol, tf, &bars) {
-                    notes.push(format!("cache write failed: {err}"));
-                    has_cache_err = true;
-                }
-            }
-            let note = if notes.is_empty() {
-                None
-            } else {
-                Some(format!("Loaded live bars ({})", notes.join("; ")))
-            };
-            FetchOutcome::Bars {
-                bars,
-                source: DataSource::LiveFetched,
-                note,
-                is_error: has_cache_err,
-            }
-        }
-        Err(err) => {
-            let rate_limited = matches!(err, DataError::RateLimited);
-            let mut err_text = match &err {
-                DataError::RateLimited => "Yahoo rate limited (HTTP 429)".to_string(),
-                other => other.to_string(),
-            };
-            // Try serving stale cached bars if available so offline stays useful.
-            if let Some(ref c) = cache {
-                match c.get(&symbol, tf, i64::MAX) {
-                    Ok(Some(bars)) if !bars.is_empty() => {
-                        return FetchOutcome::Bars {
-                            bars,
-                            source: DataSource::LiveCached,
-                            note: Some(format!("{err_text} — showing stale cached bars.")),
-                            is_error: true,
-                        };
-                    }
-                    Ok(_) => {}
-                    Err(stale_err) => {
-                        cache_read_err = Some(stale_err.to_string());
-                    }
-                }
-            }
-            if let Some(read_err) = cache_read_err {
-                err_text = format!("{err_text}; cache read failed: {read_err}");
-            }
-            FetchOutcome::Failed {
-                message: err_text,
-                rate_limited,
-            }
-        }
+pub fn fetch_bars_task(symbol: String, tf: Timeframe, _force_refresh: bool) -> FetchOutcome {
+    match load_fortress_bars(&symbol, StatsWindow::SixMonths, None) {
+        Ok(raw_m5) => FetchOutcome::Bars {
+            bars: resample_bars(&raw_m5, tf),
+            raw_m5: Some(raw_m5),
+            source: DataSource::Fortress,
+            note: None,
+            is_error: false,
+        },
+        Err(err) => FetchOutcome::Failed {
+            message: format!("Fortress data unavailable: {err}"),
+            rate_limited: false,
+        },
     }
 }
 
@@ -697,6 +595,7 @@ pub enum TemplateAction {
 }
 
 pub struct ChartState {
+    pub raw_m5: Option<Vec<Bar>>,
     pub show_volume: bool,
     pub show_session_demarcators: bool,
     pub symbol_index: usize,
@@ -724,55 +623,36 @@ pub struct ChartState {
 }
 
 impl ChartState {
-    pub fn new(initial_study: &Study) -> Self {
-        let default_symbol_idx = SYMBOL_PRESETS
-            .iter()
-            .position(|p| p.ticker == "GC=F")
-            .unwrap_or(0);
-        let symbol = SYMBOL_PRESETS[default_symbol_idx].ticker;
-        let tf = Timeframe::M5;
-
-        // Immediately hydrate from disk cache if present (no network wait),
-        // surfacing any cache read error while falling back safely to the
-        // active study's deterministic fixture.
-        let (bars, source, status_message, is_error) = match cache_dir().map(FileBarCache::new) {
-            Some(cache) => match cache.get(symbol, tf, i64::MAX) {
-                Ok(Some(bars)) if !bars.is_empty() => (
-                    bars,
-                    DataSource::LiveCached,
-                    Some("Loaded cached bars — refreshing from Yahoo…".to_string()),
-                    false,
-                ),
-                Ok(_) => (
-                    fixture_bars_from_study(initial_study, tf),
-                    DataSource::OfflineFixture,
-                    Some(
-                        "Offline fixture from active study — fetching live Yahoo bars…"
-                            .to_string(),
-                    ),
-                    false,
-                ),
-                Err(err) => (
-                    fixture_bars_from_study(initial_study, tf),
-                    DataSource::OfflineFixture,
-                    Some(format!(
-                        "Cache read failed: {err} — showing Offline fixture while fetching live Yahoo bars…"
-                    )),
-                    true,
-                ),
-            },
-            None => (
-                fixture_bars_from_study(initial_study, tf),
-                DataSource::OfflineFixture,
-                Some("Offline fixture from active study — fetching live Yahoo bars…".to_string()),
-                false,
-            ),
+    pub fn resample_cached(&mut self, tf: Timeframe) -> bool {
+        let Some(raw) = self.raw_m5.as_ref() else {
+            return false;
         };
+        self.bars = resample_bars(raw, tf);
+        self.viewport.reset();
+        self.viewport.clamp(self.bars.len());
+        self.hovered_bar_idx = None;
+        true
+    }
+
+    pub fn new(initial_study: &Study) -> Self {
+        let presets = symbol_presets();
+        let default_symbol_idx = presets
+            .iter()
+            .position(|p| p.ticker == "XAUUSD")
+            .unwrap_or(0);
+        let tf = Timeframe::M5;
+        let (bars, source, status_message, is_error) = (
+            fixture_bars_from_study(initial_study, tf),
+            DataSource::OfflineFixture,
+            Some("Loading Fortress M5 · local…".to_string()),
+            false,
+        );
 
         let mut viewport = ChartViewport::default();
         viewport.clamp(bars.len());
 
         Self {
+            raw_m5: None,
             show_volume: true,
             show_session_demarcators: false,
             symbol_index: default_symbol_idx,
@@ -801,7 +681,7 @@ impl ChartState {
     }
 
     pub fn active_symbol(&self) -> &'static str {
-        SYMBOL_PRESETS[self.symbol_index].ticker
+        symbol_presets()[self.symbol_index].ticker
     }
 
     pub fn on_study_changed(&mut self, study: &Study) {
@@ -859,6 +739,7 @@ impl ChartState {
         match outcome {
             FetchOutcome::Bars {
                 bars,
+                raw_m5,
                 source,
                 note,
                 is_error,
@@ -866,6 +747,7 @@ impl ChartState {
                 if is_illustrative {
                     self.stashed_live = Some((bars, source, note, is_error));
                 } else {
+                    self.raw_m5 = raw_m5;
                     self.bars = bars;
                     self.source = source;
                     self.status_message = note;
@@ -893,7 +775,7 @@ impl ChartState {
                     "Fetch failed"
                 };
                 self.status_message = Some(format!(
-                    "{prefix}: {message} — showing Offline fixture built from {}.",
+                    "Fortress {prefix}: {message} — showing Offline fixture built from {}.",
                     active_study.instrument
                 ));
             }
@@ -1360,7 +1242,8 @@ pub fn render_chart_panel<V: 'static>(
         .child(controls);
 
     // Symbol selector chips
-    let symbol_chips = SYMBOL_PRESETS.iter().enumerate().fold(
+    let presets = symbol_presets();
+    let symbol_chips = presets.iter().enumerate().fold(
         div()
             .flex()
             .flex_row()
@@ -2940,6 +2823,20 @@ pub fn render_chart_panel<V: 'static>(
 mod tests {
     use super::*;
     use bajang_core::studies::august_london_study;
+
+    #[::core::prelude::v1::test]
+    fn chart_defaults_to_fortress_symbols() {
+        let presets = symbol_presets();
+        assert_eq!(presets.len(), 11);
+        assert_eq!(presets[0].ticker, "XAUUSD");
+        assert_eq!(
+            presets[0].ticker,
+            ChartState::new(&august_london_study()).active_symbol()
+        );
+        for legacy in ["GC=F", "SPY", "EURUSD=X", "AAPL"] {
+            assert!(!presets.iter().any(|preset| preset.ticker == legacy));
+        }
+    }
 
     fn sample_bar(ts: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Bar {
         Bar {

@@ -944,6 +944,12 @@ impl BajangApp {
                           cx: &mut Context<Self>| {
                         this.stats_state.asset_idx = idx;
                         this.stats_state.ensure_loaded();
+                        if this.chart.symbol_index != idx {
+                            this.chart.symbol_index = idx;
+                            this.chart.viewport.reset();
+                            this.chart.hovered_bar_idx = None;
+                            this.trigger_chart_fetch(false, cx);
+                        }
                         cx.notify();
                     },
                 );
@@ -1095,6 +1101,8 @@ impl BajangApp {
                         drawings.measured = None;
                     }
                     this.chart.symbol_index = idx;
+                    this.stats_state.asset_idx = idx;
+                    this.stats_state.ensure_loaded();
                     this.chart.viewport.reset();
                     this.chart.hovered_bar_idx = None;
                     this.trigger_chart_fetch(false, cx);
@@ -1113,7 +1121,11 @@ impl BajangApp {
                     this.chart.timeframe = tf;
                     this.chart.viewport.reset();
                     this.chart.hovered_bar_idx = None;
-                    this.trigger_chart_fetch(false, cx);
+                    if this.chart.resample_cached(tf) {
+                        cx.notify();
+                    } else {
+                        this.trigger_chart_fetch(false, cx);
+                    }
                 }
             },
             |this, cx| {
