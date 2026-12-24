@@ -1,4 +1,5 @@
 //! Interactive chart drawing primitives and per-chart state.
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -10,21 +11,23 @@ pub enum DrawingTool {
     VLine,
     HLine,
 }
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DrawingPoint {
     pub timestamp: i64,
     pub price: f64,
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Drawing {
     Box { p1: DrawingPoint, p2: DrawingPoint },
     Trendline { p1: DrawingPoint, p2: DrawingPoint },
     VLine { timestamp: i64 },
     HLine { price: f64 },
 }
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DrawingState {
+    #[serde(skip)]
     pub tool: DrawingTool,
+    #[serde(skip)]
     pub pending: Option<DrawingPoint>,
     pub items: Vec<Drawing>,
 }
@@ -68,7 +71,7 @@ impl DrawingState {
         self.pending = None;
     }
 }
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DrawingStore {
     pub by_key: HashMap<String, DrawingState>,
 }

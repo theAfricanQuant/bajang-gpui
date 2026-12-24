@@ -1,6 +1,7 @@
 //! Indicator instance state and editing helpers.
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MaKind {
     Sma,
     Ema,
@@ -14,28 +15,39 @@ impl MaKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndicatorType {
     Ma { kind: MaKind, period: usize },
     Vwap,
     Atr { period: usize },
     Rsi { period: usize },
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndicatorInstance {
     pub id: u64,
     pub kind: IndicatorType,
     pub visible: bool,
     pub color_hex: u32,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct IndicatorListState {
     pub items: Vec<IndicatorInstance>,
+    #[serde(skip)]
     pub editing_id: Option<u64>,
+    #[serde(skip)]
     next_id: u64,
 }
 const COLORS: [u32; 6] = [0xfbbf24, 0x38bdf8, 0xa78bfa, 0x34d399, 0xfb7185, 0xf59e0b];
 impl IndicatorListState {
+    pub fn reset_ephemeral_and_ids(&mut self) {
+        self.editing_id = None;
+        self.next_id = self
+            .items
+            .iter()
+            .map(|item| item.id)
+            .max()
+            .map_or(0, |id| id.saturating_add(1));
+    }
     fn add(&mut self, kind: IndicatorType) -> u64 {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);

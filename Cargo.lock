@@ -542,6 +542,8 @@ dependencies = [
  "bajang-data",
  "gpui",
  "gpui_platform",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
