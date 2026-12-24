@@ -1,0 +1,201 @@
+//! Direct reader for the local Fortress M5 Parquet datasets.
+use crate::{Bar, DataError};
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::record::Field;
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
+const DEFAULT_DIR: &str =
+    "/home/siseng/Documents/07_TradingStuff/Backtesting/data/BreakoutOS/fortress_parquet_m5";
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FortressAsset {
+    pub symbol: &'static str,
+    pub file: &'static str,
+    pub label: &'static str,
+}
+pub const FORTRESS_ASSETS: [FortressAsset; 11] = [
+    FortressAsset {
+        symbol: "XAUUSD",
+        file: "xauusd_m5.parquet",
+        label: "Gold (XAUUSD)",
+    },
+    FortressAsset {
+        symbol: "EURUSD",
+        file: "eurusd_m5.parquet",
+        label: "EUR/USD",
+    },
+    FortressAsset {
+        symbol: "GBPUSD",
+        file: "gbpusd_m5.parquet",
+        label: "GBP/USD",
+    },
+    FortressAsset {
+        symbol: "GBPJPY",
+        file: "gbpjpy_m5.parquet",
+        label: "GBP/JPY",
+    },
+    FortressAsset {
+        symbol: "USDJPY",
+        file: "usdjpy_m5.parquet",
+        label: "USD/JPY",
+    },
+    FortressAsset {
+        symbol: "DXY",
+        file: "dollaridxusd_m5.parquet",
+        label: "US Dollar Index",
+    },
+    FortressAsset {
+        symbol: "US500",
+        file: "usa500idxusd_m5.parquet",
+        label: "US 500",
+    },
+    FortressAsset {
+        symbol: "US30",
+        file: "usa30idxusd_m5.parquet",
+        label: "US 30",
+    },
+    FortressAsset {
+        symbol: "DE40",
+        file: "deuidxeur_m5.parquet",
+        label: "Germany 40",
+    },
+    FortressAsset {
+        symbol: "UK100",
+        file: "gbridxgbp_m5.parquet",
+        label: "UK 100",
+    },
+    FortressAsset {
+        symbol: "JP225",
+        file: "jpnidxjpy_m5.parquet",
+        label: "Japan 225",
+    },
+];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsWindow {
+    SixMonths,
+    OneYear,
+    ThreeYears,
+    All,
+}
+impl StatsWindow {
+    pub fn duration_secs(self) -> Option<i64> {
+        match self {
+            Self::SixMonths => Some(183 * 86400),
+            Self::OneYear => Some(365 * 86400),
+            Self::ThreeYears => Some(1095 * 86400),
+            Self::All => None,
+        }
+    }
+}
+fn numeric(f: &Field) -> Option<f64> {
+    match f {
+        Field::Double(v) => Some(*v),
+        Field::Float(v) => Some(*v as f64),
+        Field::Long(v) => Some(*v as f64),
+        Field::Int(v) => Some(*v as f64),
+        Field::Short(v) => Some(*v as f64),
+        Field::Byte(v) => Some(*v as f64),
+        _ => None,
+    }
+}
+fn timestamp(f: &Field) -> Option<i64> {
+    numeric(f).and_then(|v| if v.is_finite() { Some(v as i64) } else { None })
+}
+fn col<'a>(r: &'a parquet::record::Row, name: &str) -> Option<&'a Field> {
+    r.get_column_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, f)| f)
+}
+pub fn load_fortress_bars(
+    symbol: &str,
+    window: StatsWindow,
+    dir: Option<&Path>,
+) -> Result<Vec<Bar>, DataError> {
+    let asset = FORTRESS_ASSETS
+        .iter()
+        .find(|a| a.symbol.eq_ignore_ascii_case(symbol))
+        .ok_or_else(|| DataError::Parse(format!("unknown Fortress symbol: {symbol}")))?;
+    let root = dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("FORTRESS_M5_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DIR));
+    let path = root.join(asset.file);
+    let file =
+        File::open(&path).map_err(|e| DataError::CacheIo(format!("{}: {e}", path.display())))?;
+    let reader = SerializedFileReader::new(file).map_err(|e| DataError::Parse(e.to_string()))?;
+    let iter = reader
+        .get_row_iter(None)
+        .map_err(|e| DataError::Parse(e.to_string()))?;
+    let mut raw = Vec::new();
+    for row in iter {
+        let row = row.map_err(|e| DataError::Parse(e.to_string()))?;
+        let (Some(o), Some(h), Some(l), Some(c), Some(t)) = (
+            col(&row, "open").and_then(numeric),
+            col(&row, "high").and_then(numeric),
+            col(&row, "low").and_then(numeric),
+            col(&row, "close").and_then(numeric),
+            col(&row, "timestamp").and_then(timestamp),
+        ) else {
+            continue;
+        };
+        if [o, h, l, c].iter().all(|v| v.is_finite()) {
+            raw.push((t, o, h, l, c));
+        }
+    }
+    if raw.is_empty() {
+        return Err(DataError::Empty);
+    }
+    raw.sort_by_key(|r| r.0);
+    let largest = raw.iter().map(|r| r.0.abs()).max().unwrap_or(0);
+    let divisor = if largest >= 100_000_000_000_000_000 {
+        1_000_000_000
+    } else if largest >= 100_000_000_000_000 {
+        1_000_000
+    } else if largest >= 100_000_000_000 {
+        1_000
+    } else {
+        1
+    };
+    let latest = raw.last().unwrap().0 / divisor;
+    let cutoff = window.duration_secs().map(|s| latest.saturating_sub(s));
+    Ok(raw
+        .into_iter()
+        .filter_map(|(t, o, h, l, c)| {
+            let ts = t / divisor;
+            if cutoff.is_some_and(|x| ts < x) {
+                None
+            } else {
+                Some(Bar {
+                    timestamp: ts,
+                    open: o,
+                    high: h,
+                    low: l,
+                    close: c,
+                    volume: 0.0,
+                })
+            }
+        })
+        .collect())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn guarded_real_file_six_months_ordered() {
+        let dir = Path::new(DEFAULT_DIR);
+        if !dir.join("xauusd_m5.parquet").exists() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let bars = load_fortress_bars("XAUUSD", StatsWindow::SixMonths, Some(dir)).unwrap();
+        eprintln!(
+            "Fortress six-month read: {:?}, {} bars",
+            started.elapsed(),
+            bars.len()
+        );
+        assert!(!bars.is_empty());
+        assert!(bars.windows(2).all(|w| w[0].timestamp <= w[1].timestamp));
+        assert!(bars.iter().all(|b| b.volume == 0.0));
+    }
+}
