@@ -442,6 +442,8 @@ impl BajangApp {
                 .font_weight(FontWeight::MEDIUM)
                 .bg(DOWN_BG)
                 .text_color(DOWN_FG)
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .child("Storage error")
         } else {
             div()
@@ -452,6 +454,8 @@ impl BajangApp {
                 .font_weight(FontWeight::MEDIUM)
                 .bg(NEUTRAL_BG)
                 .text_color(NEUTRAL_FG)
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .child(format!("{} saved", self.entries.len()))
         };
         div()
@@ -942,6 +946,24 @@ impl BajangApp {
                         cx.notify();
                     },
                 );
+                let chart_select = cx.listener(
+                    move |this: &mut Self,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Self>| {
+                        cx.stop_propagation();
+                        if nav_rail::safe_asset(idx).is_none() {
+                            return;
+                        }
+                        this.chart.symbol_index = idx;
+                        this.chart.raw_m5 = None;
+                        this.stats_state.asset_idx = idx;
+                        this.chart.viewport.reset();
+                        this.center_view = AppView::Chart;
+                        this.trigger_chart_fetch(false, cx);
+                        cx.notify();
+                    },
+                );
                 grid.child(
                     div()
                         .id(format!("home-market-{}", asset.symbol))
@@ -968,6 +990,20 @@ impl BajangApp {
                                 .text_xs()
                                 .text_color(ACCENT)
                                 .child("Open stats →"),
+                        )
+                        .child(
+                            div()
+                                .id(format!("home-chart-{}", asset.symbol))
+                                .mt_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(ROW_ALT)
+                                .text_xs()
+                                .text_color(TEXT)
+                                .child("Chart")
+                                .on_click(chart_select),
                         )
                         .on_click(select),
                 )
