@@ -4,6 +4,7 @@ pub mod gap_fill;
 pub mod indicators;
 pub mod levels;
 pub mod patterns;
+pub mod power_hour;
 pub mod sessions;
 pub mod storage;
 pub mod studies;
