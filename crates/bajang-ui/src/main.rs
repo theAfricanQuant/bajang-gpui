@@ -21,8 +21,11 @@ use gpui::prelude::*;
 use gpui::*;
 use gpui_platform::application;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use theme::*;
+
+const BAJANG_LOGO_PNG: &[u8] = include_bytes!("../assets/bajang-logo.png");
 
 // ---------------------------------------------------------------- study ---
 
@@ -171,6 +174,7 @@ struct BajangApp {
     store: Option<JournalStore>,
     storage_ready: bool,
     chart: ChartState,
+    logo: Arc<Image>,
 }
 
 impl BajangApp {
@@ -232,6 +236,10 @@ impl BajangApp {
             store,
             storage_ready,
             chart,
+            logo: Arc::new(Image::from_bytes(
+                ImageFormat::Png,
+                BAJANG_LOGO_PNG.to_vec(),
+            )),
         };
         app.trigger_chart_fetch(false, cx);
         app
@@ -392,9 +400,21 @@ impl BajangApp {
             .border_color(BORDER)
             .child(
                 div()
-                    .text_xl()
-                    .font_weight(FontWeight::BOLD)
-                    .child("Bajang"),
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        img(ImageSource::Image(self.logo.clone()))
+                            .size(px(26.0))
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Bajang"),
+                    ),
             )
             .child(
                 div()
