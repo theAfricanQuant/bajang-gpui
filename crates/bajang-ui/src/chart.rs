@@ -932,9 +932,9 @@ pub fn render_chart_panel<V: 'static>(
         let first = state.bars.get(ov.ib_start_idx)?;
         let last = state.bars.get(ov.ib_end_idx.checked_sub(1)?)?;
         let (label, tint) = if last.close > first.open {
-            ("Green", rgb(0x22c55e))
+            ("Bullish", rgb(0x22c55e))
         } else if last.close < first.open {
-            ("Red", rgb(0xef4444))
+            ("Bearish", rgb(0xef4444))
         } else {
             ("Doji", rgb(0x94a3b8))
         };

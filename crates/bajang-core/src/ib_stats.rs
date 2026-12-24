@@ -40,8 +40,8 @@ pub enum IbColor {
 impl IbColor {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::Green => "Green",
-            Self::Red => "Red",
+            Self::Green => "Bullish",
+            Self::Red => "Bearish",
             Self::Doji => "Doji",
         }
     }
@@ -569,6 +569,13 @@ mod tests {
         assert_eq!(report.days[0].ib_low, 9.);
         assert_eq!(report.days[0].outcome, IbOutcome::SingleUp);
     }
+    #[test]
+    fn ib_color_labels_are_directional() {
+        assert_eq!(IbColor::Green.label(), "Bullish");
+        assert_eq!(IbColor::Red.label(), "Bearish");
+        assert_eq!(IbColor::Doji.label(), "Doji");
+    }
+
     #[test]
     fn ib_color_uses_first_open_and_last_close() {
         let make = |open, close| {
