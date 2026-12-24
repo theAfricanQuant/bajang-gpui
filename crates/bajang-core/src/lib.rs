@@ -3,8 +3,9 @@
 pub mod gap_fill;
 pub mod indicators;
 pub mod levels;
-pub mod studies;
+pub mod patterns;
 pub mod storage;
+pub mod studies;
 pub mod validation;
 
 pub fn app_name() -> &'static str {
