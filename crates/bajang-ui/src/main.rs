@@ -1,6 +1,7 @@
 mod chart;
 mod drawings;
 mod extra_studies;
+mod indicator_ui;
 mod overlays;
 mod theme;
 
@@ -15,7 +16,9 @@ use bajang_core::validation::{
     compute_journal_stats, format_r, validate_practice_draft, JournalStats,
 };
 use bajang_data::Timeframe;
-use chart::{fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState};
+use chart::{
+    fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState, IndicatorAction,
+};
 use drawings::DrawingTool;
 use extra_studies::ExtraStudy;
 use gpui::prelude::*;
@@ -956,8 +959,13 @@ impl BajangApp {
             cx,
             |this, idx, cx| {
                 if this.chart.symbol_index != idx {
-                    let old_key = drawings::DrawingStore::key(this.chart.active_symbol(), timeframe_label(this.chart.timeframe));
-                    if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) { drawings.pending = None; }
+                    let old_key = drawings::DrawingStore::key(
+                        this.chart.active_symbol(),
+                        timeframe_label(this.chart.timeframe),
+                    );
+                    if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) {
+                        drawings.pending = None;
+                    }
                     this.chart.symbol_index = idx;
                     this.chart.viewport.reset();
                     this.chart.hovered_bar_idx = None;
@@ -966,8 +974,13 @@ impl BajangApp {
             },
             |this, tf: Timeframe, cx| {
                 if this.chart.timeframe != tf {
-                    let old_key = drawings::DrawingStore::key(this.chart.active_symbol(), timeframe_label(this.chart.timeframe));
-                    if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) { drawings.pending = None; }
+                    let old_key = drawings::DrawingStore::key(
+                        this.chart.active_symbol(),
+                        timeframe_label(this.chart.timeframe),
+                    );
+                    if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) {
+                        drawings.pending = None;
+                    }
                     this.chart.timeframe = tf;
                     this.chart.viewport.reset();
                     this.chart.hovered_bar_idx = None;
@@ -1079,19 +1092,22 @@ impl BajangApp {
                         let y = f32::from(pos.y);
                         if let Some(scale) = this.chart.drawing_scale.get() {
                             let range = this.chart.viewport.visible_range(this.chart.bars.len());
-                            if y < scale.top || y > scale.top + scale.height { return; }
-                            if let Some(vi) = index_from_x(x, geo.origin_x, geo.width, range.len()) {
-                            let point = drawings::DrawingPoint {
-                                timestamp: this.chart.bars[range.start + vi].timestamp,
-                                price: scale.y_to_price(y),
-                            };
-                            this.chart
-                                .drawings
-                                .by_key
-                                .entry(key)
-                                .or_default()
-                                .start_or_commit_click(tool, point);
-                            cx.notify();
+                            if y < scale.top || y > scale.top + scale.height {
+                                return;
+                            }
+                            if let Some(vi) = index_from_x(x, geo.origin_x, geo.width, range.len())
+                            {
+                                let point = drawings::DrawingPoint {
+                                    timestamp: this.chart.bars[range.start + vi].timestamp,
+                                    price: scale.y_to_price(y),
+                                };
+                                this.chart
+                                    .drawings
+                                    .by_key
+                                    .entry(key)
+                                    .or_default()
+                                    .start_or_commit_click(tool, point);
+                                cx.notify();
                             }
                         }
                     }
@@ -1110,8 +1126,29 @@ impl BajangApp {
                 this.chart.indicators_open = !this.chart.indicators_open;
                 cx.notify();
             },
-            |this, kind, cx| {
-                kind.toggle(&mut this.chart.indicator_toggles);
+            |this, action, cx| {
+                let indicators = &mut this.chart.indicators;
+                match action {
+                    IndicatorAction::AddMa => {
+                        indicators.add_ma();
+                    }
+                    IndicatorAction::AddVwap => {
+                        indicators.add_vwap();
+                    }
+                    IndicatorAction::AddAtr => {
+                        indicators.add_atr();
+                    }
+                    IndicatorAction::AddRsi => {
+                        indicators.add_rsi();
+                    }
+                    IndicatorAction::Clear => indicators.clear_all(),
+                    IndicatorAction::Visible(id) => indicators.toggle_visible(id),
+                    IndicatorAction::Edit(id) => indicators.toggle_editing(id),
+                    IndicatorAction::Remove(id) => indicators.remove(id),
+                    IndicatorAction::MaKind(id, kind) => indicators.set_ma_kind(id, kind),
+                    IndicatorAction::Step(id, delta) => indicators.step_period(id, delta),
+                    IndicatorAction::Reset(id) => indicators.reset_period(id),
+                }
                 cx.notify();
             },
             |this, tool, cx| {

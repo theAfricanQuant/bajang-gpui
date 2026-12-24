@@ -9,7 +9,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use bajang_core::indicators::{atr, ema, rsi, sma, vwap, OhlcvBar};
+use bajang_core::indicators::{atr, ema, rsi, sma, vwap};
 use bajang_core::patterns::CandleDirection;
 use bajang_core::studies::{Outcome, Study};
 use bajang_data::{fetch_yahoo_bars, Bar, DataError, FileBarCache, Timeframe};
@@ -22,6 +22,7 @@ use crate::extra_studies::{
     paint_session_pivots, paint_weekly_open, status_meta, to_ohlcv_bars, ExtraStudy,
     ExtraStudyData,
 };
+use crate::indicator_ui::{IndicatorInstance, IndicatorListState, IndicatorType, MaKind};
 use crate::overlays::{
     compute_overlays, format_header_badge, paint_overlay_lines_and_markers, paint_session_boxes,
     study_style, visible_overlay_levels, with_alpha, OverlayComputation, OverlayToggles,
@@ -101,233 +102,19 @@ const PAD_LEFT: f32 = 8.0;
 const VOL_HEIGHT_FRAC: f32 = 0.18;
 
 // ------------------------------------------------------------- indicators ---
-
-pub const IND_SMA_COLOR: Rgba = c(0xf59e0b); // Amber/gold
-pub const IND_EMA_COLOR: Rgba = c(0x38bdf8); // Cyan/blue
-pub const IND_VWAP_COLOR: Rgba = c(0xc084fc); // Purple/magenta
-pub const IND_ATR_COLOR: Rgba = c(0x2dd4bf); // Teal
-pub const IND_RSI_COLOR: Rgba = c(0xf472b6); // Rose/pink
-
-/// Live visibility toggles for optional technical indicators.
-/// All indicators default to `false` so study charts stay uncluttered.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MaType {
-    #[default]
-    Sma,
-    Ema,
-}
-
-impl MaType {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Sma => "SMA",
-            Self::Ema => "EMA",
-        }
-    }
-}
-
-pub fn clamp_ma_period(period: usize) -> usize {
-    period.clamp(1, 200)
-}
-pub fn clamp_atr_period(period: usize) -> usize {
-    period.clamp(1, 100)
-}
-pub fn clamp_rsi_period(period: usize) -> usize {
-    period.clamp(1, 100)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IndicatorToggles {
-    pub ma_enabled: bool,
-    pub ma_type: MaType,
-    pub ma_period: usize,
-    pub vwap: bool,
-    pub atr_enabled: bool,
-    pub atr_period: usize,
-    pub rsi_enabled: bool,
-    pub rsi_period: usize,
-}
-
-impl Default for IndicatorToggles {
-    fn default() -> Self {
-        Self {
-            ma_enabled: false,
-            ma_type: MaType::Sma,
-            ma_period: 20,
-            vwap: false,
-            atr_enabled: false,
-            atr_period: 14,
-            rsi_enabled: false,
-            rsi_period: 14,
-        }
-    }
-}
-
-impl IndicatorToggles {
-    pub fn active_count(&self) -> usize {
-        usize::from(self.ma_enabled)
-            + usize::from(self.vwap)
-            + usize::from(self.atr_enabled)
-            + usize::from(self.rsi_enabled)
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndicatorKind {
-    Ma,
-    MaSma,
-    MaEma,
-    MaDown,
-    MaUp,
-    MaReset,
-    Vwap,
-    Atr,
-    AtrDown,
-    AtrUp,
-    AtrReset,
-    Rsi,
-    RsiDown,
-    RsiUp,
-    RsiReset,
-}
-
-impl IndicatorKind {
-    pub const ALL: [IndicatorKind; 4] = [
-        IndicatorKind::Ma,
-        IndicatorKind::Vwap,
-        IndicatorKind::Atr,
-        IndicatorKind::Rsi,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            IndicatorKind::Ma => "MA",
-            IndicatorKind::MaSma
-            | IndicatorKind::MaEma
-            | IndicatorKind::MaDown
-            | IndicatorKind::MaUp
-            | IndicatorKind::MaReset => "MA",
-            IndicatorKind::Vwap => "VWAP",
-            IndicatorKind::Atr
-            | IndicatorKind::AtrDown
-            | IndicatorKind::AtrUp
-            | IndicatorKind::AtrReset => "ATR",
-            IndicatorKind::Rsi
-            | IndicatorKind::RsiDown
-            | IndicatorKind::RsiUp
-            | IndicatorKind::RsiReset => "RSI",
-        }
-    }
-
-    pub fn color(self) -> Rgba {
-        match self {
-            IndicatorKind::Ma
-            | IndicatorKind::MaSma
-            | IndicatorKind::MaDown
-            | IndicatorKind::MaUp
-            | IndicatorKind::MaReset => IND_SMA_COLOR,
-            IndicatorKind::MaEma => IND_EMA_COLOR,
-            IndicatorKind::Vwap => IND_VWAP_COLOR,
-            IndicatorKind::Atr
-            | IndicatorKind::AtrDown
-            | IndicatorKind::AtrUp
-            | IndicatorKind::AtrReset => IND_ATR_COLOR,
-            IndicatorKind::Rsi
-            | IndicatorKind::RsiDown
-            | IndicatorKind::RsiUp
-            | IndicatorKind::RsiReset => IND_RSI_COLOR,
-        }
-    }
-
-    pub fn is_enabled(self, toggles: &IndicatorToggles) -> bool {
-        match self {
-            IndicatorKind::Ma => toggles.ma_enabled,
-            IndicatorKind::MaSma
-            | IndicatorKind::MaEma
-            | IndicatorKind::MaDown
-            | IndicatorKind::MaUp
-            | IndicatorKind::MaReset => toggles.ma_enabled,
-            IndicatorKind::Vwap => toggles.vwap,
-            IndicatorKind::Atr
-            | IndicatorKind::AtrDown
-            | IndicatorKind::AtrUp
-            | IndicatorKind::AtrReset => toggles.atr_enabled,
-            IndicatorKind::Rsi
-            | IndicatorKind::RsiDown
-            | IndicatorKind::RsiUp
-            | IndicatorKind::RsiReset => toggles.rsi_enabled,
-        }
-    }
-
-    pub fn toggle(self, toggles: &mut IndicatorToggles) {
-        match self {
-            IndicatorKind::Ma => toggles.ma_enabled = !toggles.ma_enabled,
-            IndicatorKind::MaSma => toggles.ma_type = MaType::Sma,
-            IndicatorKind::MaEma => toggles.ma_type = MaType::Ema,
-            IndicatorKind::MaDown => {
-                toggles.ma_period = clamp_ma_period(toggles.ma_period.saturating_sub(1))
-            }
-            IndicatorKind::MaUp => {
-                toggles.ma_period = clamp_ma_period(toggles.ma_period.saturating_add(1))
-            }
-            IndicatorKind::MaReset => toggles.ma_period = 20,
-            IndicatorKind::Vwap => toggles.vwap = !toggles.vwap,
-            IndicatorKind::Atr => toggles.atr_enabled = !toggles.atr_enabled,
-            IndicatorKind::AtrDown => {
-                toggles.atr_period = clamp_atr_period(toggles.atr_period.saturating_sub(1))
-            }
-            IndicatorKind::AtrUp => {
-                toggles.atr_period = clamp_atr_period(toggles.atr_period.saturating_add(1))
-            }
-            IndicatorKind::AtrReset => toggles.atr_period = 14,
-            IndicatorKind::Rsi => toggles.rsi_enabled = !toggles.rsi_enabled,
-            IndicatorKind::RsiDown => {
-                toggles.rsi_period = clamp_rsi_period(toggles.rsi_period.saturating_sub(1))
-            }
-            IndicatorKind::RsiUp => {
-                toggles.rsi_period = clamp_rsi_period(toggles.rsi_period.saturating_add(1))
-            }
-            IndicatorKind::RsiReset => toggles.rsi_period = 14,
-        }
-    }
-}
-
-/// Precomputed indicator series aligned 1:1 with `bars`.
-pub struct IndicatorSeries {
-    pub ma: Option<Vec<Option<f64>>>,
-    pub vwap: Option<Vec<Option<f64>>>,
-    pub atr: Option<Vec<Option<f64>>>,
-    pub rsi: Option<Vec<Option<f64>>>,
-}
-
-impl IndicatorSeries {
-    pub fn compute(bars: &[Bar], toggles: &IndicatorToggles) -> Self {
-        let need_closes = toggles.ma_enabled || toggles.rsi_enabled;
-        let need_ohlcv = toggles.vwap || toggles.atr_enabled;
-        let closes: Vec<f64> = if need_closes {
-            bars.iter().map(|b| b.close).collect()
-        } else {
-            Vec::new()
-        };
-        let ohlcv: Vec<OhlcvBar> = if need_ohlcv {
-            to_ohlcv_bars(bars)
-        } else {
-            Vec::new()
-        };
-        Self {
-            ma: toggles.ma_enabled.then(|| match toggles.ma_type {
-                MaType::Sma => sma(&closes, clamp_ma_period(toggles.ma_period)),
-                MaType::Ema => ema(&closes, clamp_ma_period(toggles.ma_period)),
-            }),
-            vwap: toggles.vwap.then(|| vwap(&ohlcv)),
-            atr: toggles
-                .atr_enabled
-                .then(|| atr(&ohlcv, clamp_atr_period(toggles.atr_period))),
-            rsi: toggles
-                .rsi_enabled
-                .then(|| rsi(&closes, clamp_rsi_period(toggles.rsi_period))),
-        }
-    }
+#[derive(Debug, Clone, Copy)]
+pub enum IndicatorAction {
+    AddMa,
+    AddVwap,
+    AddAtr,
+    AddRsi,
+    Clear,
+    Visible(u64),
+    Edit(u64),
+    Remove(u64),
+    MaKind(u64, MaKind),
+    Step(u64, isize),
+    Reset(u64),
 }
 
 /// Paints a smooth line series on the canvas using `PathBuilder::stroke`,
@@ -371,28 +158,6 @@ fn paint_series_line(
         if let Ok(path) = builder.build() {
             window.paint_path(path, color);
         }
-    }
-}
-
-/// Paints a horizontal dashed reference line inside `[x_start, x_end]`.
-fn paint_dashed_hline(
-    window: &mut Window,
-    x_start: f32,
-    x_end: f32,
-    y: f32,
-    thickness: f32,
-    dash_w: f32,
-    gap_w: f32,
-    color: Rgba,
-) {
-    let mut x = x_start;
-    while x < x_end {
-        let seg_w = (x_end - x).min(dash_w);
-        window.paint_quad(fill(
-            Bounds::new(point(px(x), px(y)), size(px(seg_w), px(thickness))),
-            color,
-        ));
-        x += dash_w + gap_w;
     }
 }
 
@@ -938,7 +703,7 @@ pub struct ChartState {
     pub drawing_scale: Rc<Cell<Option<PriceScale>>>,
     pub fetch_gen: u64,
     pub overlay_toggles: OverlayToggles,
-    pub indicator_toggles: IndicatorToggles,
+    pub indicators: IndicatorListState,
     pub indicators_open: bool,
     pub ib_bars: usize,
     pub drawings: DrawingStore,
@@ -1011,7 +776,7 @@ impl ChartState {
             drawing_scale: Rc::new(Cell::new(None)),
             fetch_gen: 0,
             overlay_toggles: OverlayToggles::default(),
-            indicator_toggles: IndicatorToggles::default(),
+            indicators: IndicatorListState::default(),
             indicators_open: false,
             ib_bars: DEFAULT_IB_BARS,
             drawings: DrawingStore::default(),
@@ -1122,81 +887,6 @@ impl ChartState {
 
 // ----------------------------------------------------------------- render ---
 
-fn action_button<V: 'static>(
-    cx: &mut Context<V>,
-    prefix: &'static str,
-    suffix: &'static str,
-    label: &str,
-    kind: IndicatorKind,
-    callback: impl Fn(&mut V, IndicatorKind, &mut Context<V>) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(format!("{prefix}-{suffix}"))
-        .px_1()
-        .cursor_pointer()
-        .text_xs()
-        .text_color(TEXT)
-        .child(label.to_string())
-        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| callback(this, kind, cx)))
-}
-
-fn period_controls<V: 'static>(
-    cx: &mut Context<V>,
-    callback: impl Fn(&mut V, IndicatorKind, &mut Context<V>) + 'static + Clone,
-    id: &'static str,
-    period: usize,
-    down: IndicatorKind,
-    up: IndicatorKind,
-    reset: IndicatorKind,
-) -> impl IntoElement {
-    let cb_down = callback.clone();
-    let cb_up = callback.clone();
-    let cb_reset = callback;
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .child(action_button(cx, id, "minus", "−", down, cb_down))
-        .child(action_button(
-            cx,
-            id,
-            "value",
-            &period.to_string(),
-            reset,
-            cb_reset,
-        ))
-        .child(action_button(cx, id, "plus", "+", up, cb_up))
-}
-
-fn type_controls<V: 'static>(
-    cx: &mut Context<V>,
-    callback: impl Fn(&mut V, IndicatorKind, &mut Context<V>) + 'static + Clone,
-    selected: MaType,
-) -> impl IntoElement {
-    [
-        ("SMA", MaType::Sma, IndicatorKind::MaSma),
-        ("EMA", MaType::Ema, IndicatorKind::MaEma),
-    ]
-    .into_iter()
-    .fold(div().flex().flex_row().gap_1(), |row, (label, ty, kind)| {
-        let cb = callback.clone();
-        row.child(
-            div()
-                .id(format!("ma-type-{label}"))
-                .px_1()
-                .cursor_pointer()
-                .text_xs()
-                .when(selected == ty, |el| {
-                    el.text_color(ACCENT).font_weight(FontWeight::SEMIBOLD)
-                })
-                .when(selected != ty, |el| el.text_color(MUTED))
-                .child(label)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, kind, cx))),
-        )
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn render_chart_panel<V: 'static>(
     state: &ChartState,
@@ -1216,7 +906,7 @@ pub fn render_chart_panel<V: 'static>(
     on_pointer_down: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
     on_pointer_up: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_indicators_panel: impl Fn(&mut V, &mut Context<V>) + 'static,
-    on_toggle_indicator: impl Fn(&mut V, IndicatorKind, &mut Context<V>) + 'static + Clone,
+    on_toggle_indicator: impl Fn(&mut V, IndicatorAction, &mut Context<V>) + 'static + Clone,
     on_drawing_tool: impl Fn(&mut V, DrawingTool, &mut Context<V>) + 'static + Clone,
     on_drawing_edit: impl Fn(&mut V, bool, &mut Context<V>) + 'static + Clone,
 ) -> Div {
@@ -1336,9 +1026,31 @@ pub fn render_chart_panel<V: 'static>(
             .map(status_meta),
     };
 
-    let ind_toggles = state.indicator_toggles;
-    let ind_active_count = ind_toggles.active_count();
-    let indicators = IndicatorSeries::compute(&state.bars, &ind_toggles);
+    let ind_active_count = state.indicators.items.len();
+    let ohlcv = to_ohlcv_bars(&state.bars);
+    let closes: Vec<f64> = state.bars.iter().map(|b| b.close).collect();
+    let indicator_series: Vec<(IndicatorInstance, Vec<Option<f64>>)> = state
+        .indicators
+        .items
+        .iter()
+        .cloned()
+        .map(|inst| {
+            let values = match inst.kind {
+                IndicatorType::Ma {
+                    kind: MaKind::Sma,
+                    period,
+                } => sma(&closes, period.clamp(1, 200)),
+                IndicatorType::Ma {
+                    kind: MaKind::Ema,
+                    period,
+                } => ema(&closes, period.clamp(1, 200)),
+                IndicatorType::Vwap => vwap(&ohlcv),
+                IndicatorType::Atr { period } => atr(&ohlcv, period.clamp(1, 100)),
+                IndicatorType::Rsi { period } => rsi(&closes, period.clamp(1, 100)),
+            };
+            (inst, values)
+        })
+        .collect();
 
     // Header row: source badge + timeframe selector + zoom/pan + refresh
     let tf_pills = TIMEFRAME_PRESETS.iter().fold(
@@ -1630,118 +1342,57 @@ pub fn render_chart_panel<V: 'static>(
 
     // Optional inline Indicators toggle strip right below the chart toolbar
     let indicators_strip = state.indicators_open.then(|| {
-        IndicatorKind::ALL
-            .iter()
-            .enumerate()
-            .fold(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .px_3()
-                    .py_1p5()
-                    .bg(ROW_ALT)
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(MUTED)
-                            .mr_1()
-                            .child("Indicators"),
-                    ),
-                |row, (idx, &kind)| {
-                    let enabled = kind.is_enabled(&ind_toggles);
-                    let color = kind.color();
-                    let cb = on_toggle_indicator.clone();
-                    row.child(
-                        div()
-                            .id(format!("ind-toggle-{idx}"))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .text_xs()
-                            .border_1()
-                            .when(enabled, |el| {
-                                el.bg(CARD)
-                                    .border_color(color)
-                                    .text_color(TEXT)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .when(!enabled, |el| {
-                                el.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
-                            })
-                            .child(
-                                div()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .when(enabled, |el| el.bg(color))
-                                    .when(!enabled, |el| el.bg(BORDER)),
-                            )
-                            .child(match kind {
-                                IndicatorKind::Ma => format!(
-                                    "{} {}",
-                                    ind_toggles.ma_type.label(),
-                                    ind_toggles.ma_period
-                                ),
-                                IndicatorKind::Atr => format!("ATR {}", ind_toggles.atr_period),
-                                IndicatorKind::Rsi => format!("RSI {}", ind_toggles.rsi_period),
-                                _ => kind.label().to_string(),
-                            })
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                cb(this, kind, cx);
-                            })),
-                    )
-                },
-            )
-            .when(ind_toggles.ma_enabled, |row| {
-                row.child(period_controls(
-                    cx,
-                    on_toggle_indicator.clone(),
-                    "ma",
-                    ind_toggles.ma_period,
-                    IndicatorKind::MaDown,
-                    IndicatorKind::MaUp,
-                    IndicatorKind::MaReset,
-                ))
-            })
-            .when(ind_toggles.ma_enabled, |row| {
-                row.child(type_controls(
-                    cx,
-                    on_toggle_indicator.clone(),
-                    ind_toggles.ma_type,
-                ))
-            })
-            .when(ind_toggles.atr_enabled, |row| {
-                row.child(period_controls(
-                    cx,
-                    on_toggle_indicator.clone(),
-                    "atr",
-                    ind_toggles.atr_period,
-                    IndicatorKind::AtrDown,
-                    IndicatorKind::AtrUp,
-                    IndicatorKind::AtrReset,
-                ))
-            })
-            .when(ind_toggles.rsi_enabled, |row| {
-                row.child(period_controls(
-                    cx,
-                    on_toggle_indicator.clone(),
-                    "rsi",
-                    ind_toggles.rsi_period,
-                    IndicatorKind::RsiDown,
-                    IndicatorKind::RsiUp,
-                    IndicatorKind::RsiReset,
-                ))
-            })
+        let picker = |label: &'static str, action: IndicatorAction, id: &'static str| {
+            let cb = on_toggle_indicator.clone();
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .text_color(TEXT)
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, action, cx)))
+        };
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .flex_wrap()
+            .gap_1p5()
+            .px_3()
+            .py_1p5()
+            .bg(ROW_ALT)
+            .border_b_1()
+            .border_color(BORDER)
+            .child(picker("+ MA", IndicatorAction::AddMa, "indicator-add-ma"))
+            .child(picker(
+                "+ VWAP",
+                IndicatorAction::AddVwap,
+                "indicator-add-vwap",
+            ))
+            .child(picker(
+                "+ ATR",
+                IndicatorAction::AddAtr,
+                "indicator-add-atr",
+            ))
+            .child(picker(
+                "+ RSI",
+                IndicatorAction::AddRsi,
+                "indicator-add-rsi",
+            ));
+        if !state.indicators.items.is_empty() {
+            row = row.child(picker(
+                "Clear All",
+                IndicatorAction::Clear,
+                "indicator-clear-all",
+            ));
+        }
+        row
     });
 
     // Compact OHLCV + enabled indicators HUD bar (hovered bar or latest bar)
@@ -1751,37 +1402,13 @@ pub fn render_chart_panel<V: 'static>(
         .or_else(|| state.bars.len().checked_sub(1));
     let hud_bar = hud_idx.and_then(|i| state.bars.get(i));
     let hud = match (hud_idx, hud_bar) {
-        (Some(i), Some(bar)) => {
+        (Some(_i), Some(bar)) => {
             let up = bar.close >= bar.open;
             let c_color = if up { BULL_COLOR } else { BEAR_COLOR };
             let pct = if bar.open.abs() > f64::EPSILON {
                 (bar.close - bar.open) / bar.open * 100.0
             } else {
                 0.0
-            };
-            let ma_val = indicators
-                .ma
-                .as_ref()
-                .and_then(|s| s.get(i).copied().flatten());
-            let vwap_val = indicators
-                .vwap
-                .as_ref()
-                .and_then(|s| s.get(i).copied().flatten());
-            let atr_val = indicators
-                .atr
-                .as_ref()
-                .and_then(|s| s.get(i).copied().flatten());
-            let rsi_val = indicators
-                .rsi
-                .as_ref()
-                .and_then(|s| s.get(i).copied().flatten());
-            let fmt_opt = |v: Option<f64>| match v {
-                Some(x) => format_price(x),
-                None => "—".to_string(),
-            };
-            let fmt_rsi = |v: Option<f64>| match v {
-                Some(x) => format!("{x:.1}"),
-                None => "—".to_string(),
             };
             div()
                 .flex()
@@ -1827,40 +1454,6 @@ pub fn render_chart_panel<V: 'static>(
                         .child(format!("V {}", format_volume(bar.volume))),
                 )
                 .child(div().text_color(c_color).child(format!("{pct:+.2}%")))
-                .when(ind_toggles.ma_enabled, |el| {
-                    let color = if ind_toggles.ma_type == MaType::Sma {
-                        IND_SMA_COLOR
-                    } else {
-                        IND_EMA_COLOR
-                    };
-                    el.child(div().text_color(color).child(format!(
-                        "{}({}) {}",
-                        ind_toggles.ma_type.label(),
-                        ind_toggles.ma_period,
-                        fmt_opt(ma_val)
-                    )))
-                })
-                .when(ind_toggles.vwap, |el| {
-                    el.child(
-                        div()
-                            .text_color(IND_VWAP_COLOR)
-                            .child(format!("VWAP {}", fmt_opt(vwap_val))),
-                    )
-                })
-                .when(ind_toggles.atr_enabled, |el| {
-                    el.child(div().text_color(IND_ATR_COLOR).child(format!(
-                        "ATR({}) {}",
-                        ind_toggles.atr_period,
-                        fmt_opt(atr_val)
-                    )))
-                })
-                .when(ind_toggles.rsi_enabled, |el| {
-                    el.child(div().text_color(IND_RSI_COLOR).child(format!(
-                        "RSI({}) {}",
-                        ind_toggles.rsi_period,
-                        fmt_rsi(rsi_val)
-                    )))
-                })
                 .when(state.hovered_bar_idx.is_some(), |el| {
                     el.child(div().flex_1())
                         .child(div().text_color(ACCENT).child("crosshair"))
@@ -1876,6 +1469,133 @@ pub fn render_chart_panel<V: 'static>(
             .text_color(MUTED)
             .child("No bars loaded yet."),
     };
+
+    let legend = state
+        .indicators
+        .items
+        .iter()
+        .map(|inst| {
+            let values = indicator_series
+                .iter()
+                .find(|(candidate, _)| candidate.id == inst.id)
+                .map(|(_, values)| values);
+            let idx = hud_idx.unwrap_or(0);
+            let val = values
+                .and_then(|v| v.get(idx).copied().flatten())
+                .map(|v| format!("{v:.2}"))
+                .unwrap_or_else(|| "—".to_string());
+            let label = match inst.kind {
+                IndicatorType::Ma { kind, period } => format!("{} {}", kind.label(), period),
+                IndicatorType::Vwap => "VWAP".to_string(),
+                IndicatorType::Atr { period } => format!("ATR {period}"),
+                IndicatorType::Rsi { period } => format!("RSI {period}"),
+            };
+            let color = c(inst.color_hex);
+            let instance_id = inst.id;
+            let button = |text: &'static str, action: IndicatorAction, id: String| {
+                let cb = on_toggle_indicator.clone();
+                div()
+                    .id(id)
+                    .px_1p5()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child(text)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, action, cx)))
+            };
+            let mut row = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_0p5()
+                .text_xs()
+                .child(div().size(px(7.)).rounded_full().bg(color))
+                .child(
+                    div()
+                        .text_color(if inst.visible { color } else { MUTED })
+                        .child(format!("{label}  {val}")),
+                )
+                .child(button(
+                    if inst.visible { "◉" } else { "○" },
+                    IndicatorAction::Visible(inst.id),
+                    format!("indicator-eye-{}", inst.id),
+                ))
+                .child(button(
+                    "⚙",
+                    IndicatorAction::Edit(inst.id),
+                    format!("indicator-gear-{}", inst.id),
+                ))
+                .child(button(
+                    "×",
+                    IndicatorAction::Remove(inst.id),
+                    format!("indicator-remove-{}", inst.id),
+                ));
+            if state.indicators.editing_id == Some(inst.id) {
+                let period = match inst.kind {
+                    IndicatorType::Ma { period, .. }
+                    | IndicatorType::Atr { period }
+                    | IndicatorType::Rsi { period } => Some(period),
+                    _ => None,
+                };
+                if let Some(period) = period {
+                    let mut editor = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_3()
+                        .pb_1()
+                        .text_xs();
+                    if let IndicatorType::Ma { kind, .. } = inst.kind {
+                        for (label, mk) in [("SMA", MaKind::Sma), ("EMA", MaKind::Ema)] {
+                            let action = IndicatorAction::MaKind(inst.id, mk);
+                            let cb = on_toggle_indicator.clone();
+                            editor = editor.child(
+                                div()
+                                    .id(format!("indicator-kind-{}-{label}", inst.id))
+                                    .px_1p5()
+                                    .cursor_pointer()
+                                    .when(kind == mk, |e| e.text_color(ACCENT))
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cb(this, action, cx)
+                                    })),
+                            );
+                        }
+                    }
+                    editor = editor.child(button(
+                        "−",
+                        IndicatorAction::Step(inst.id, -1),
+                        format!("indicator-minus-{}", inst.id),
+                    ));
+                    let cb = on_toggle_indicator.clone();
+                    editor = editor.child(
+                        div()
+                            .id(format!("indicator-period-{}", inst.id))
+                            .px_1p5()
+                            .cursor_pointer()
+                            .text_color(TEXT)
+                            .child(period.to_string())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cb(this, IndicatorAction::Reset(instance_id), cx)
+                            })),
+                    );
+                    editor = editor.child(button(
+                        "+",
+                        IndicatorAction::Step(inst.id, 1),
+                        format!("indicator-plus-{}", inst.id),
+                    ));
+                    row = row.child(editor);
+                }
+            }
+            row
+        })
+        .fold(
+            div().flex().flex_col().items_start().bg(CARD),
+            |rows, row| rows.child(row),
+        );
 
     // Canvas drawing closure data
     let range = state.viewport.visible_range(state.bars.len());
@@ -1898,9 +1618,16 @@ pub fn render_chart_panel<V: 'static>(
     let extra_canvas: Option<(ExtraStudy, ExtraStudyData)> = active_extra.zip(extra_data);
     let drawings_for_canvas = state.drawings.active(symbol, timeframe_label(tf));
 
-    let vis_ma: Option<Vec<Option<f64>>> = indicators.ma.map(|s| s[range.clone()].to_vec());
-    let vis_vwap: Option<Vec<Option<f64>>> = indicators.vwap.map(|s| s[range.clone()].to_vec());
-    let vis_rsi14: Option<Vec<Option<f64>>> = indicators.rsi.map(|s| s[range].to_vec());
+    let visible_indicator_series: Vec<(IndicatorInstance, Vec<Option<f64>>)> = indicator_series
+        .iter()
+        .filter(|(inst, _)| inst.visible)
+        .map(|(inst, values)| {
+            (
+                inst.clone(),
+                values.get(range.clone()).unwrap_or(&[]).to_vec(),
+            )
+        })
+        .collect();
 
     let chart_canvas = canvas(
         |_bounds, _window, _cx| (),
@@ -1968,7 +1695,9 @@ pub fn render_chart_panel<V: 'static>(
             let has_volume = visible_bars
                 .iter()
                 .any(|b| b.volume > 0.0 && b.volume.is_finite());
-            let has_rsi = vis_rsi14.is_some();
+            let has_rsi = visible_indicator_series
+                .iter()
+                .any(|(inst, _)| matches!(inst.kind, IndicatorType::Rsi { .. }));
             let rsi_area_h = if has_rsi {
                 (plot_height * 0.20).clamp(48.0, 80.0)
             } else {
@@ -2580,50 +2309,49 @@ pub fn render_chart_panel<V: 'static>(
                 }
             }
 
-            // Indicator line overlays (SMA 20, EMA 20, VWAP)
+            // Paint every visible instance, keeping the drawing scale tied to the same price area.
             let price_bottom = plot_top + price_area_h;
-            if let Some(ref series) = vis_ma {
-                let color = if ind_toggles.ma_type == MaType::Sma {
-                    IND_SMA_COLOR
-                } else {
-                    IND_EMA_COLOR
-                };
-                paint_series_line(
-                    window,
-                    series,
-                    plot_left,
-                    slot_w,
-                    plot_top,
-                    price_bottom,
-                    1.5,
-                    color,
-                    |v| scale.price_to_y(v),
-                );
-            }
-            if let Some(ref series) = vis_vwap {
-                paint_series_line(
-                    window,
-                    series,
-                    plot_left,
-                    slot_w,
-                    plot_top,
-                    price_bottom,
-                    1.5,
-                    IND_VWAP_COLOR,
-                    |v| scale.price_to_y(v),
-                );
+            for (inst, series) in &visible_indicator_series {
+                let color = c(inst.color_hex);
+                match inst.kind {
+                    IndicatorType::Atr { .. } => {}
+                    IndicatorType::Rsi { .. } => {
+                        let rsi_top = plot_top + plot_height - rsi_area_h;
+                        let rsi_bottom = plot_top + plot_height;
+                        paint_series_line(
+                            window,
+                            series,
+                            plot_left,
+                            slot_w,
+                            rsi_top,
+                            rsi_bottom,
+                            1.5,
+                            color,
+                            |v| rsi_bottom - (v.clamp(0.0, 100.0) as f32 / 100.0) * rsi_area_h,
+                        );
+                    }
+                    _ => paint_series_line(
+                        window,
+                        series,
+                        plot_left,
+                        slot_w,
+                        plot_top,
+                        price_bottom,
+                        1.5,
+                        color,
+                        |v| scale.price_to_y(v),
+                    ),
+                }
             }
 
-            // Compact RSI (14) oscillator sub-strip with 70/30 reference lines
-            if let Some(ref series) = vis_rsi14 {
+            if has_rsi {
+                // Multiple RSI instances share this single oscillator sub-pane.
                 let rsi_top = plot_top + plot_height - rsi_area_h;
                 let rsi_bottom = plot_top + plot_height;
-                let rsi_to_y = |v: f64| -> f32 {
-                    let clamped = v.clamp(0.0, 100.0) as f32;
-                    rsi_bottom - (clamped / 100.0) * rsi_area_h
+                let rsi_to_y = |value: f64| {
+                    rsi_bottom - (value.clamp(0.0, 100.0) as f32 / 100.0) * rsi_area_h
                 };
-
-                // Separator line
+                let rsi_color = c(0xf472b6);
                 window.paint_quad(fill(
                     Bounds::new(
                         point(px(plot_left), px(rsi_top - 4.0)),
@@ -2631,34 +2359,24 @@ pub fn render_chart_panel<V: 'static>(
                     ),
                     AXIS_LINE_COLOR,
                 ));
-
-                // 70 / 30 reference lines and subtle 50 midline
                 let ref_color = Rgba {
-                    r: IND_RSI_COLOR.r,
-                    g: IND_RSI_COLOR.g,
-                    b: IND_RSI_COLOR.b,
+                    r: rsi_color.r,
+                    g: rsi_color.g,
+                    b: rsi_color.b,
                     a: 0.35,
                 };
-                paint_dashed_hline(
-                    window,
-                    plot_left,
-                    plot_left + plot_width,
-                    rsi_to_y(70.0),
-                    1.0,
-                    4.0,
-                    4.0,
-                    ref_color,
-                );
-                paint_dashed_hline(
-                    window,
-                    plot_left,
-                    plot_left + plot_width,
-                    rsi_to_y(30.0),
-                    1.0,
-                    4.0,
-                    4.0,
-                    ref_color,
-                );
+                for value in [70.0, 30.0] {
+                    crate::overlays::paint_dashed_hline(
+                        window,
+                        plot_left,
+                        plot_left + plot_width,
+                        rsi_to_y(value),
+                        1.0,
+                        4.0,
+                        4.0,
+                        ref_color,
+                    );
+                }
                 window.paint_quad(fill(
                     Bounds::new(
                         point(px(plot_left), px(rsi_to_y(50.0))),
@@ -2666,10 +2384,8 @@ pub fn render_chart_panel<V: 'static>(
                     ),
                     GRID_COLOR,
                 ));
-
-                // Right-axis labels (70, 30)
-                for (lbl, val) in [("70", 70.0), ("30", 30.0)] {
-                    let text = SharedString::from(lbl);
+                for (label, value) in [("70", 70.0), ("30", 30.0)] {
+                    let text = SharedString::from(label);
                     let run = TextRun {
                         len: text.len(),
                         font: font("sans-serif"),
@@ -2680,7 +2396,7 @@ pub fn render_chart_panel<V: 'static>(
                     };
                     let line = window.text_system().shape_line(text, px(9.5), &[run], None);
                     let _ = line.paint(
-                        point(px(plot_left + plot_width + 6.0), px(rsi_to_y(val) - 6.0)),
+                        point(px(plot_left + plot_width + 6.0), px(rsi_to_y(value) - 6.0)),
                         px(12.0),
                         TextAlign::Left,
                         None,
@@ -2688,43 +2404,37 @@ pub fn render_chart_panel<V: 'static>(
                         cx,
                     );
                 }
-
-                // RSI label in top-left of sub-strip
-                let latest_rsi = series.iter().rev().find_map(|x| *x);
-                let rsi_lbl = match latest_rsi {
-                    Some(v) => format!("RSI({}) {v:.1}", ind_toggles.rsi_period),
-                    None => format!("RSI({}) —", ind_toggles.rsi_period),
-                };
-                let text = SharedString::from(rsi_lbl);
-                let run = TextRun {
-                    len: text.len(),
-                    font: font("sans-serif"),
-                    color: IND_RSI_COLOR.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window.text_system().shape_line(text, px(9.5), &[run], None);
-                let _ = line.paint(
-                    point(px(plot_left + 4.0), px(rsi_top + 1.0)),
-                    px(12.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-
-                paint_series_line(
-                    window,
-                    series,
-                    plot_left,
-                    slot_w,
-                    rsi_top,
-                    rsi_bottom,
-                    1.5,
-                    IND_RSI_COLOR,
-                    rsi_to_y,
-                );
+                let mut label_x = plot_left + 4.0;
+                for (inst, values) in visible_indicator_series
+                    .iter()
+                    .filter(|(inst, _)| matches!(inst.kind, IndicatorType::Rsi { .. }))
+                {
+                    if let IndicatorType::Rsi { period } = inst.kind {
+                        let latest = values.iter().rev().find_map(|value| *value);
+                        let value = latest
+                            .map(|value| format!("{value:.1}"))
+                            .unwrap_or_else(|| "—".to_string());
+                        let text = SharedString::from(format!("RSI({period}) {value}"));
+                        let run = TextRun {
+                            len: text.len(),
+                            font: font("sans-serif"),
+                            color: c(inst.color_hex).into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line = window.text_system().shape_line(text, px(9.5), &[run], None);
+                        let _ = line.paint(
+                            point(px(label_x), px(rsi_top + 1.0)),
+                            px(12.0),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        label_x += 82.0;
+                    }
+                }
             }
 
             // Bottom time axis labels
@@ -2912,6 +2622,7 @@ pub fn render_chart_panel<V: 'static>(
         .when_some(indicators_strip, |el, strip| el.child(strip))
         .child(symbol_chips)
         .child(hud)
+        .child(legend)
         .child(interactive_canvas)
         .child(status_line)
 }
@@ -3001,68 +2712,5 @@ mod tests {
         assert!(!fixture.is_empty());
         assert!(fixture.iter().all(|b| b.volume == 0.0));
         assert!(fixture.iter().all(|b| b.high >= b.low));
-    }
-
-    #[::core::prelude::v1::test]
-    fn indicator_defaults_and_period_clamps() {
-        let toggles = IndicatorToggles::default();
-        assert!(
-            !toggles.ma_enabled && !toggles.vwap && !toggles.atr_enabled && !toggles.rsi_enabled
-        );
-        assert_eq!(toggles.ma_type, MaType::Sma);
-        assert_eq!(toggles.ma_period, 20);
-        assert_eq!(toggles.atr_period, 14);
-        assert_eq!(toggles.rsi_period, 14);
-        assert_eq!(clamp_ma_period(0), 1);
-        assert_eq!(clamp_ma_period(201), 200);
-        assert_eq!(clamp_atr_period(0), 1);
-        assert_eq!(clamp_atr_period(101), 100);
-        assert_eq!(clamp_rsi_period(0), 1);
-        assert_eq!(clamp_rsi_period(101), 100);
-    }
-
-    #[::core::prelude::v1::test]
-    fn ma_type_switches_produce_series_and_short_inputs_are_safe() {
-        let bars: Vec<Bar> = (0..25)
-            .map(|i| {
-                let base = 100.0 + i as f64;
-                sample_bar(
-                    1_700_000_000 + i * 300,
-                    base,
-                    base + 2.0,
-                    base - 1.0,
-                    base + 0.5,
-                    50.0,
-                )
-            })
-            .collect();
-        let mut toggles = IndicatorToggles {
-            ma_enabled: true,
-            atr_enabled: true,
-            rsi_enabled: true,
-            vwap: true,
-            ..Default::default()
-        };
-        let sma_series = IndicatorSeries::compute(&bars, &toggles);
-        assert!(sma_series.ma.as_ref().unwrap()[24].is_some());
-        toggles.ma_type = MaType::Ema;
-        let ema_series = IndicatorSeries::compute(&bars, &toggles);
-        assert!(ema_series.ma.as_ref().unwrap()[24].is_some());
-        assert!(ema_series.ma.as_ref().unwrap()[24].is_some());
-        assert_eq!(
-            IndicatorSeries::compute(&[], &toggles).ma.as_deref(),
-            Some(&[][..])
-        );
-        toggles.ma_period = 200;
-        toggles.atr_period = 100;
-        toggles.rsi_period = 100;
-        assert_eq!(
-            IndicatorSeries::compute(&bars[..1], &toggles)
-                .ma
-                .as_ref()
-                .unwrap()
-                .len(),
-            1
-        );
     }
 }
