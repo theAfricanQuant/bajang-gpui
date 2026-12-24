@@ -140,6 +140,13 @@ fn timestamp(f: &Field) -> Option<i64> {
         _ => numeric(f).and_then(|v| if v.is_finite() { Some(v as i64) } else { None }),
     }
 }
+fn is_closed_market_flat(bar: &Bar) -> bool {
+    let weekday = (bar.timestamp.div_euclid(86_400) + 4).rem_euclid(7);
+    bar.open == bar.high
+        && bar.high == bar.low
+        && bar.low == bar.close
+        && (weekday == 6 || weekday == 0)
+}
 fn col<'a>(r: &'a parquet::record::Row, name: &str) -> Option<&'a Field> {
     r.get_column_iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -196,25 +203,25 @@ pub fn load_fortress_bars(
     } else {
         1
     };
-    let latest = raw.last().unwrap().0 / divisor;
-    let cutoff = window.duration_secs().map(|s| latest.saturating_sub(s));
-    Ok(raw
+    let kept: Vec<Bar> = raw
         .into_iter()
-        .filter_map(|(t, o, h, l, c, volume)| {
-            let ts = t / divisor;
-            if cutoff.is_some_and(|x| ts < x) {
-                None
-            } else {
-                Some(Bar {
-                    timestamp: ts,
-                    open: o,
-                    high: h,
-                    low: l,
-                    close: c,
-                    volume,
-                })
-            }
+        .map(|(t, open, high, low, close, volume)| Bar {
+            timestamp: t / divisor,
+            open,
+            high,
+            low,
+            close,
+            volume,
         })
+        .filter(|bar| !is_closed_market_flat(bar))
+        .collect();
+    let latest_kept = kept.last().ok_or(DataError::Empty)?.timestamp;
+    let cutoff = window
+        .duration_secs()
+        .map(|seconds| latest_kept.saturating_sub(seconds));
+    Ok(kept
+        .into_iter()
+        .filter(|bar| !cutoff.is_some_and(|cutoff| bar.timestamp < cutoff))
         .collect())
 }
 #[cfg(test)]
@@ -229,6 +236,39 @@ mod tests {
             close,
             volume: 2.0,
         }
+    }
+
+    #[test]
+    fn closed_market_filter_drops_only_weekend_flats() {
+        // 2026-11-21 Saturday, 2026-11-22 Sunday, 2026-11-23 Monday.
+        assert!(is_closed_market_flat(&bar(
+            1_795_219_200,
+            1.3,
+            1.3,
+            1.3,
+            1.3
+        )));
+        assert!(is_closed_market_flat(&bar(
+            1_795_305_600,
+            1.3,
+            1.3,
+            1.3,
+            1.3
+        )));
+        assert!(!is_closed_market_flat(&bar(
+            1_795_384_800,
+            1.3,
+            1.31,
+            1.29,
+            1.3
+        )));
+        assert!(!is_closed_market_flat(&bar(
+            1_795_392_000,
+            1.3,
+            1.3,
+            1.3,
+            1.3
+        )));
     }
 
     #[test]
@@ -308,5 +348,49 @@ mod tests {
         );
         assert!(!bars.is_empty());
         assert!(bars.windows(2).all(|w| w[0].timestamp <= w[1].timestamp));
+    }
+
+    #[test]
+    fn guarded_gbpusd_recent_bars_exclude_weekend_flat_padding() {
+        let dir = Path::new(DEFAULT_DIR);
+        if !dir.join("gbpusd_m5.parquet").exists() {
+            return;
+        }
+        let bars = load_fortress_bars("GBPUSD", StatsWindow::All, Some(dir)).unwrap();
+        assert!(bars.len() >= 180);
+        let recent = &bars[bars.len() - 180..];
+        assert!(recent.iter().all(|bar| !is_closed_market_flat(bar)));
+        assert!(recent.iter().any(|bar| bar.high > bar.low));
+        assert_eq!(bars.last().unwrap().timestamp, 1_795_388_400); // Sunday 23:00 UTC
+    }
+
+    #[test]
+    fn guarded_fortress_weekday_flat_stretches_are_reported() {
+        let dir = Path::new(DEFAULT_DIR);
+        if !dir.join(FORTRESS_ASSETS[0].file).exists() {
+            return;
+        }
+        for asset in FORTRESS_ASSETS {
+            let Ok(bars) = load_fortress_bars(asset.symbol, StatsWindow::All, Some(dir)) else {
+                continue;
+            };
+            let mut max_run = 0;
+            let mut run = 0;
+            for bar in bars {
+                let weekday = (bar.timestamp.div_euclid(86_400) + 4).rem_euclid(7);
+                if weekday != 6
+                    && weekday != 0
+                    && bar.open == bar.high
+                    && bar.high == bar.low
+                    && bar.low == bar.close
+                {
+                    run += 1;
+                    max_run = max_run.max(run);
+                } else {
+                    run = 0;
+                }
+            }
+            eprintln!("{} longest weekday flat run: {max_run} bars", asset.symbol);
+        }
     }
 }
