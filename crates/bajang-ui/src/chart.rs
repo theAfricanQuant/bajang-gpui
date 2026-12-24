@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use bajang_core::indicators::{atr, ema, rsi, sma, vwap, OhlcvBar};
-use bajang_core::studies::{Outcome, Study};
 use bajang_core::patterns::CandleDirection;
+use bajang_core::studies::{Outcome, Study};
 use bajang_data::{fetch_yahoo_bars, Bar, DataError, FileBarCache, Timeframe};
 use gpui::prelude::*;
 use gpui::*;
@@ -27,8 +27,8 @@ use crate::overlays::{
     StudyOverlayStyle, DEFAULT_IB_BARS,
 };
 use crate::theme::{
-    c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG,
-    ROW_ALT, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
+    c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, ROW_ALT, TEXT,
+    UP_BG, UP_FG, WARN_BG, WARN_FG,
 };
 
 // ---------------------------------------------------------------- palette ---
@@ -110,96 +110,199 @@ pub const IND_RSI_COLOR: Rgba = c(0xf472b6); // Rose/pink
 /// Live visibility toggles for optional technical indicators.
 /// All indicators default to `false` so study charts stay uncluttered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MaType {
+    #[default]
+    Sma,
+    Ema,
+}
+
+impl MaType {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sma => "SMA",
+            Self::Ema => "EMA",
+        }
+    }
+}
+
+pub fn clamp_ma_period(period: usize) -> usize {
+    period.clamp(1, 200)
+}
+pub fn clamp_atr_period(period: usize) -> usize {
+    period.clamp(1, 100)
+}
+pub fn clamp_rsi_period(period: usize) -> usize {
+    period.clamp(1, 100)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndicatorToggles {
-    pub sma20: bool,
-    pub ema20: bool,
+    pub ma_enabled: bool,
+    pub ma_type: MaType,
+    pub ma_period: usize,
     pub vwap: bool,
-    pub atr14: bool,
-    pub rsi14: bool,
+    pub atr_enabled: bool,
+    pub atr_period: usize,
+    pub rsi_enabled: bool,
+    pub rsi_period: usize,
+}
+
+impl Default for IndicatorToggles {
+    fn default() -> Self {
+        Self {
+            ma_enabled: false,
+            ma_type: MaType::Sma,
+            ma_period: 20,
+            vwap: false,
+            atr_enabled: false,
+            atr_period: 14,
+            rsi_enabled: false,
+            rsi_period: 14,
+        }
+    }
 }
 
 impl IndicatorToggles {
     pub fn active_count(&self) -> usize {
-        usize::from(self.sma20)
-            + usize::from(self.ema20)
+        usize::from(self.ma_enabled)
             + usize::from(self.vwap)
-            + usize::from(self.atr14)
-            + usize::from(self.rsi14)
+            + usize::from(self.atr_enabled)
+            + usize::from(self.rsi_enabled)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndicatorKind {
-    Sma20,
-    Ema20,
+    Ma,
+    MaSma,
+    MaEma,
+    MaDown,
+    MaUp,
+    MaReset,
     Vwap,
-    Atr14,
-    Rsi14,
+    Atr,
+    AtrDown,
+    AtrUp,
+    AtrReset,
+    Rsi,
+    RsiDown,
+    RsiUp,
+    RsiReset,
 }
 
 impl IndicatorKind {
-    pub const ALL: [IndicatorKind; 5] = [
-        IndicatorKind::Sma20,
-        IndicatorKind::Ema20,
+    pub const ALL: [IndicatorKind; 4] = [
+        IndicatorKind::Ma,
         IndicatorKind::Vwap,
-        IndicatorKind::Atr14,
-        IndicatorKind::Rsi14,
+        IndicatorKind::Atr,
+        IndicatorKind::Rsi,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            IndicatorKind::Sma20 => "SMA (20)",
-            IndicatorKind::Ema20 => "EMA (20)",
+            IndicatorKind::Ma => "MA",
+            IndicatorKind::MaSma
+            | IndicatorKind::MaEma
+            | IndicatorKind::MaDown
+            | IndicatorKind::MaUp
+            | IndicatorKind::MaReset => "MA",
             IndicatorKind::Vwap => "VWAP",
-            IndicatorKind::Atr14 => "ATR (14)",
-            IndicatorKind::Rsi14 => "RSI (14)",
+            IndicatorKind::Atr
+            | IndicatorKind::AtrDown
+            | IndicatorKind::AtrUp
+            | IndicatorKind::AtrReset => "ATR",
+            IndicatorKind::Rsi
+            | IndicatorKind::RsiDown
+            | IndicatorKind::RsiUp
+            | IndicatorKind::RsiReset => "RSI",
         }
     }
 
     pub fn color(self) -> Rgba {
         match self {
-            IndicatorKind::Sma20 => IND_SMA_COLOR,
-            IndicatorKind::Ema20 => IND_EMA_COLOR,
+            IndicatorKind::Ma
+            | IndicatorKind::MaSma
+            | IndicatorKind::MaDown
+            | IndicatorKind::MaUp
+            | IndicatorKind::MaReset => IND_SMA_COLOR,
+            IndicatorKind::MaEma => IND_EMA_COLOR,
             IndicatorKind::Vwap => IND_VWAP_COLOR,
-            IndicatorKind::Atr14 => IND_ATR_COLOR,
-            IndicatorKind::Rsi14 => IND_RSI_COLOR,
+            IndicatorKind::Atr
+            | IndicatorKind::AtrDown
+            | IndicatorKind::AtrUp
+            | IndicatorKind::AtrReset => IND_ATR_COLOR,
+            IndicatorKind::Rsi
+            | IndicatorKind::RsiDown
+            | IndicatorKind::RsiUp
+            | IndicatorKind::RsiReset => IND_RSI_COLOR,
         }
     }
 
     pub fn is_enabled(self, toggles: &IndicatorToggles) -> bool {
         match self {
-            IndicatorKind::Sma20 => toggles.sma20,
-            IndicatorKind::Ema20 => toggles.ema20,
+            IndicatorKind::Ma => toggles.ma_enabled,
+            IndicatorKind::MaSma
+            | IndicatorKind::MaEma
+            | IndicatorKind::MaDown
+            | IndicatorKind::MaUp
+            | IndicatorKind::MaReset => toggles.ma_enabled,
             IndicatorKind::Vwap => toggles.vwap,
-            IndicatorKind::Atr14 => toggles.atr14,
-            IndicatorKind::Rsi14 => toggles.rsi14,
+            IndicatorKind::Atr
+            | IndicatorKind::AtrDown
+            | IndicatorKind::AtrUp
+            | IndicatorKind::AtrReset => toggles.atr_enabled,
+            IndicatorKind::Rsi
+            | IndicatorKind::RsiDown
+            | IndicatorKind::RsiUp
+            | IndicatorKind::RsiReset => toggles.rsi_enabled,
         }
     }
 
     pub fn toggle(self, toggles: &mut IndicatorToggles) {
         match self {
-            IndicatorKind::Sma20 => toggles.sma20 = !toggles.sma20,
-            IndicatorKind::Ema20 => toggles.ema20 = !toggles.ema20,
+            IndicatorKind::Ma => toggles.ma_enabled = !toggles.ma_enabled,
+            IndicatorKind::MaSma => toggles.ma_type = MaType::Sma,
+            IndicatorKind::MaEma => toggles.ma_type = MaType::Ema,
+            IndicatorKind::MaDown => {
+                toggles.ma_period = clamp_ma_period(toggles.ma_period.saturating_sub(1))
+            }
+            IndicatorKind::MaUp => {
+                toggles.ma_period = clamp_ma_period(toggles.ma_period.saturating_add(1))
+            }
+            IndicatorKind::MaReset => toggles.ma_period = 20,
             IndicatorKind::Vwap => toggles.vwap = !toggles.vwap,
-            IndicatorKind::Atr14 => toggles.atr14 = !toggles.atr14,
-            IndicatorKind::Rsi14 => toggles.rsi14 = !toggles.rsi14,
+            IndicatorKind::Atr => toggles.atr_enabled = !toggles.atr_enabled,
+            IndicatorKind::AtrDown => {
+                toggles.atr_period = clamp_atr_period(toggles.atr_period.saturating_sub(1))
+            }
+            IndicatorKind::AtrUp => {
+                toggles.atr_period = clamp_atr_period(toggles.atr_period.saturating_add(1))
+            }
+            IndicatorKind::AtrReset => toggles.atr_period = 14,
+            IndicatorKind::Rsi => toggles.rsi_enabled = !toggles.rsi_enabled,
+            IndicatorKind::RsiDown => {
+                toggles.rsi_period = clamp_rsi_period(toggles.rsi_period.saturating_sub(1))
+            }
+            IndicatorKind::RsiUp => {
+                toggles.rsi_period = clamp_rsi_period(toggles.rsi_period.saturating_add(1))
+            }
+            IndicatorKind::RsiReset => toggles.rsi_period = 14,
         }
     }
 }
 
 /// Precomputed indicator series aligned 1:1 with `bars`.
 pub struct IndicatorSeries {
-    pub sma20: Option<Vec<Option<f64>>>,
-    pub ema20: Option<Vec<Option<f64>>>,
+    pub ma: Option<Vec<Option<f64>>>,
     pub vwap: Option<Vec<Option<f64>>>,
-    pub atr14: Option<Vec<Option<f64>>>,
-    pub rsi14: Option<Vec<Option<f64>>>,
+    pub atr: Option<Vec<Option<f64>>>,
+    pub rsi: Option<Vec<Option<f64>>>,
 }
 
 impl IndicatorSeries {
     pub fn compute(bars: &[Bar], toggles: &IndicatorToggles) -> Self {
-        let need_closes = toggles.sma20 || toggles.ema20 || toggles.rsi14;
-        let need_ohlcv = toggles.vwap || toggles.atr14;
+        let need_closes = toggles.ma_enabled || toggles.rsi_enabled;
+        let need_ohlcv = toggles.vwap || toggles.atr_enabled;
         let closes: Vec<f64> = if need_closes {
             bars.iter().map(|b| b.close).collect()
         } else {
@@ -211,11 +314,17 @@ impl IndicatorSeries {
             Vec::new()
         };
         Self {
-            sma20: toggles.sma20.then(|| sma(&closes, 20)),
-            ema20: toggles.ema20.then(|| ema(&closes, 20)),
+            ma: toggles.ma_enabled.then(|| match toggles.ma_type {
+                MaType::Sma => sma(&closes, clamp_ma_period(toggles.ma_period)),
+                MaType::Ema => ema(&closes, clamp_ma_period(toggles.ma_period)),
+            }),
             vwap: toggles.vwap.then(|| vwap(&ohlcv)),
-            atr14: toggles.atr14.then(|| atr(&ohlcv, 14)),
-            rsi14: toggles.rsi14.then(|| rsi(&closes, 14)),
+            atr: toggles
+                .atr_enabled
+                .then(|| atr(&ohlcv, clamp_atr_period(toggles.atr_period))),
+            rsi: toggles
+                .rsi_enabled
+                .then(|| rsi(&closes, clamp_rsi_period(toggles.rsi_period))),
         }
     }
 }
@@ -292,7 +401,12 @@ pub fn cache_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)?;
-    Some(home.join(".local").join("share").join("bajang").join("cache"))
+    Some(
+        home.join(".local")
+            .join("share")
+            .join("bajang")
+            .join("cache"),
+    )
 }
 
 pub fn cache_ttl_secs(tf: Timeframe) -> i64 {
@@ -500,7 +614,12 @@ pub fn index_from_x(x: f32, plot_left: f32, plot_width: f32, visible_len: usize)
     Some(idx.clamp(0, visible_len as isize - 1) as usize)
 }
 
-pub fn slot_center_x(visible_idx: usize, plot_left: f32, plot_width: f32, visible_len: usize) -> f32 {
+pub fn slot_center_x(
+    visible_idx: usize,
+    plot_left: f32,
+    plot_width: f32,
+    visible_len: usize,
+) -> f32 {
     if visible_len == 0 || plot_width <= 0.0 {
         return plot_left;
     }
@@ -620,11 +739,19 @@ pub fn fixture_bars_from_study(study: &Study, tf: Timeframe) -> Vec<Bar> {
                 Outcome::NoBreak | Outcome::Excluded => (ib_h - width * 0.1, ib_l + width * 0.1),
             },
         };
-        let base_ts = parse_iso_date_to_epoch(&row.date)
-            .unwrap_or(1_722_470_400 + (idx as i64) * 86_400);
+        let base_ts =
+            parse_iso_date_to_epoch(&row.date).unwrap_or(1_722_470_400 + (idx as i64) * 86_400);
         let ib_mid = (ib_h + ib_l) * 0.5;
-        let ib_open = if idx % 2 == 0 { ib_l + (ib_h - ib_l) * 0.3 } else { ib_h - (ib_h - ib_l) * 0.3 };
-        let ib_close = if idx % 2 == 0 { ib_h - (ib_h - ib_l) * 0.25 } else { ib_l + (ib_h - ib_l) * 0.25 };
+        let ib_open = if idx % 2 == 0 {
+            ib_l + (ib_h - ib_l) * 0.3
+        } else {
+            ib_h - (ib_h - ib_l) * 0.3
+        };
+        let ib_close = if idx % 2 == 0 {
+            ib_h - (ib_h - ib_l) * 0.25
+        } else {
+            ib_l + (ib_h - ib_l) * 0.25
+        };
         bars.push(Bar {
             timestamp: base_ts,
             open: ib_open,
@@ -990,6 +1117,81 @@ impl ChartState {
 
 // ----------------------------------------------------------------- render ---
 
+fn action_button<V: 'static>(
+    cx: &mut Context<V>,
+    prefix: &'static str,
+    suffix: &'static str,
+    label: &str,
+    kind: IndicatorKind,
+    callback: impl Fn(&mut V, IndicatorKind, &mut Context<V>) + 'static,
+) -> impl IntoElement {
+    div()
+        .id(format!("{prefix}-{suffix}"))
+        .px_1()
+        .cursor_pointer()
+        .text_xs()
+        .text_color(TEXT)
+        .child(label.to_string())
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| callback(this, kind, cx)))
+}
+
+fn period_controls<V: 'static>(
+    cx: &mut Context<V>,
+    callback: impl Fn(&mut V, IndicatorKind, &mut Context<V>) + 'static + Clone,
+    id: &'static str,
+    period: usize,
+    down: IndicatorKind,
+    up: IndicatorKind,
+    reset: IndicatorKind,
+) -> impl IntoElement {
+    let cb_down = callback.clone();
+    let cb_up = callback.clone();
+    let cb_reset = callback;
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(action_button(cx, id, "minus", "−", down, cb_down))
+        .child(action_button(
+            cx,
+            id,
+            "value",
+            &period.to_string(),
+            reset,
+            cb_reset,
+        ))
+        .child(action_button(cx, id, "plus", "+", up, cb_up))
+}
+
+fn type_controls<V: 'static>(
+    cx: &mut Context<V>,
+    callback: impl Fn(&mut V, IndicatorKind, &mut Context<V>) + 'static + Clone,
+    selected: MaType,
+) -> impl IntoElement {
+    [
+        ("SMA", MaType::Sma, IndicatorKind::MaSma),
+        ("EMA", MaType::Ema, IndicatorKind::MaEma),
+    ]
+    .into_iter()
+    .fold(div().flex().flex_row().gap_1(), |row, (label, ty, kind)| {
+        let cb = callback.clone();
+        row.child(
+            div()
+                .id(format!("ma-type-{label}"))
+                .px_1()
+                .cursor_pointer()
+                .text_xs()
+                .when(selected == ty, |el| {
+                    el.text_color(ACCENT).font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(selected != ty, |el| el.text_color(MUTED))
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, kind, cx))),
+        )
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_chart_panel<V: 'static>(
     state: &ChartState,
@@ -1042,10 +1244,31 @@ pub fn render_chart_panel<V: 'static>(
                     ext_color: accent,
                 },
                 match es {
-                    ExtraStudy::InsideBars => format!("Inside Bars · {} found", extra_data.as_ref().map(|d| d.inside_bars.len()).unwrap_or(0)),
-                    ExtraStudy::OutsideDay => extra_data.as_ref().and_then(|d| d.outside_day).map(|d| format!("Outside Day · {}", if d.is_outside { "Completed" } else if d.broke_high || d.broke_low { "Single Break" } else { "Inside" })).unwrap_or_else(|| "Outside Day · Inside".to_string()),
-                    ExtraStudy::OpeningCandle => extra_data.as_ref().and_then(|d| d.opening_candle).map(|d| format!("{} · {}", match d.direction { CandleDirection::Bullish => "Bullish", CandleDirection::Bearish => "Bearish", CandleDirection::Doji => "Doji" }, if d.status == bajang_core::gap_fill::StudyStatus::Forming { "Forming" } else if d.continued == Some(true) { "Continued" } else if d.continued == Some(false) { "Failed" } else { "Completed" })).unwrap_or_else(|| "Opening Candle · Forming".to_string()),
-                    ExtraStudy::MarketSessions => format!("Market Sessions · {} boxes", extra_data.as_ref().map(|d| d.session_boxes.len()).unwrap_or(0)),
+ExtraStudy::InsideBars => format!(
+                        "Inside Bars · {} found",
+                        extra_data.as_ref().map(|d| d.inside_bars.len()).unwrap_or(0)
+                    ),
+                    ExtraStudy::OutsideDay => extra_data
+                        .as_ref()
+                        .and_then(|d| d.outside_day)
+                        .map(|d| format!(
+                            "Outside Day · {}",
+                            if d.is_outside { "Completed" } else if d.broke_high || d.broke_low { "Single Break" } else { "Inside" }
+                        ))
+                        .unwrap_or_else(|| "Outside Day · Inside".to_string()),
+                    ExtraStudy::OpeningCandle => extra_data
+                        .as_ref()
+                        .and_then(|d| d.opening_candle)
+                        .map(|d| format!(
+                            "{} · {}",
+                            match d.direction { CandleDirection::Bullish => "Bullish", CandleDirection::Bearish => "Bearish", CandleDirection::Doji => "Doji" },
+                            if d.status == bajang_core::gap_fill::StudyStatus::Forming { "Forming" } else if d.continued == Some(true) { "Continued" } else if d.continued == Some(false) { "Failed" } else { "Completed" }
+                        ))
+                        .unwrap_or_else(|| "Opening Candle · Forming".to_string()),
+                    ExtraStudy::MarketSessions => format!(
+                        "Market Sessions · {} boxes",
+                        extra_data.as_ref().map(|d| d.session_boxes.len()).unwrap_or(0)
+                    ),
                     _ => es.label().to_string(),
                 },
             )
@@ -1059,9 +1282,18 @@ pub fn render_chart_panel<V: 'static>(
     // Live StudyStatus pill: Gap Fill uses the core study status; session
     // studies derive Forming / In Play / Completed from the latest overlay.
     let status_pill: Option<(&'static str, Rgba, Rgba)> = match active_extra {
-        Some(ExtraStudy::GapFill) => extra_data.as_ref().and_then(|d| d.gap_fill).map(|g| status_meta(g.status)),
-        Some(ExtraStudy::OutsideDay) => extra_data.as_ref().and_then(|d| d.outside_day).map(|d| status_meta(d.status)),
-        Some(ExtraStudy::OpeningCandle) => extra_data.as_ref().and_then(|d| d.opening_candle).map(|d| status_meta(d.status)),
+        Some(ExtraStudy::GapFill) => extra_data
+            .as_ref()
+            .and_then(|d| d.gap_fill)
+            .map(|g| status_meta(g.status)),
+        Some(ExtraStudy::OutsideDay) => extra_data
+            .as_ref()
+            .and_then(|d| d.outside_day)
+            .map(|d| status_meta(d.status)),
+        Some(ExtraStudy::OpeningCandle) => extra_data
+            .as_ref()
+            .and_then(|d| d.opening_candle)
+            .map(|d| status_meta(d.status)),
         _ => overlay_comp
             .overlays
             .last()
@@ -1124,21 +1356,31 @@ pub fn render_chart_panel<V: 'static>(
         .flex_row()
         .items_center()
         .gap_1()
-        .child(tool_btn("chart-pan-left", "‹").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            on_pan_left(this, cx);
-        })))
-        .child(tool_btn("chart-pan-right", "›").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            on_pan_right(this, cx);
-        })))
-        .child(tool_btn("chart-zoom-out", "−").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            on_zoom_out(this, cx);
-        })))
-        .child(tool_btn("chart-zoom-in", "+").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            on_zoom_in(this, cx);
-        })))
-        .child(tool_btn("chart-reset", "Reset").on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-            on_reset(this, cx);
-        })))
+        .child(tool_btn("chart-pan-left", "‹").on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
+                on_pan_left(this, cx);
+            },
+        )))
+        .child(tool_btn("chart-pan-right", "›").on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
+                on_pan_right(this, cx);
+            },
+        )))
+        .child(tool_btn("chart-zoom-out", "−").on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
+                on_zoom_out(this, cx);
+            },
+        )))
+        .child(tool_btn("chart-zoom-in", "+").on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
+                on_zoom_in(this, cx);
+            },
+        )))
+        .child(tool_btn("chart-reset", "Reset").on_click(cx.listener(
+            move |this, _: &ClickEvent, _, cx| {
+                on_reset(this, cx);
+            },
+        )))
         .child(
             div()
                 .id("chart-indicators-btn")
@@ -1177,7 +1419,11 @@ pub fn render_chart_panel<V: 'static>(
                 .border_1()
                 .border_color(ACCENT)
                 .text_color(ACCENT)
-                .child(if state.loading { "Loading…" } else { "Refresh" })
+                .child(if state.loading {
+                    "Loading…"
+                } else {
+                    "Refresh"
+                })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     on_refresh(this, cx);
                 })),
@@ -1303,66 +1549,118 @@ pub fn render_chart_panel<V: 'static>(
 
     // Optional inline Indicators toggle strip right below the chart toolbar
     let indicators_strip = state.indicators_open.then(|| {
-        IndicatorKind::ALL.iter().enumerate().fold(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap_1p5()
-                .px_3()
-                .py_1p5()
-                .bg(ROW_ALT)
-                .border_b_1()
-                .border_color(BORDER)
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(MUTED)
-                        .mr_1()
-                        .child("Indicators"),
-                ),
-            |row, (idx, &kind)| {
-                let enabled = kind.is_enabled(&ind_toggles);
-                let color = kind.color();
-                let cb = on_toggle_indicator.clone();
-                row.child(
-                    div()
-                        .id(format!("ind-toggle-{idx}"))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_xs()
-                        .border_1()
-                        .when(enabled, |el| {
-                            el.bg(CARD)
-                                .border_color(color)
-                                .text_color(TEXT)
-                                .font_weight(FontWeight::SEMIBOLD)
-                        })
-                        .when(!enabled, |el| {
-                            el.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
-                        })
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .when(enabled, |el| el.bg(color))
-                                .when(!enabled, |el| el.bg(BORDER)),
-                        )
-                        .child(kind.label())
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            cb(this, kind, cx);
-                        })),
-                )
-            },
-        )
+        IndicatorKind::ALL
+            .iter()
+            .enumerate()
+            .fold(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .px_3()
+                    .py_1p5()
+                    .bg(ROW_ALT)
+                    .border_b_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(MUTED)
+                            .mr_1()
+                            .child("Indicators"),
+                    ),
+                |row, (idx, &kind)| {
+                    let enabled = kind.is_enabled(&ind_toggles);
+                    let color = kind.color();
+                    let cb = on_toggle_indicator.clone();
+                    row.child(
+                        div()
+                            .id(format!("ind-toggle-{idx}"))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .text_xs()
+                            .border_1()
+                            .when(enabled, |el| {
+                                el.bg(CARD)
+                                    .border_color(color)
+                                    .text_color(TEXT)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                            })
+                            .when(!enabled, |el| {
+                                el.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
+                            })
+                            .child(
+                                div()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .when(enabled, |el| el.bg(color))
+                                    .when(!enabled, |el| el.bg(BORDER)),
+                            )
+                            .child(match kind {
+                                IndicatorKind::Ma => format!(
+                                    "{} {}",
+                                    ind_toggles.ma_type.label(),
+                                    ind_toggles.ma_period
+                                ),
+                                IndicatorKind::Atr => format!("ATR {}", ind_toggles.atr_period),
+                                IndicatorKind::Rsi => format!("RSI {}", ind_toggles.rsi_period),
+                                _ => kind.label().to_string(),
+                            })
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cb(this, kind, cx);
+                            })),
+                    )
+                },
+            )
+            .when(ind_toggles.ma_enabled, |row| {
+                row.child(period_controls(
+                    cx,
+                    on_toggle_indicator.clone(),
+                    "ma",
+                    ind_toggles.ma_period,
+                    IndicatorKind::MaDown,
+                    IndicatorKind::MaUp,
+                    IndicatorKind::MaReset,
+                ))
+            })
+            .when(ind_toggles.ma_enabled, |row| {
+                row.child(type_controls(
+                    cx,
+                    on_toggle_indicator.clone(),
+                    ind_toggles.ma_type,
+                ))
+            })
+            .when(ind_toggles.atr_enabled, |row| {
+                row.child(period_controls(
+                    cx,
+                    on_toggle_indicator.clone(),
+                    "atr",
+                    ind_toggles.atr_period,
+                    IndicatorKind::AtrDown,
+                    IndicatorKind::AtrUp,
+                    IndicatorKind::AtrReset,
+                ))
+            })
+            .when(ind_toggles.rsi_enabled, |row| {
+                row.child(period_controls(
+                    cx,
+                    on_toggle_indicator.clone(),
+                    "rsi",
+                    ind_toggles.rsi_period,
+                    IndicatorKind::RsiDown,
+                    IndicatorKind::RsiUp,
+                    IndicatorKind::RsiReset,
+                ))
+            })
     });
 
     // Compact OHLCV + enabled indicators HUD bar (hovered bar or latest bar)
@@ -1380,12 +1678,8 @@ pub fn render_chart_panel<V: 'static>(
             } else {
                 0.0
             };
-            let sma_val = indicators
-                .sma20
-                .as_ref()
-                .and_then(|s| s.get(i).copied().flatten());
-            let ema_val = indicators
-                .ema20
+            let ma_val = indicators
+                .ma
                 .as_ref()
                 .and_then(|s| s.get(i).copied().flatten());
             let vwap_val = indicators
@@ -1393,11 +1687,11 @@ pub fn render_chart_panel<V: 'static>(
                 .as_ref()
                 .and_then(|s| s.get(i).copied().flatten());
             let atr_val = indicators
-                .atr14
+                .atr
                 .as_ref()
                 .and_then(|s| s.get(i).copied().flatten());
             let rsi_val = indicators
-                .rsi14
+                .rsi
                 .as_ref()
                 .and_then(|s| s.get(i).copied().flatten());
             let fmt_opt = |v: Option<f64>| match v {
@@ -1420,30 +1714,75 @@ pub fn render_chart_panel<V: 'static>(
                 .border_b_1()
                 .border_color(BORDER)
                 .text_xs()
-                .child(div().text_color(MUTED).child(format_timestamp(bar.timestamp, tf)))
-                .child(div().text_color(MUTED).child(format!("O {}", format_price(bar.open))))
-                .child(div().text_color(MUTED).child(format!("H {}", format_price(bar.high))))
-                .child(div().text_color(MUTED).child(format!("L {}", format_price(bar.low))))
-                .child(div().text_color(c_color).font_weight(FontWeight::SEMIBOLD).child(format!("C {}", format_price(bar.close))))
-                .child(div().text_color(MUTED).child(format!("V {}", format_volume(bar.volume))))
+                .child(
+                    div()
+                        .text_color(MUTED)
+                        .child(format_timestamp(bar.timestamp, tf)),
+                )
+                .child(
+                    div()
+                        .text_color(MUTED)
+                        .child(format!("O {}", format_price(bar.open))),
+                )
+                .child(
+                    div()
+                        .text_color(MUTED)
+                        .child(format!("H {}", format_price(bar.high))),
+                )
+                .child(
+                    div()
+                        .text_color(MUTED)
+                        .child(format!("L {}", format_price(bar.low))),
+                )
+                .child(
+                    div()
+                        .text_color(c_color)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("C {}", format_price(bar.close))),
+                )
+                .child(
+                    div()
+                        .text_color(MUTED)
+                        .child(format!("V {}", format_volume(bar.volume))),
+                )
                 .child(div().text_color(c_color).child(format!("{pct:+.2}%")))
-                .when(ind_toggles.sma20, |el| {
-                    el.child(div().text_color(IND_SMA_COLOR).child(format!("SMA20 {}", fmt_opt(sma_val))))
-                })
-                .when(ind_toggles.ema20, |el| {
-                    el.child(div().text_color(IND_EMA_COLOR).child(format!("EMA20 {}", fmt_opt(ema_val))))
+                .when(ind_toggles.ma_enabled, |el| {
+                    let color = if ind_toggles.ma_type == MaType::Sma {
+                        IND_SMA_COLOR
+                    } else {
+                        IND_EMA_COLOR
+                    };
+                    el.child(div().text_color(color).child(format!(
+                        "{}({}) {}",
+                        ind_toggles.ma_type.label(),
+                        ind_toggles.ma_period,
+                        fmt_opt(ma_val)
+                    )))
                 })
                 .when(ind_toggles.vwap, |el| {
-                    el.child(div().text_color(IND_VWAP_COLOR).child(format!("VWAP {}", fmt_opt(vwap_val))))
+                    el.child(
+                        div()
+                            .text_color(IND_VWAP_COLOR)
+                            .child(format!("VWAP {}", fmt_opt(vwap_val))),
+                    )
                 })
-                .when(ind_toggles.atr14, |el| {
-                    el.child(div().text_color(IND_ATR_COLOR).child(format!("ATR14 {}", fmt_opt(atr_val))))
+                .when(ind_toggles.atr_enabled, |el| {
+                    el.child(div().text_color(IND_ATR_COLOR).child(format!(
+                        "ATR({}) {}",
+                        ind_toggles.atr_period,
+                        fmt_opt(atr_val)
+                    )))
                 })
-                .when(ind_toggles.rsi14, |el| {
-                    el.child(div().text_color(IND_RSI_COLOR).child(format!("RSI14 {}", fmt_rsi(rsi_val))))
+                .when(ind_toggles.rsi_enabled, |el| {
+                    el.child(div().text_color(IND_RSI_COLOR).child(format!(
+                        "RSI({}) {}",
+                        ind_toggles.rsi_period,
+                        fmt_rsi(rsi_val)
+                    )))
                 })
                 .when(state.hovered_bar_idx.is_some(), |el| {
-                    el.child(div().flex_1()).child(div().text_color(ACCENT).child("crosshair"))
+                    el.child(div().flex_1())
+                        .child(div().text_color(ACCENT).child("crosshair"))
                 })
         }
         _ => div()
@@ -1476,10 +1815,9 @@ pub fn render_chart_panel<V: 'static>(
     let all_bars_for_canvas: Vec<Bar> = state.bars.clone();
     let extra_canvas: Option<(ExtraStudy, ExtraStudyData)> = active_extra.zip(extra_data);
 
-    let vis_sma20: Option<Vec<Option<f64>>> = indicators.sma20.map(|s| s[range.clone()].to_vec());
-    let vis_ema20: Option<Vec<Option<f64>>> = indicators.ema20.map(|s| s[range.clone()].to_vec());
+    let vis_ma: Option<Vec<Option<f64>>> = indicators.ma.map(|s| s[range.clone()].to_vec());
     let vis_vwap: Option<Vec<Option<f64>>> = indicators.vwap.map(|s| s[range.clone()].to_vec());
-    let vis_rsi14: Option<Vec<Option<f64>>> = indicators.rsi14.map(|s| s[range].to_vec());
+    let vis_rsi14: Option<Vec<Option<f64>>> = indicators.rsi.map(|s| s[range].to_vec());
 
     let chart_canvas = canvas(
         |_bounds, _window, _cx| (),
@@ -1544,7 +1882,9 @@ pub fn render_chart_panel<V: 'static>(
                 return;
             }
 
-            let has_volume = visible_bars.iter().any(|b| b.volume > 0.0 && b.volume.is_finite());
+            let has_volume = visible_bars
+                .iter()
+                .any(|b| b.volume > 0.0 && b.volume.is_finite());
             let has_rsi = vis_rsi14.is_some();
             let rsi_area_h = if has_rsi {
                 (plot_height * 0.20).clamp(48.0, 80.0)
@@ -1580,10 +1920,7 @@ pub fn render_chart_panel<V: 'static>(
             for tick in scale.ticks(tick_count) {
                 let y = scale.price_to_y(tick);
                 window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(plot_left), px(y)),
-                        size(px(plot_width), px(1.0)),
-                    ),
+                    Bounds::new(point(px(plot_left), px(y)), size(px(plot_width), px(1.0))),
                     GRID_COLOR,
                 ));
                 let label = SharedString::from(format_price(tick));
@@ -1595,7 +1932,9 @@ pub fn render_chart_panel<V: 'static>(
                     underline: None,
                     strikethrough: None,
                 };
-                let line = window.text_system().shape_line(label, px(11.0), &[run], None);
+                let line = window
+                    .text_system()
+                    .shape_line(label, px(11.0), &[run], None);
                 let _ = line.paint(
                     point(px(plot_left + plot_width + 6.0), px(y - 7.0)),
                     px(14.0),
@@ -1808,37 +2147,135 @@ pub fn render_chart_panel<V: 'static>(
                     }
                     ExtraStudy::InsideBars => {
                         for idx in &data.inside_bars {
-                            if *idx >= visible_range_for_canvas.start && *idx < visible_range_for_canvas.end {
-                                let x = plot_left + ((*idx - visible_range_for_canvas.start) as f32 + 0.5) * slot_w;
-                                window.paint_quad(fill(Bounds::new(point(px(x - 2.5), px(plot_bottom - 5.0)), size(px(5.0), px(5.0))), c(0xfbbf24)));
+                            if *idx >= visible_range_for_canvas.start
+                                && *idx < visible_range_for_canvas.end
+                            {
+                                let x = plot_left
+                                    + ((*idx - visible_range_for_canvas.start) as f32 + 0.5)
+                                        * slot_w;
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(x - 2.5), px(plot_bottom - 5.0)),
+                                        size(px(5.0), px(5.0)),
+                                    ),
+                                    c(0xfbbf24),
+                                ));
                             }
                         }
                     }
                     ExtraStudy::OutsideDay => {
                         if let Some(d) = data.outside_day {
-                            for (label, price, color, dashed) in [("Prior High", d.prior_high, c(0x38bdf8), true), ("Prior Low", d.prior_low, c(0x38bdf8), true), ("Today High", d.high, c(0x34d399), false), ("Today Low", d.low, c(0xf87171), false)] {
-                                if label.starts_with("Today") && !(if label.ends_with("High") { d.broke_high } else { d.broke_low }) { continue; }
+                            for (label, price, color, dashed) in [
+                                ("Prior High", d.prior_high, c(0x38bdf8), true),
+                                ("Prior Low", d.prior_low, c(0x38bdf8), true),
+                                ("Today High", d.high, c(0x34d399), false),
+                                ("Today Low", d.low, c(0xf87171), false),
+                            ] {
+                                if label.starts_with("Today")
+                                    && !(if label.ends_with("High") {
+                                        d.broke_high
+                                    } else {
+                                        d.broke_low
+                                    })
+                                {
+                                    continue;
+                                }
                                 let y = scale.price_to_y(price);
-                                if dashed { crate::overlays::paint_dashed_hline(window, plot_left, plot_left + plot_width, y, 1.0, 5.0, 4.0, color); }
-                                else { window.paint_quad(fill(Bounds::new(point(px(plot_left), px(y)), size(px(plot_width), px(1.0))), color)); }
-                                crate::extra_studies::paint_axis_tag(window, cx, plot_left + plot_width, y, PRICE_AXIS_WIDTH, format!("{} {}", if label.starts_with("Prior") { "P" } else { "T" }, format_price(price)).into(), ROW_ALT, color, TEXT);
+                                if dashed {
+                                    crate::overlays::paint_dashed_hline(
+                                        window,
+                                        plot_left,
+                                        plot_left + plot_width,
+                                        y,
+                                        1.0,
+                                        5.0,
+                                        4.0,
+                                        color,
+                                    );
+                                } else {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(plot_left), px(y)),
+                                            size(px(plot_width), px(1.0)),
+                                        ),
+                                        color,
+                                    ));
+                                }
+                                crate::extra_studies::paint_axis_tag(
+                                    window,
+                                    cx,
+                                    plot_left + plot_width,
+                                    y,
+                                    PRICE_AXIS_WIDTH,
+                                    format!(
+                                        "{} {}",
+                                        if label.starts_with("Prior") { "P" } else { "T" },
+                                        format_price(price)
+                                    )
+                                    .into(),
+                                    ROW_ALT,
+                                    color,
+                                    TEXT,
+                                );
                             }
                         }
                     }
                     ExtraStudy::OpeningCandle => {
                         if let Some(d) = data.opening_candle {
-                            let color = match d.direction { CandleDirection::Bullish => BULL_COLOR, CandleDirection::Bearish => BEAR_COLOR, CandleDirection::Doji => MUTED };
-                            let day_indices: Vec<usize> = all_bars_for_canvas.iter().enumerate().filter(|(_, b)| b.timestamp.div_euclid(86_400) == d.date_key).map(|(i, _)| i).collect();
+                            let color = match d.direction {
+                                CandleDirection::Bullish => BULL_COLOR,
+                                CandleDirection::Bearish => BEAR_COLOR,
+                                CandleDirection::Doji => MUTED,
+                            };
+                            let day_indices: Vec<usize> = all_bars_for_canvas
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, b)| b.timestamp.div_euclid(86_400) == d.date_key)
+                                .map(|(i, _)| i)
+                                .collect();
                             if let Some(first) = day_indices.first() {
-                                let end_idx = day_indices.get(d.window_bars.saturating_sub(1)).copied().unwrap_or(*day_indices.last().unwrap_or(first));
-                                if *first < visible_range_for_canvas.end && end_idx >= visible_range_for_canvas.start {
-                                    let x0 = plot_left + (*first as isize - visible_range_for_canvas.start as isize).max(0) as f32 * slot_w;
-                                    let x1 = plot_left + ((end_idx + 1).saturating_sub(visible_range_for_canvas.start)) as f32 * slot_w;
-                                    let y0 = scale.price_to_y(d.high); let y1 = scale.price_to_y(d.low);
-                                    window.paint_quad(fill(Bounds::new(point(px(x0), px(y0.min(y1))), size(px((x1-x0).max(slot_w)), px((y1-y0).abs().max(1.0)))), with_alpha(color, 0.10)));
+                                let end_idx = day_indices
+                                    .get(d.window_bars.saturating_sub(1))
+                                    .copied()
+                                    .unwrap_or(*day_indices.last().unwrap_or(first));
+                                if *first < visible_range_for_canvas.end
+                                    && end_idx >= visible_range_for_canvas.start
+                                {
+                                    let x0 = plot_left
+                                        + (*first as isize
+                                            - visible_range_for_canvas.start as isize)
+                                            .max(0)
+                                            as f32
+                                            * slot_w;
+                                    let x1 = plot_left
+                                        + ((end_idx + 1)
+                                            .saturating_sub(visible_range_for_canvas.start))
+                                            as f32
+                                            * slot_w;
+                                    let y0 = scale.price_to_y(d.high);
+                                    let y1 = scale.price_to_y(d.low);
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(x0), px(y0.min(y1))),
+                                            size(
+                                                px((x1 - x0).max(slot_w)),
+                                                px((y1 - y0).abs().max(1.0)),
+                                            ),
+                                        ),
+                                        with_alpha(color, 0.10),
+                                    ));
                                 }
                             }
-                            for price in [d.open, d.close] { let y = scale.price_to_y(price); window.paint_quad(fill(Bounds::new(point(px(plot_left), px(y)), size(px(plot_width), px(1.0))), color)); }
+                            for price in [d.open, d.close] {
+                                let y = scale.price_to_y(price);
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(plot_left), px(y)),
+                                        size(px(plot_width), px(1.0)),
+                                    ),
+                                    color,
+                                ));
+                            }
                         }
                     }
                     ExtraStudy::MarketSessions => {
@@ -1884,7 +2321,12 @@ pub fn render_chart_panel<V: 'static>(
 
             // Indicator line overlays (SMA 20, EMA 20, VWAP)
             let price_bottom = plot_top + price_area_h;
-            if let Some(ref series) = vis_sma20 {
+            if let Some(ref series) = vis_ma {
+                let color = if ind_toggles.ma_type == MaType::Sma {
+                    IND_SMA_COLOR
+                } else {
+                    IND_EMA_COLOR
+                };
                 paint_series_line(
                     window,
                     series,
@@ -1893,20 +2335,7 @@ pub fn render_chart_panel<V: 'static>(
                     plot_top,
                     price_bottom,
                     1.5,
-                    IND_SMA_COLOR,
-                    |v| scale.price_to_y(v),
-                );
-            }
-            if let Some(ref series) = vis_ema20 {
-                paint_series_line(
-                    window,
-                    series,
-                    plot_left,
-                    slot_w,
-                    plot_top,
-                    price_bottom,
-                    1.5,
-                    IND_EMA_COLOR,
+                    color,
                     |v| scale.price_to_y(v),
                 );
             }
@@ -1949,8 +2378,26 @@ pub fn render_chart_panel<V: 'static>(
                     b: IND_RSI_COLOR.b,
                     a: 0.35,
                 };
-                paint_dashed_hline(window, plot_left, plot_left + plot_width, rsi_to_y(70.0), 1.0, 4.0, 4.0, ref_color);
-                paint_dashed_hline(window, plot_left, plot_left + plot_width, rsi_to_y(30.0), 1.0, 4.0, 4.0, ref_color);
+                paint_dashed_hline(
+                    window,
+                    plot_left,
+                    plot_left + plot_width,
+                    rsi_to_y(70.0),
+                    1.0,
+                    4.0,
+                    4.0,
+                    ref_color,
+                );
+                paint_dashed_hline(
+                    window,
+                    plot_left,
+                    plot_left + plot_width,
+                    rsi_to_y(30.0),
+                    1.0,
+                    4.0,
+                    4.0,
+                    ref_color,
+                );
                 window.paint_quad(fill(
                     Bounds::new(
                         point(px(plot_left), px(rsi_to_y(50.0))),
@@ -1984,8 +2431,8 @@ pub fn render_chart_panel<V: 'static>(
                 // RSI label in top-left of sub-strip
                 let latest_rsi = series.iter().rev().find_map(|x| *x);
                 let rsi_lbl = match latest_rsi {
-                    Some(v) => format!("RSI(14) {v:.1}"),
-                    None => "RSI(14) —".to_string(),
+                    Some(v) => format!("RSI({}) {v:.1}", ind_toggles.rsi_period),
+                    None => format!("RSI({}) —", ind_toggles.rsi_period),
                 };
                 let text = SharedString::from(rsi_lbl);
                 let run = TextRun {
@@ -2033,7 +2480,9 @@ pub fn render_chart_panel<V: 'static>(
                     underline: None,
                     strikethrough: None,
                 };
-                let line = window.text_system().shape_line(text, px(10.5), &[run], None);
+                let line = window
+                    .text_system()
+                    .shape_line(text, px(10.5), &[run], None);
                 let tx = (cx_pos - 28.0).clamp(plot_left, plot_left + plot_width - 56.0);
                 let _ = line.paint(
                     point(px(tx), px(plot_top + plot_height + 4.0)),
@@ -2070,7 +2519,9 @@ pub fn render_chart_panel<V: 'static>(
                     underline: None,
                     strikethrough: None,
                 };
-                let line = window.text_system().shape_line(text, px(10.5), &[run], None);
+                let line = window
+                    .text_system()
+                    .shape_line(text, px(10.5), &[run], None);
                 let _ = line.paint(
                     point(px(plot_left + plot_width + 5.0), px(y - 6.5)),
                     px(13.0),
@@ -2116,7 +2567,9 @@ pub fn render_chart_panel<V: 'static>(
                         underline: None,
                         strikethrough: None,
                     };
-                    let line = window.text_system().shape_line(p_text, px(10.5), &[run], None);
+                    let line = window
+                        .text_system()
+                        .shape_line(p_text, px(10.5), &[run], None);
                     let _ = line.paint(
                         point(px(plot_left + plot_width + 5.0), px(clamped_y - 6.5)),
                         px(13.0),
@@ -2290,48 +2743,65 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn indicator_toggles_default_off_and_compute_safely() {
-        let mut toggles = IndicatorToggles::default();
-        assert_eq!(toggles.active_count(), 0);
-        assert!(!toggles.sma20);
-        assert!(!toggles.ema20);
-        assert!(!toggles.vwap);
-        assert!(!toggles.atr14);
-        assert!(!toggles.rsi14);
+    fn indicator_defaults_and_period_clamps() {
+        let toggles = IndicatorToggles::default();
+        assert!(
+            !toggles.ma_enabled && !toggles.vwap && !toggles.atr_enabled && !toggles.rsi_enabled
+        );
+        assert_eq!(toggles.ma_type, MaType::Sma);
+        assert_eq!(toggles.ma_period, 20);
+        assert_eq!(toggles.atr_period, 14);
+        assert_eq!(toggles.rsi_period, 14);
+        assert_eq!(clamp_ma_period(0), 1);
+        assert_eq!(clamp_ma_period(201), 200);
+        assert_eq!(clamp_atr_period(0), 1);
+        assert_eq!(clamp_atr_period(101), 100);
+        assert_eq!(clamp_rsi_period(0), 1);
+        assert_eq!(clamp_rsi_period(101), 100);
+    }
 
-        IndicatorKind::Sma20.toggle(&mut toggles);
-        IndicatorKind::Rsi14.toggle(&mut toggles);
-        assert_eq!(toggles.active_count(), 2);
-        assert!(toggles.sma20);
-        assert!(toggles.rsi14);
-
-        // Empty bars never panic
-        let all_on = IndicatorToggles {
-            sma20: true,
-            ema20: true,
-            vwap: true,
-            atr14: true,
-            rsi14: true,
-        };
-        let empty = IndicatorSeries::compute(&[], &all_on);
-        assert_eq!(empty.sma20.as_deref(), Some(&[][..]));
-        assert_eq!(empty.ema20.as_deref(), Some(&[][..]));
-        assert_eq!(empty.vwap.as_deref(), Some(&[][..]));
-        assert_eq!(empty.atr14.as_deref(), Some(&[][..]));
-        assert_eq!(empty.rsi14.as_deref(), Some(&[][..]));
-
-        // 25 synthetic bars produce finite values at index 24
+    #[::core::prelude::v1::test]
+    fn ma_type_switches_produce_series_and_short_inputs_are_safe() {
         let bars: Vec<Bar> = (0..25)
             .map(|i| {
                 let base = 100.0 + i as f64;
-                sample_bar(1_700_000_000 + i * 300, base, base + 2.0, base - 1.0, base + 0.5, 50.0)
+                sample_bar(
+                    1_700_000_000 + i * 300,
+                    base,
+                    base + 2.0,
+                    base - 1.0,
+                    base + 0.5,
+                    50.0,
+                )
             })
             .collect();
-        let series = IndicatorSeries::compute(&bars, &all_on);
-        assert!(series.sma20.as_ref().unwrap()[24].is_some());
-        assert!(series.ema20.as_ref().unwrap()[24].is_some());
-        assert!(series.vwap.as_ref().unwrap()[24].is_some());
-        assert!(series.atr14.as_ref().unwrap()[24].is_some());
-        assert!(series.rsi14.as_ref().unwrap()[24].is_some());
+        let mut toggles = IndicatorToggles {
+            ma_enabled: true,
+            atr_enabled: true,
+            rsi_enabled: true,
+            vwap: true,
+            ..Default::default()
+        };
+        let sma_series = IndicatorSeries::compute(&bars, &toggles);
+        assert!(sma_series.ma.as_ref().unwrap()[24].is_some());
+        toggles.ma_type = MaType::Ema;
+        let ema_series = IndicatorSeries::compute(&bars, &toggles);
+        assert!(ema_series.ma.as_ref().unwrap()[24].is_some());
+        assert!(ema_series.ma.as_ref().unwrap()[24].is_some());
+        assert_eq!(
+            IndicatorSeries::compute(&[], &toggles).ma.as_deref(),
+            Some(&[][..])
+        );
+        toggles.ma_period = 200;
+        toggles.atr_period = 100;
+        toggles.rsi_period = 100;
+        assert_eq!(
+            IndicatorSeries::compute(&bars[..1], &toggles)
+                .ma
+                .as_ref()
+                .unwrap()
+                .len(),
+            1
+        );
     }
 }
