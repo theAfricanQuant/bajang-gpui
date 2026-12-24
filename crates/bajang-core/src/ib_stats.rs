@@ -3,8 +3,18 @@ use crate::indicators::OhlcvBar;
 const DAY: i64 = 86_400;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IbSession {
+    Asian,
     London,
     NewYork,
+}
+impl IbSession {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Asian => "Asian",
+            Self::London => "London",
+            Self::NewYork => "New York",
+        }
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Weekday {
@@ -276,6 +286,7 @@ fn dst(ts: i64, uk: bool) -> bool {
 }
 fn local_day(ts: i64, s: IbSession) -> (i64, i64, i64) {
     let off = match s {
+        IbSession::Asian => 0,
         IbSession::London => {
             if dst(ts, true) {
                 3600
@@ -327,6 +338,7 @@ pub fn compute_ib_stats(
     rows.sort_by_key(|b| b.timestamp);
     let n = ib_bars.clamp(1, 25);
     let (start, end) = match session {
+        IbSession::Asian => (0, 9 * 3600),
         IbSession::London => (8 * 3600, 16 * 3600 + 1800),
         IbSession::NewYork => (9 * 3600 + 1800, 16 * 3600),
     };
@@ -486,6 +498,21 @@ mod tests {
         assert_eq!(r.days[0].first_break, Some(BreakSide::Down));
         let r = compute_ib_stats(&day(&[]), IbSession::NewYork, 2, None);
         assert_eq!(r.days[0].first_break, None);
+    }
+    #[test]
+    fn asian_ib_starts_at_utc_midnight_and_detects_close_break() {
+        let bars = vec![
+            b(ts(2026, 1, 5, 0, 0), 11., 9., 10.),
+            b(ts(2026, 1, 5, 0, 5), 11., 9., 10.),
+            b(ts(2026, 1, 5, 0, 10), 12., 10., 11.5),
+            b(ts(2026, 1, 5, 8, 55), 12., 10., 11.),
+            b(ts(2026, 1, 5, 9, 0), 14., 8., 13.),
+        ];
+        let report = compute_ib_stats(&bars, IbSession::Asian, 2, None);
+        assert_eq!(report.total_days, 1);
+        assert_eq!(report.days[0].ib_high, 11.);
+        assert_eq!(report.days[0].ib_low, 9.);
+        assert_eq!(report.days[0].outcome, IbOutcome::SingleUp);
     }
     fn report(days: Vec<IbDayRow>) -> IbStatsReport {
         IbStatsReport {

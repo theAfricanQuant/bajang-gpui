@@ -1,6 +1,8 @@
 //! Fortress powered initial balance statistics view.
 use crate::theme::*;
-use bajang_core::ib_stats::{compute_ib_decision_stats, IbOutcome, IbStatsReport, Weekday};
+use bajang_core::ib_stats::{
+    compute_ib_decision_stats, IbOutcome, IbSession, IbStatsReport, Weekday,
+};
 use bajang_core::indicators::OhlcvBar;
 use bajang_data::fortress::{load_fortress_bars, StatsWindow, FORTRESS_ASSETS};
 use gpui::prelude::*;
@@ -34,6 +36,7 @@ pub struct StatsState {
     pub asset_idx: usize,
     pub window: StatsWindow,
     pub weekday: Option<Weekday>,
+    pub session: IbSession,
     pub day_by_day_open: bool,
     cache: HashMap<CacheKey, Result<Vec<OhlcvBar>, String>>,
     pub error: Option<String>,
@@ -45,6 +48,7 @@ impl Default for StatsState {
             asset_idx: 0,
             window: StatsWindow::SixMonths,
             weekday: None,
+            session: IbSession::NewYork,
             day_by_day_open: false,
             cache: HashMap::new(),
             error: None,
@@ -204,9 +208,28 @@ pub fn render_body(
     ib_bars: usize,
     error: Option<&str>,
     source: &str,
+    session: IbSession,
     day_by_day_open: bool,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
+    let metadata = source
+        .split_once(" → ")
+        .map(|(prefix, range)| {
+            format!(
+                "{prefix} · {} IB{} ({}m) · {range}",
+                session.label(),
+                ib_bars,
+                ib_bars * 5
+            )
+        })
+        .unwrap_or_else(|| {
+            format!(
+                "{source} · {} IB{} ({}m)",
+                session.label(),
+                ib_bars,
+                ib_bars * 5
+            )
+        });
     let root = div()
         .id("stats-scroll")
         .flex_1()
@@ -214,7 +237,7 @@ pub fn render_body(
         .flex_col()
         .gap_3()
         .overflow_y_scroll()
-        .child(div().text_xs().text_color(MUTED).child(source.to_string()));
+        .child(div().text_xs().text_color(MUTED).child(metadata));
     if let Some(e) = error {
         return root.child(
             div()

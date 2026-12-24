@@ -261,6 +261,12 @@ impl BajangApp {
         if chart_notice.is_some() {
             chart.status_message = chart_notice;
         }
+        let mut stats_state = stats_view::StatsState::default();
+        stats_state.session = if defs[default_study].label == "London Open" {
+            IbSession::London
+        } else {
+            IbSession::NewYork
+        };
         let mut app = Self {
             defs,
             active_study: default_study,
@@ -277,7 +283,7 @@ impl BajangApp {
             chart_storage_ready,
             chart_state_path,
             chart,
-            stats_state: stats_view::StatsState::default(),
+            stats_state,
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 BAJANG_LOGO_PNG.to_vec(),
@@ -1030,6 +1036,27 @@ impl BajangApp {
                     .on_click(listener),
             )
         });
+        let sessions = [IbSession::Asian, IbSession::London, IbSession::NewYork]
+            .into_iter()
+            .fold(div().flex().flex_row().gap_1(), |row, session| {
+                let selected = self.stats_state.session == session;
+                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.stats_state.session = session;
+                    cx.notify();
+                });
+                row.child(div().id(format!("stats-session-{}", session.label())).px_2().py_1().rounded_md().cursor_pointer().text_xs().bg(if selected { ACCENT } else { ROW_ALT }).text_color(if selected { ACCENT_DARK } else { TEXT }).child(session.label()).on_click(listener))
+            });
+        let ib_presets = [("15m", 3usize), ("30m", 6usize), ("60m", 12usize)]
+            .into_iter()
+            .fold(div().flex().flex_row().gap_1(), |row, (label, value)| {
+                let selected = self.chart.ib_bars == value;
+                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.chart.ib_bars = value;
+                    this.save_chart_state();
+                    cx.notify();
+                });
+                row.child(div().id(format!("stats-ib-{value}")).px_2().py_1().rounded_md().cursor_pointer().text_xs().bg(if selected { ACCENT } else { ROW_ALT }).text_color(if selected { ACCENT_DARK } else { TEXT }).child(label).on_click(listener))
+            });
         controls = controls.child(asset_row).child(
             div()
                 .flex()
@@ -1039,14 +1066,13 @@ impl BajangApp {
                 .child(div().text_xs().text_color(MUTED).child("Window"))
                 .child(windows)
                 .child(div().text_xs().text_color(MUTED).child("Weekday"))
-                .child(weekdays),
+                .child(weekdays)
+                .child(div().text_xs().text_color(MUTED).child("Session"))
+                .child(sessions)
+                .child(div().text_xs().text_color(MUTED).child("IB"))
+                .child(ib_presets),
         );
-        let selected = self.defs.get(self.active_study);
-        let session = if selected.is_some_and(|d| d.label == "London Open") {
-            IbSession::London
-        } else {
-            IbSession::NewYork
-        };
+        let session = self.stats_state.session;
         let report = self.stats_state.bars().map(|bars| {
             compute_ib_stats(bars, session, self.chart.ib_bars, self.stats_state.weekday)
         });
@@ -1061,6 +1087,7 @@ impl BajangApp {
             self.chart.ib_bars,
             self.stats_state.error.as_deref(),
             &self.stats_state.source_label,
+            session,
             day_by_day_open,
             cx.listener(|this, _, _, cx| {
                 this.stats_state.day_by_day_open = !this.stats_state.day_by_day_open;
@@ -1074,18 +1101,6 @@ impl BajangApp {
             .gap_3()
             .overflow_hidden()
             .child(controls)
-            .when(
-                session == IbSession::NewYork
-                    && !selected.is_some_and(|d| d.label == "New York Open"),
-                |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(ACCENT)
-                            .child("Showing New York IB"),
-                    )
-                },
-            )
             .child(body)
     }
 
