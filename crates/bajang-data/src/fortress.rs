@@ -100,7 +100,11 @@ fn numeric(f: &Field) -> Option<f64> {
     }
 }
 fn timestamp(f: &Field) -> Option<i64> {
-    numeric(f).and_then(|v| if v.is_finite() { Some(v as i64) } else { None })
+    match f {
+        Field::TimestampMillis(v) => Some(*v),
+        Field::TimestampMicros(v) => Some(*v),
+        _ => numeric(f).and_then(|v| if v.is_finite() { Some(v as i64) } else { None }),
+    }
 }
 fn col<'a>(r: &'a parquet::record::Row, name: &str) -> Option<&'a Field> {
     r.get_column_iter()
@@ -181,6 +185,17 @@ pub fn load_fortress_bars(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn typed_timestamps_are_read() {
+        assert_eq!(
+            timestamp(&Field::TimestampMillis(1_700_000_000_000)),
+            Some(1_700_000_000_000)
+        );
+        assert_eq!(
+            timestamp(&Field::TimestampMicros(1_700_000_000_000_000)),
+            Some(1_700_000_000_000_000)
+        );
+    }
     #[test]
     fn guarded_real_file_six_months_ordered() {
         let dir = Path::new(DEFAULT_DIR);

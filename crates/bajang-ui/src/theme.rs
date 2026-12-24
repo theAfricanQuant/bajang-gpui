@@ -1,5 +1,4 @@
 // Longbridge-lite dark palette + small shared render helpers.
-use bajang_core::studies::Outcome;
 use gpui::*;
 
 pub const fn c(hex: u32) -> Rgba {
@@ -29,16 +28,6 @@ pub const WARN_FG: Rgba = c(0xfbbf24);
 pub const WARN_BG: Rgba = c(0x3a2c14);
 pub const NEUTRAL_FG: Rgba = c(0x94a3b8);
 pub const NEUTRAL_BG: Rgba = c(0x232936);
-
-pub fn outcome_meta(outcome: &Outcome) -> (&'static str, Rgba, Rgba) {
-    match outcome {
-        Outcome::SingleUp => ("Single Up", UP_FG, UP_BG),
-        Outcome::SingleDown => ("Single Down", DOWN_FG, DOWN_BG),
-        Outcome::DoubleBreak => ("Double Break", WARN_FG, WARN_BG),
-        Outcome::NoBreak => ("No Break", NEUTRAL_FG, NEUTRAL_BG),
-        Outcome::Excluded => ("Excluded", MUTED, ROW_ALT),
-    }
-}
 
 pub fn kpi_card(label: &str, value: String, sub: Option<String>) -> Div {
     let mut card = div()

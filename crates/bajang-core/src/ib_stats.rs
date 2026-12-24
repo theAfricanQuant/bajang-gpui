@@ -68,13 +68,14 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
-fn wd(day: i64) -> Weekday {
+fn wd(day: i64) -> Option<Weekday> {
     match (day + 4).rem_euclid(7) {
-        1 => Weekday::Mon,
-        2 => Weekday::Tue,
-        3 => Weekday::Wed,
-        4 => Weekday::Thu,
-        _ => Weekday::Fri,
+        1 => Some(Weekday::Mon),
+        2 => Some(Weekday::Tue),
+        3 => Some(Weekday::Wed),
+        4 => Some(Weekday::Thu),
+        5 => Some(Weekday::Fri),
+        _ => None,
     }
 }
 fn nth_sunday(y: i64, m: i64, n: i64) -> i64 {
@@ -201,19 +202,21 @@ pub fn compute_ib_stats(
                     post.iter()
                         .any(|b| b.high >= hi + k * range || b.low <= lo - k * range)
                 };
-                if weekday.map_or(true, |w| w == wd(d)) {
-                    days.push(IbDayRow {
-                        date_key: d,
-                        weekday: wd(d),
-                        ib_high: hi,
-                        ib_low: lo,
-                        ib_range: range,
-                        outcome,
-                        ext_05x: ext(0.5),
-                        ext_10x: ext(1.),
-                        ext_15x: ext(1.5),
-                        ext_20x: ext(2.),
-                    });
+                if let Some(day_weekday) = wd(d) {
+                    if weekday.map_or(true, |w| w == day_weekday) {
+                        days.push(IbDayRow {
+                            date_key: d,
+                            weekday: day_weekday,
+                            ib_high: hi,
+                            ib_low: lo,
+                            ib_range: range,
+                            outcome,
+                            ext_05x: ext(0.5),
+                            ext_10x: ext(1.),
+                            ext_15x: ext(1.5),
+                            ext_20x: ext(2.),
+                        });
+                    }
                 }
             }
         }
@@ -325,6 +328,19 @@ mod tests {
         );
     }
     #[test]
+    fn saturday_and_sunday_are_skipped() {
+        let mut bars = Vec::new();
+        for (day, hour) in [(10, 14), (11, 14)] {
+            // 2026-01-10 Saturday, Jan 11 Sunday
+            let start = ts(2026, 1, day, hour, 30);
+            bars.extend([b(start, 11., 9., 10.), b(start + 300, 11., 9., 10.)]);
+        }
+        assert_eq!(
+            compute_ib_stats(&bars, IbSession::NewYork, 2, None).total_days,
+            0
+        );
+    }
+    #[test]
     fn dst_session_starts() {
         for (session, month, hour) in [
             (IbSession::NewYork, 1, 14),
@@ -335,7 +351,7 @@ mod tests {
             let date = ts(
                 2026,
                 month,
-                5,
+                if month == 7 { 6 } else { 5 },
                 hour,
                 if session == IbSession::NewYork { 30 } else { 0 },
             );

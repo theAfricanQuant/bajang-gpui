@@ -1,21 +1,22 @@
+#![recursion_limit = "512"]
 mod chart;
 mod drawings;
 mod extra_studies;
 mod indicator_ui;
 mod overlays;
 mod persist;
+mod stats_view;
 mod theme;
 
+use bajang_core::ib_stats::{compute_ib_stats, IbSession, Weekday};
 use bajang_core::storage::{
     merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
 };
-use bajang_core::studies::{
-    august_london_study, august_new_york_study, compute_study_summary, june_study, Study,
-    StudySummary,
-};
+use bajang_core::studies::{august_london_study, august_new_york_study, june_study, Study};
 use bajang_core::validation::{
     compute_journal_stats, format_r, validate_practice_draft, JournalStats,
 };
+use bajang_data::fortress::{StatsWindow, FORTRESS_ASSETS};
 use bajang_data::Timeframe;
 use chart::{
     fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState,
@@ -43,7 +44,6 @@ struct StudyDef {
     label: &'static str,
     /// Session (IB) study; `None` for Slice 8b chart-only extra studies.
     study: Option<Study>,
-    summary: Option<StudySummary>,
     /// Slice 8b extra study rendered on the chart when selected.
     extra: Option<ExtraStudy>,
 }
@@ -61,13 +61,11 @@ impl StudyDef {
 
 fn build_study_defs() -> Vec<StudyDef> {
     let session = |label: &'static str, study: Study| StudyDef {
-        summary: Some(compute_study_summary(&study)),
         label,
         study: Some(study),
         extra: None,
     };
     let extra = |label: &'static str, extra: ExtraStudy| StudyDef {
-        summary: None,
         label,
         study: None,
         extra: Some(extra),
@@ -142,7 +140,7 @@ fn utc_now_rfc3339() -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum CenterView {
     Chart,
-    StudyData,
+    Stats,
 }
 
 #[derive(Clone)]
@@ -186,6 +184,7 @@ struct BajangApp {
     chart_storage_ready: bool,
     chart_state_path: Option<PathBuf>,
     chart: ChartState,
+    stats_state: stats_view::StatsState,
     logo: Arc<Image>,
 }
 
@@ -278,6 +277,7 @@ impl BajangApp {
             chart_storage_ready,
             chart_state_path,
             chart,
+            stats_state: stats_view::StatsState::default(),
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 BAJANG_LOGO_PNG.to_vec(),
@@ -823,8 +823,8 @@ impl BajangApp {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
-                    .justify_between()
                     .gap_2()
                     .child(
                         div()
@@ -902,13 +902,13 @@ impl BajangApp {
             .child(toggle(
                 self,
                 "view-study-data",
-                "Study Data",
-                CenterView::StudyData,
+                "Stats",
+                CenterView::Stats,
                 cx,
             ));
         let body = match self.center_view {
             CenterView::Chart => self.render_chart(cx),
-            CenterView::StudyData => self.render_study_data(),
+            CenterView::Stats => self.render_stats_view(cx),
         };
         div()
             .flex_1()
@@ -921,79 +921,154 @@ impl BajangApp {
             .child(body)
     }
 
-    fn render_study_data(&mut self) -> Div {
-        let def = &self.defs[self.active_study];
-        let Some(summary) = def.summary.clone() else {
-            // Slice 8b chart-only studies have no session table.
-            let subtitle = def.extra.map(|e| e.subtitle()).unwrap_or("");
-            return div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .rounded_lg()
-                .bg(CARD)
-                .border_1()
-                .border_color(BORDER)
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(TEXT)
-                        .child(def.label),
-                )
-                .child(div().text_sm().text_color(MUTED).child(subtitle))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(MUTED)
-                        .child("Chart-only study — overlays are drawn on the Chart view."),
-                );
-        };
-        let kpis = div()
+    fn render_stats_view(&mut self, cx: &mut Context<Self>) -> Div {
+        self.stats_state.ensure_loaded();
+        let assets = FORTRESS_ASSETS;
+        let mut controls = div()
             .flex()
-            .flex_row()
+            .flex_col()
             .gap_2()
-            .child(kpi_card(
-                "Counted Sessions",
-                summary.eligible_count.to_string(),
-                Some(format!("{} excluded", summary.excluded_count)),
-            ))
-            .child(kpi_card(
-                "Single Up",
-                summary.single_up_count.to_string(),
-                Some(format!("{}%", summary.single_up_pct)),
-            ))
-            .child(kpi_card(
-                "Single Down",
-                summary.single_down_count.to_string(),
-                Some(format!("{}%", summary.single_down_pct)),
-            ))
-            .child(kpi_card(
-                "Double Break",
-                summary.double_break_count.to_string(),
-                Some(format!("{}%", summary.double_break_pct)),
-            ))
-            .child(kpi_card(
-                "No Break",
-                summary.no_break_count.to_string(),
-                Some(format!("{}%", summary.no_break_pct)),
-            ))
-            .child(kpi_card(
-                "Half-IB Extension",
-                summary.half_ib_ext_count.to_string(),
-                Some(format!("{}%", summary.half_ib_ext_pct)),
-            ));
+            .p_3()
+            .rounded_lg()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER);
+        let asset_row = assets.iter().enumerate().fold(
+            div().flex().flex_row().flex_wrap().gap_1(),
+            |row, (idx, asset)| {
+                let selected = self.stats_state.asset_idx == idx;
+                let listener = cx.listener(
+                    move |this: &mut Self,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Self>| {
+                        this.stats_state.asset_idx = idx;
+                        this.stats_state.ensure_loaded();
+                        cx.notify();
+                    },
+                );
+                row.child(
+                    div()
+                        .id(format!("stats-asset-{idx}"))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if selected { ACCENT } else { ROW_ALT })
+                        .text_color(if selected { ACCENT_DARK } else { TEXT })
+                        .child(asset.symbol)
+                        .on_click(listener),
+                )
+            },
+        );
+        let windows = [
+            ("6m", StatsWindow::SixMonths),
+            ("1y", StatsWindow::OneYear),
+            ("3y", StatsWindow::ThreeYears),
+            ("All", StatsWindow::All),
+        ]
+        .into_iter()
+        .fold(div().flex().flex_row().gap_1(), |row, (label, w)| {
+            let selected = self.stats_state.window == w;
+            let listener = cx.listener(
+                move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.stats_state.window = w;
+                    this.stats_state.ensure_loaded();
+                    cx.notify();
+                },
+            );
+            row.child(
+                div()
+                    .id(format!("stats-window-{label}"))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if selected { ACCENT } else { ROW_ALT })
+                    .text_color(if selected { ACCENT_DARK } else { TEXT })
+                    .child(label)
+                    .on_click(listener),
+            )
+        });
+        let weekdays = [
+            ("All", None),
+            ("Mon", Some(Weekday::Mon)),
+            ("Tue", Some(Weekday::Tue)),
+            ("Wed", Some(Weekday::Wed)),
+            ("Thu", Some(Weekday::Thu)),
+            ("Fri", Some(Weekday::Fri)),
+        ]
+        .into_iter()
+        .fold(div().flex().flex_row().gap_1(), |row, (label, w)| {
+            let selected = self.stats_state.weekday == w;
+            let listener = cx.listener(
+                move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.stats_state.weekday = w;
+                    cx.notify();
+                },
+            );
+            row.child(
+                div()
+                    .id(format!("stats-weekday-{label}"))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if selected { ACCENT } else { ROW_ALT })
+                    .text_color(if selected { ACCENT_DARK } else { TEXT })
+                    .child(label)
+                    .on_click(listener),
+            )
+        });
+        controls = controls.child(asset_row).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().text_xs().text_color(MUTED).child("Window"))
+                .child(windows)
+                .child(div().text_xs().text_color(MUTED).child("Weekday"))
+                .child(weekdays),
+        );
+        let selected = self.defs.get(self.active_study);
+        let session = if selected.is_some_and(|d| d.label == "London Open") {
+            IbSession::London
+        } else {
+            IbSession::NewYork
+        };
+        let report = self.stats_state.bars().map(|bars| {
+            compute_ib_stats(bars, session, self.chart.ib_bars, self.stats_state.weekday)
+        });
+        let body = stats_view::render_body(
+            report.as_ref(),
+            self.chart.ib_bars,
+            self.stats_state.error.as_deref(),
+            &self.stats_state.source_label,
+        );
         div()
             .flex_1()
             .flex()
             .flex_col()
             .gap_3()
             .overflow_hidden()
-            .child(kpis)
-            .child(self.render_session_table())
+            .child(controls)
+            .when(
+                session == IbSession::NewYork
+                    && !selected.is_some_and(|d| d.label == "New York Open"),
+                |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(ACCENT)
+                            .child("Showing New York IB"),
+                    )
+                },
+            )
+            .child(body)
     }
 
     fn render_chart(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1297,133 +1372,6 @@ impl BajangApp {
         )
     }
 
-    fn render_session_table(&self) -> Div {
-        let def = &self.defs[self.active_study];
-        let study = def
-            .study
-            .as_ref()
-            .expect("session table is only rendered for session studies");
-        let digits = study.price_digits as usize;
-        let price = |value: Option<f64>| match value {
-            Some(value) => format!("{:.*}", digits, value),
-            None => "—".to_string(),
-        };
-        let header_cell = |text: &'static str, width: Option<Pixels>, align: Option<TextAlign>| {
-            let mut cell = div()
-                .text_sm()
-                .text_color(MUTED)
-                .font_weight(FontWeight::MEDIUM);
-            if let Some(width) = width {
-                cell = cell.w(width);
-            } else {
-                cell = cell.flex_1();
-            }
-            if let Some(align) = align {
-                cell = cell.when(align == TextAlign::Right, |el| el.text_right());
-                cell = cell.when(align == TextAlign::Center, |el| el.text_center());
-            }
-            cell.child(text)
-        };
-        let header = div()
-            .flex()
-            .flex_row()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .border_b_1()
-            .border_color(BORDER)
-            .child(header_cell("Date", Some(px(96.)), None))
-            .child(header_cell("IB High", None, Some(TextAlign::Right)))
-            .child(header_cell("IB Low", None, Some(TextAlign::Right)))
-            .child(header_cell("Post High", None, Some(TextAlign::Right)))
-            .child(header_cell("Post Low", None, Some(TextAlign::Right)))
-            .child(header_cell("Outcome", Some(px(120.)), None))
-            .child(header_cell("½-IB", Some(px(48.)), Some(TextAlign::Center)));
-        let rows = study.sessions.iter().enumerate().map(|(index, row)| {
-            let (label, fg, bg) = outcome_meta(&row.outcome);
-            let ext = match row.reached_half_ib_ext {
-                Some(true) => "yes",
-                Some(false) => "no",
-                None => "—",
-            };
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .when(index % 2 == 1, |el| el.bg(ROW_ALT))
-                .child(div().w(px(96.)).text_sm().child(row.date.clone()))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_right()
-                        .text_sm()
-                        .child(price(row.ib_high)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_right()
-                        .text_sm()
-                        .child(price(row.ib_low)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_right()
-                        .text_sm()
-                        .child(price(row.post_high)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .text_right()
-                        .text_sm()
-                        .child(price(row.post_low)),
-                )
-                .child(
-                    div().w(px(120.)).child(
-                        div()
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .text_sm()
-                            .bg(bg)
-                            .text_color(fg)
-                            .child(label),
-                    ),
-                )
-                .child(
-                    div()
-                        .w(px(48.))
-                        .text_center()
-                        .text_sm()
-                        .text_color(MUTED)
-                        .child(ext),
-                )
-        });
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .rounded_lg()
-            .bg(CARD)
-            .border_1()
-            .border_color(BORDER)
-            .overflow_hidden()
-            .child(header)
-            .child(
-                div()
-                    .id("session-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .children(rows),
-            )
-    }
-
-    /// Right collapsible Practice Journal drawer (~320px when open).
     fn render_journal_drawer(&mut self, cx: &mut Context<Self>) -> Div {
         let stats = div()
             .flex()
@@ -1451,7 +1399,8 @@ impl BajangApp {
             Status::Err(message) => status_banner(DOWN_BG, DOWN_FG, message),
         });
         div()
-            .w(px(320.))
+            .w(px(360.))
+            .min_w(px(360.))
             .flex()
             .flex_col()
             .gap_3()
