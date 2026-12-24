@@ -946,6 +946,7 @@ impl BajangApp {
                         this.stats_state.ensure_loaded();
                         if this.chart.symbol_index != idx {
                             this.chart.symbol_index = idx;
+                            this.chart.raw_m5 = None;
                             this.chart.viewport.reset();
                             this.chart.hovered_bar_idx = None;
                             this.trigger_chart_fetch(false, cx);
@@ -1101,6 +1102,7 @@ impl BajangApp {
                         drawings.measured = None;
                     }
                     this.chart.symbol_index = idx;
+                    this.chart.raw_m5 = None;
                     this.stats_state.asset_idx = idx;
                     this.stats_state.ensure_loaded();
                     this.chart.viewport.reset();

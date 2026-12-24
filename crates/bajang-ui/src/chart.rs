@@ -627,6 +627,8 @@ impl ChartState {
         let Some(raw) = self.raw_m5.as_ref() else {
             return false;
         };
+        self.fetch_gen = self.fetch_gen.wrapping_add(1);
+        self.loading = false;
         self.bars = resample_bars(raw, tf);
         self.viewport.reset();
         self.viewport.clamp(self.bars.len());
@@ -760,6 +762,7 @@ impl ChartState {
                 message,
                 rate_limited,
             } => {
+                self.raw_m5 = None;
                 if is_illustrative {
                     return;
                 }
@@ -2836,6 +2839,42 @@ mod tests {
         for legacy in ["GC=F", "SPY", "EURUSD=X", "AAPL"] {
             assert!(!presets.iter().any(|preset| preset.ticker == legacy));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn cached_timeframe_switch_invalidates_in_flight_fetch() {
+        let study = august_london_study();
+        let mut chart = ChartState::new(&study);
+        chart.raw_m5 = Some(vec![
+            sample_bar(0, 10.0, 12.0, 9.0, 11.0, 1.0),
+            sample_bar(300, 11.0, 13.0, 10.0, 12.0, 2.0),
+        ]);
+        chart.fetch_gen = 7;
+        chart.loading = true;
+
+        assert!(chart.resample_cached(Timeframe::M15));
+        assert_eq!(chart.fetch_gen, 8);
+        assert!(!chart.loading);
+        assert_eq!(chart.bars.len(), 1);
+        assert_eq!(chart.bars[0].open, 10.0);
+        assert_eq!(chart.bars[0].close, 12.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn failed_fortress_fetch_clears_cached_raw_bars() {
+        let study = august_london_study();
+        let mut chart = ChartState::new(&study);
+        chart.raw_m5 = Some(vec![sample_bar(0, 10.0, 12.0, 9.0, 11.0, 1.0)]);
+        let (generation, _, _) = chart.begin_fetch();
+        chart.apply_fetch_outcome(
+            generation,
+            FetchOutcome::Failed {
+                message: "missing parquet".into(),
+                rate_limited: false,
+            },
+            &study,
+        );
+        assert!(chart.raw_m5.is_none());
     }
 
     fn sample_bar(ts: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Bar {
