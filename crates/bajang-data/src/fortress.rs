@@ -8,6 +8,7 @@ use std::{
 };
 const DEFAULT_DIR: &str =
     "/home/siseng/Documents/07_TradingStuff/Backtesting/data/BreakoutOS/fortress_parquet_m5";
+const MIN_HOLIDAY_FLAT_RUN: usize = 12;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FortressAsset {
     pub symbol: &'static str,
@@ -147,6 +148,38 @@ fn is_closed_market_flat(bar: &Bar) -> bool {
         && bar.low == bar.close
         && (weekday == 6 || weekday == 0)
 }
+fn drop_long_flat_runs(bars: Vec<Bar>, min_run: usize) -> Vec<Bar> {
+    let mut kept = Vec::with_capacity(bars.len());
+    let mut run = Vec::new();
+    let mut run_open = None;
+
+    let flush_run = |run: &mut Vec<Bar>, kept: &mut Vec<Bar>| {
+        if run.len() < min_run {
+            kept.append(run);
+        } else {
+            run.clear();
+        }
+    };
+
+    for bar in bars {
+        let flat = bar.open == bar.high && bar.high == bar.low && bar.low == bar.close;
+        if flat && run_open.is_none_or(|open| open == bar.open) {
+            run_open = Some(bar.open);
+            run.push(bar);
+        } else {
+            flush_run(&mut run, &mut kept);
+            run_open = None;
+            if flat {
+                run_open = Some(bar.open);
+                run.push(bar);
+            } else {
+                kept.push(bar);
+            }
+        }
+    }
+    flush_run(&mut run, &mut kept);
+    kept
+}
 fn col<'a>(r: &'a parquet::record::Row, name: &str) -> Option<&'a Field> {
     r.get_column_iter()
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
@@ -203,18 +236,20 @@ pub fn load_fortress_bars(
     } else {
         1
     };
-    let kept: Vec<Bar> = raw
-        .into_iter()
-        .map(|(t, open, high, low, close, volume)| Bar {
-            timestamp: t / divisor,
-            open,
-            high,
-            low,
-            close,
-            volume,
-        })
-        .filter(|bar| !is_closed_market_flat(bar))
-        .collect();
+    let kept: Vec<Bar> = drop_long_flat_runs(
+        raw.into_iter()
+            .map(|(t, open, high, low, close, volume)| Bar {
+                timestamp: t / divisor,
+                open,
+                high,
+                low,
+                close,
+                volume,
+            })
+            .filter(|bar| !is_closed_market_flat(bar))
+            .collect(),
+        MIN_HOLIDAY_FLAT_RUN,
+    );
     let latest_kept = kept.last().ok_or(DataError::Empty)?.timestamp;
     let cutoff = window
         .duration_secs()
@@ -269,6 +304,26 @@ mod tests {
             1.3,
             1.3
         )));
+    }
+
+    #[test]
+    fn keeps_three_bar_weekday_flat_stretch() {
+        let bars = (0..3).map(|i| bar(i * 300, 1., 1., 1., 1.)).collect();
+        assert_eq!(drop_long_flat_runs(bars, MIN_HOLIDAY_FLAT_RUN).len(), 3);
+    }
+
+    #[test]
+    fn drops_twelve_bar_identical_flat_run() {
+        let bars = (0..12).map(|i| bar(i * 300, 1., 1., 1., 1.)).collect();
+        assert!(drop_long_flat_runs(bars, MIN_HOLIDAY_FLAT_RUN).is_empty());
+    }
+
+    #[test]
+    fn non_flat_bar_breaks_flat_run() {
+        let mut bars: Vec<_> = (0..6).map(|i| bar(i * 300, 1., 1., 1., 1.)).collect();
+        bars.push(bar(1800, 1., 1.2, 0.9, 1.1));
+        bars.extend((7..13).map(|i| bar(i * 300, 1., 1., 1., 1.)));
+        assert_eq!(drop_long_flat_runs(bars, MIN_HOLIDAY_FLAT_RUN).len(), 13);
     }
 
     #[test]

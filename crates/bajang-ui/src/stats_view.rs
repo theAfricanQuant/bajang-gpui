@@ -187,7 +187,7 @@ fn bar_row(label: &str, count: usize, total: usize, color: Rgba) -> impl IntoEle
         .py_1()
         .child(
             div()
-                .w(px(100.))
+                .w(px(144.))
                 .text_sm()
                 .text_color(TEXT)
                 .child(label.to_string()),
