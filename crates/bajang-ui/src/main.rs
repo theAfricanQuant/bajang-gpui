@@ -1046,7 +1046,7 @@ impl BajangApp {
                 });
                 row.child(div().id(format!("stats-session-{}", session.label())).px_2().py_1().rounded_md().cursor_pointer().text_xs().bg(if selected { ACCENT } else { ROW_ALT }).text_color(if selected { ACCENT_DARK } else { TEXT }).child(session.label()).on_click(listener))
             });
-        let ib_presets = [("15m", 3usize), ("30m", 6usize), ("60m", 12usize)]
+        let ib_presets = [("15m", 3usize), ("30m", 6usize), ("45m", 9usize), ("60m", 12usize), ("90m", 18usize)]
             .into_iter()
             .fold(div().flex().flex_row().gap_1(), |row, (label, value)| {
                 let selected = self.chart.ib_bars == value;

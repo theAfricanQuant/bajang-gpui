@@ -1,7 +1,8 @@
 //! Fortress powered initial balance statistics view.
 use crate::theme::*;
 use bajang_core::ib_stats::{
-    compute_ib_decision_stats, IbOutcome, IbSession, IbStatsReport, Weekday,
+    compute_ib_by_color, compute_ib_decision_stats, IbColorBreakdown, IbOutcome, IbSession,
+    IbStatsReport, Weekday,
 };
 use bajang_core::indicators::OhlcvBar;
 use bajang_data::fortress::{load_fortress_bars, StatsWindow, FORTRESS_ASSETS};
@@ -295,6 +296,208 @@ pub fn render_body(
             pct_str(r.double_break, r.total_days),
             format!("{} days", r.double_break),
         ));
+    let by_color = compute_ib_by_color(r);
+    let color_card = |title: &str, counts: IbColorBreakdown| {
+        let total = counts.total;
+        let segments = [
+            ("Single High", counts.single_up, 0x1f8fff),
+            ("Single Low", counts.single_down, 0x334155),
+            ("Double Break", counts.double_break, 0xcbd5e1),
+            ("No Break", counts.no_break, 0x64748b),
+        ];
+        let bar = segments.into_iter().fold(
+            div()
+                .flex()
+                .flex_col()
+                .w(px(100.))
+                .h(px(180.))
+                .rounded_md()
+                .overflow_hidden(),
+            |bar, (_label, count, color)| {
+                let share = if total == 0 {
+                    0.
+                } else {
+                    count as f32 / total as f32
+                };
+                bar.when(share > 0., |bar| {
+                    bar.child(
+                        div()
+                            .w_full()
+                            .h(relative(share))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .text_color(if color == 0xcbd5e1 {
+                                rgb(0x334155)
+                            } else {
+                                rgb(0xffffff)
+                            })
+                            .bg(rgb(color))
+                            .child(if share >= 0.10 {
+                                format!("{:.0}%", share * 100.)
+                            } else {
+                                String::new()
+                            }),
+                    )
+                })
+            },
+        );
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT)
+                    .child(title.to_string()),
+            )
+            .child(bar)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child(format!("n={total}")),
+            )
+    };
+    let legend = [
+        ("Single High", 0x1f8fff),
+        ("Single Low", 0x334155),
+        ("Double Break", 0xcbd5e1),
+        ("No Break", 0x64748b),
+    ]
+    .into_iter()
+    .fold(
+        div().flex().flex_row().flex_wrap().justify_center().gap_2(),
+        |row, (label, color)| {
+            row.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().size(px(7.)).rounded_full().bg(rgb(color)))
+                    .child(div().text_xs().text_color(MUTED).child(label)),
+            )
+        },
+    );
+    let frequency_group = |label: &str, c: IbColorBreakdown| {
+        let rows = [
+            ("Single High", c.single_up),
+            ("Single Low", c.single_down),
+            ("Double Break", c.double_break),
+            ("No Break", c.no_break),
+        ];
+        rows.into_iter()
+            .fold(
+                div().flex().flex_col().gap_1().child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child(label.to_string()),
+                ),
+                |el, (name, count)| {
+                    el.child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(MUTED)
+                            .child(format!(
+                                "{name}       {count}       {}",
+                                pct_str(count, c.total)
+                            )),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT)
+                    .child(format!(
+                        "Total       {}       {}",
+                        c.total,
+                        pct_str(c.total, c.total)
+                    )),
+            )
+    };
+    let color_panel = div()
+        .flex()
+        .flex_row()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child("IB by Color"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_end()
+                        .justify_center()
+                        .gap_6()
+                        .child(color_card("Green IB", by_color.green))
+                        .child(color_card("Red IB", by_color.red)),
+                )
+                .child(legend),
+        )
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child("Insights Frequency"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(MUTED)
+                        .child("Category                         Frequency       %"),
+                )
+                .child(frequency_group("Green IB", by_color.green))
+                .child(frequency_group("Red IB", by_color.red))
+                .when(by_color.doji.total > 0, |el| {
+                    el.child(div().text_xs().text_color(MUTED).child(format!(
+                        "Doji IBs: {} (excluded from Green/Red bars)",
+                        by_color.doji.total
+                    )))
+                }),
+        );
     let outcomes = div()
         .flex_1()
         .flex()
@@ -735,6 +938,7 @@ pub fn render_body(
         el.child(div().h(px(0.)).overflow_hidden())
     });
     root.child(kpis)
+        .child(color_panel)
         .child(
             div()
                 .flex()

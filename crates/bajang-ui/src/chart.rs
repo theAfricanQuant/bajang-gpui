@@ -928,6 +928,18 @@ pub fn render_chart_panel<V: 'static>(
         ),
     };
     let overlay_status_chip = overlay_comp.status_chip.clone();
+    let ib_color_badge = overlay_comp.latest().and_then(|ov| {
+        let first = state.bars.get(ov.ib_start_idx)?;
+        let last = state.bars.get(ov.ib_end_idx.checked_sub(1)?)?;
+        let (label, tint) = if last.close > first.open {
+            ("Green", rgb(0x22c55e))
+        } else if last.close < first.open {
+            ("Red", rgb(0xef4444))
+        } else {
+            ("Doji", rgb(0x94a3b8))
+        };
+        Some((label, tint))
+    });
     // Live StudyStatus pill: Gap Fill uses the core study status; session
     // studies derive Forming / In Play / Completed from the latest overlay.
     let status_pill: Option<(&'static str, Rgba, Rgba)> = match active_extra {
@@ -1209,6 +1221,19 @@ pub fn render_chart_panel<V: 'static>(
                 .text_color(overlay_style.accent)
                 .child(study_badge_text),
         )
+        .when_some(ib_color_badge, |el, (label, tint)| {
+            el.child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(ROW_ALT)
+                    .text_color(tint)
+                    .child(format!("{label} IB")),
+            )
+        })
         .when_some(status_pill, |el, (label, fg, bg)| {
             el.child(
                 div()
