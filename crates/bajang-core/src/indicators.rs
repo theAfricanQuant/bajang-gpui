@@ -167,13 +167,25 @@ pub fn macd(
         MacdVariant::ZeroLagDema => {
             let dema = |n| {
                 let first = ema(closes, n);
-                let vals: Vec<f64> = first.iter().map(|x| x.unwrap_or(f64::NAN)).collect();
-                let second = ema(&vals, n);
-                first
-                    .iter()
-                    .zip(second)
-                    .map(|(x, y)| x.zip(y).map(|(x, y)| 2.0 * x - y).filter(|v| v.is_finite()))
-                    .collect::<Vec<_>>()
+                let mut values = Vec::new();
+                let mut indexes = Vec::new();
+                for (i, value) in first.iter().enumerate() {
+                    if let Some(value) = value {
+                        values.push(*value);
+                        indexes.push(i);
+                    }
+                }
+                let second = ema(&values, n);
+                let mut result = vec![None; closes.len()];
+                for (j, &i) in indexes.iter().enumerate() {
+                    if let (Some(first), Some(second)) = (first[i], second[j]) {
+                        let value = 2.0 * first - second;
+                        if value.is_finite() {
+                            result[i] = Some(value);
+                        }
+                    }
+                }
+                result
             };
             (dema(fast), dema(slow))
         }
@@ -356,6 +368,11 @@ mod tests {
             .middle
             .iter()
             .all(Option::is_none));
+        assert!(bollinger(&[], 2, 2.0).middle.is_empty());
+        assert!(bollinger(&[1.0, 2.0], 2, f64::NAN)
+            .middle
+            .iter()
+            .all(Option::is_none));
     }
 
     #[test]
@@ -363,11 +380,34 @@ mod tests {
         let values: Vec<f64> = (0..80)
             .map(|i| (i as f64 * 0.2).sin() + i as f64 * 0.1)
             .collect();
+        let classic = macd(&values, 3, 8, 4, MacdVariant::ClassicEma);
+        let zero_lag = macd(&values, 3, 8, 4, MacdVariant::ZeroLagDema);
+        let simple = macd(&values, 3, 8, 4, MacdVariant::Sma);
+        assert!(classic.macd.iter().any(Option::is_some));
+        assert!(zero_lag.macd.iter().any(Option::is_some));
+        assert!(simple.macd.iter().any(Option::is_some));
+        assert_ne!(classic.macd, zero_lag.macd);
+        assert_ne!(classic.macd, simple.macd);
         for variant in MacdVariant::ALL {
             let result = macd(&values, 3, 8, 4, *variant);
             assert_eq!(result.macd.len(), values.len());
             assert_eq!(result.signal.len(), values.len());
             assert_eq!(result.histogram.len(), values.len());
+            assert!(
+                result.macd.iter().any(Option::is_some),
+                "{} MACD is all None",
+                variant.label()
+            );
+            assert!(
+                result.signal.iter().any(Option::is_some),
+                "{} signal is all None",
+                variant.label()
+            );
+            assert!(
+                result.histogram.iter().any(Option::is_some),
+                "{} histogram is all None",
+                variant.label()
+            );
             for i in 0..values.len() {
                 if let (Some(m), Some(s), Some(h)) =
                     (result.macd[i], result.signal[i], result.histogram[i])

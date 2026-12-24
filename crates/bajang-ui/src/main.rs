@@ -29,9 +29,7 @@ use extra_studies::ExtraStudy;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_platform::application;
-use overlays::{
-    clamp_ib_bars, study_style, OverlayLayer, MAX_IB_BARS, MIN_IB_BARS,
-};
+use overlays::{clamp_ib_bars, study_style, OverlayLayer, MAX_IB_BARS, MIN_IB_BARS};
 use persist::ChartPersistState;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -815,6 +813,7 @@ impl BajangApp {
                             let selected = ib_bars == value;
                             let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                                 this.chart.ib_bars = value;
+                                this.ib_dropdown_open = false;
                                 cx.notify();
                             });
                             row.child(div().id(format!("orb-{value}")).px_1().py_0p5().rounded_sm().text_xs().cursor_pointer().bg(if selected { CARD } else { ROW_ALT }).text_color(if selected { rail_accent } else { MUTED }).child(label).on_click(listener))
