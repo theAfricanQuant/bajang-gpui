@@ -8,3 +8,5 @@ bajang-core = { path = "../bajang-core" }
 bajang-data = { path = "../bajang-data" }
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["wayland"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

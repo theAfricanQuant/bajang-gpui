@@ -3,6 +3,7 @@ mod drawings;
 mod extra_studies;
 mod indicator_ui;
 mod overlays;
+mod persist;
 mod theme;
 
 use bajang_core::storage::{
@@ -27,6 +28,7 @@ use gpui_platform::application;
 use overlays::{
     clamp_ib_bars, study_style, OverlayLayer, DEFAULT_IB_BARS, MAX_IB_BARS, MIN_IB_BARS,
 };
+use persist::ChartPersistState;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -180,6 +182,8 @@ struct BajangApp {
     status: Option<Status>,
     store: Option<JournalStore>,
     storage_ready: bool,
+    chart_storage_ready: bool,
+    chart_state_path: Option<PathBuf>,
     chart: ChartState,
     logo: Arc<Image>,
 }
@@ -223,12 +227,37 @@ impl BajangApp {
                     .is_some_and(|study| study.study_key.contains("ny-open"))
             })
             .unwrap_or(0);
-        let chart = ChartState::new(
+        let mut chart = ChartState::new(
             defs[default_study]
                 .study
                 .as_ref()
                 .expect("default study is always a session study"),
         );
+        let chart_state_path = persist::chart_state_path();
+        let (saved_chart, chart_storage_ready, chart_notice) = match chart_state_path.as_deref() {
+            Some(path) => {
+                let (saved, ready, error) = persist::load_guarded(path);
+                (
+                    saved,
+                    ready,
+                    error.map(|e| {
+                        format!("Chart state load failed: {e}; saving is disabled until repaired.")
+                    }),
+                )
+            }
+            None => (
+                ChartPersistState::default(),
+                false,
+                Some(
+                    "Chart state unavailable: HOME is missing or empty; saving is disabled.".into(),
+                ),
+            ),
+        };
+        chart.drawings = saved_chart.drawings;
+        chart.indicators = saved_chart.indicators;
+        if chart_notice.is_some() {
+            chart.status_message = chart_notice;
+        }
         let mut app = Self {
             defs,
             active_study: default_study,
@@ -242,6 +271,8 @@ impl BajangApp {
             status,
             store,
             storage_ready,
+            chart_storage_ready,
+            chart_state_path,
             chart,
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
@@ -250,6 +281,20 @@ impl BajangApp {
         };
         app.trigger_chart_fetch(false, cx);
         app
+    }
+
+    fn save_chart_state(&mut self) {
+        let (Some(path), true) = (self.chart_state_path.as_deref(), self.chart_storage_ready)
+        else {
+            return;
+        };
+        let state = ChartPersistState {
+            drawings: self.chart.drawings.clone(),
+            indicators: self.chart.indicators.clone(),
+        };
+        if let Err(err) = persist::save_if_ready(path, &state, self.chart_storage_ready) {
+            self.chart.status_message = Some(format!("Chart state save failed: {err}"));
+        }
     }
 
     fn trigger_chart_fetch(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
@@ -1101,12 +1146,27 @@ impl BajangApp {
                                     timestamp: this.chart.bars[range.start + vi].timestamp,
                                     price: scale.y_to_price(y),
                                 };
+                                let before = this
+                                    .chart
+                                    .drawings
+                                    .by_key
+                                    .get(&key)
+                                    .map_or(0, |d| d.items.len());
                                 this.chart
                                     .drawings
                                     .by_key
-                                    .entry(key)
+                                    .entry(key.clone())
                                     .or_default()
                                     .start_or_commit_click(tool, point);
+                                let after = this
+                                    .chart
+                                    .drawings
+                                    .by_key
+                                    .get(&key)
+                                    .map_or(0, |d| d.items.len());
+                                if after > before {
+                                    this.save_chart_state();
+                                }
                                 cx.notify();
                             }
                         }
@@ -1149,6 +1209,9 @@ impl BajangApp {
                     IndicatorAction::Step(id, delta) => indicators.step_period(id, delta),
                     IndicatorAction::Reset(id) => indicators.reset_period(id),
                 }
+                if !matches!(action, IndicatorAction::Edit(_)) {
+                    this.save_chart_state();
+                }
                 cx.notify();
             },
             |this, tool, cx| {
@@ -1172,6 +1235,7 @@ impl BajangApp {
                 } else {
                     state.undo_last();
                 }
+                this.save_chart_state();
                 cx.notify();
             },
         )
