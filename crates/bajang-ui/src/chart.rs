@@ -161,8 +161,6 @@ fn paint_series_line(
     }
 }
 
-/// Paints a horizontal dashed reference line inside `[x_start, x_end]`.
-
 // ------------------------------------------------------------------ cache ---
 
 pub fn cache_dir() -> Option<PathBuf> {
@@ -2316,6 +2314,7 @@ pub fn render_chart_panel<V: 'static>(
             for (inst, series) in &visible_indicator_series {
                 let color = c(inst.color_hex);
                 match inst.kind {
+                    IndicatorType::Atr { .. } => {}
                     IndicatorType::Rsi { .. } => {
                         let rsi_top = plot_top + plot_height - rsi_area_h;
                         let rsi_bottom = plot_top + plot_height;
@@ -2342,6 +2341,99 @@ pub fn render_chart_panel<V: 'static>(
                         color,
                         |v| scale.price_to_y(v),
                     ),
+                }
+            }
+
+            if has_rsi {
+                // Multiple RSI instances share this single oscillator sub-pane.
+                let rsi_top = plot_top + plot_height - rsi_area_h;
+                let rsi_bottom = plot_top + plot_height;
+                let rsi_to_y = |value: f64| {
+                    rsi_bottom - (value.clamp(0.0, 100.0) as f32 / 100.0) * rsi_area_h
+                };
+                let rsi_color = c(0xf472b6);
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(plot_left), px(rsi_top - 4.0)),
+                        size(px(plot_width), px(1.0)),
+                    ),
+                    AXIS_LINE_COLOR,
+                ));
+                let ref_color = Rgba {
+                    r: rsi_color.r,
+                    g: rsi_color.g,
+                    b: rsi_color.b,
+                    a: 0.35,
+                };
+                for value in [70.0, 30.0] {
+                    crate::overlays::paint_dashed_hline(
+                        window,
+                        plot_left,
+                        plot_left + plot_width,
+                        rsi_to_y(value),
+                        1.0,
+                        4.0,
+                        4.0,
+                        ref_color,
+                    );
+                }
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(plot_left), px(rsi_to_y(50.0))),
+                        size(px(plot_width), px(1.0)),
+                    ),
+                    GRID_COLOR,
+                ));
+                for (label, value) in [("70", 70.0), ("30", 30.0)] {
+                    let text = SharedString::from(label);
+                    let run = TextRun {
+                        len: text.len(),
+                        font: font("sans-serif"),
+                        color: MUTED.into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(text, px(9.5), &[run], None);
+                    let _ = line.paint(
+                        point(px(plot_left + plot_width + 6.0), px(rsi_to_y(value) - 6.0)),
+                        px(12.0),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                let mut label_x = plot_left + 4.0;
+                for (inst, values) in visible_indicator_series
+                    .iter()
+                    .filter(|(inst, _)| matches!(inst.kind, IndicatorType::Rsi { .. }))
+                {
+                    if let IndicatorType::Rsi { period } = inst.kind {
+                        let latest = values.iter().rev().find_map(|value| *value);
+                        let value = latest
+                            .map(|value| format!("{value:.1}"))
+                            .unwrap_or_else(|| "—".to_string());
+                        let text = SharedString::from(format!("RSI({period}) {value}"));
+                        let run = TextRun {
+                            len: text.len(),
+                            font: font("sans-serif"),
+                            color: c(inst.color_hex).into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line = window.text_system().shape_line(text, px(9.5), &[run], None);
+                        let _ = line.paint(
+                            point(px(label_x), px(rsi_top + 1.0)),
+                            px(12.0),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        label_x += 82.0;
+                    }
                 }
             }
 
