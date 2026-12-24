@@ -1051,7 +1051,7 @@ impl BajangApp {
 
     fn render_nav_rail(&mut self, cx: &mut Context<Self>) -> Div {
         let mut rail = div()
-            .w(px(48.))
+            .w(px(58.))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -1061,10 +1061,10 @@ impl BajangApp {
             .bg(CARD)
             .border_r_1()
             .border_color(BORDER);
-        for (view, glyph, label, id) in [
-            (AppView::Home, "H", "Home · Daily Briefing", "nav-home"),
-            (AppView::Chart, "C", "Chart · GPU candlesticks", "nav-chart"),
-            (AppView::Stats, "S", "Stats · IB reports", "nav-stats"),
+        for (view, label, id) in [
+            (AppView::Home, "Home", "nav-home"),
+            (AppView::Chart, "Chart", "nav-chart"),
+            (AppView::Stats, "Stats", "nav-stats"),
         ] {
             let active = self.center_view == view;
             let listener = cx.listener(
@@ -1074,54 +1074,72 @@ impl BajangApp {
                     cx.notify();
                 },
             );
+            let icon_color = if active { c(0xffffff) } else { MUTED };
+            let icon =
+                match view {
+                    AppView::Home => div()
+                        .text_size(px(22.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("⌂")
+                        .into_any_element(),
+                    AppView::Chart => div()
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_1()
+                        .children([(2., 7., 3.), (3., 9., 2.), (2., 6., 4.)].into_iter().map(
+                            |(top, body, bottom)| {
+                                div()
+                                    .w(px(6.))
+                                    .h(px(20.))
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(div().w(px(1.)).h(px(top)).bg(icon_color))
+                                    .child(div().w(px(6.)).h(px(body)).rounded_sm().bg(icon_color))
+                                    .child(div().w(px(1.)).h(px(bottom)).bg(icon_color))
+                            },
+                        ))
+                        .into_any_element(),
+                    AppView::Stats => div()
+                        .h(px(20.))
+                        .flex()
+                        .items_end()
+                        .justify_center()
+                        .gap_1()
+                        .children([7., 12., 17.].into_iter().map(|height| {
+                            div().w(px(4.)).h(px(height)).rounded_sm().bg(icon_color)
+                        }))
+                        .into_any_element(),
+                };
             rail = rail.child(
                 div()
                     .id(id)
-                    .size(px(34.))
+                    .w(px(46.))
+                    .h(px(48.))
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
+                    .gap_0p5()
                     .rounded_md()
                     .cursor_pointer()
-                    .bg(if active { ACCENT } else { ROW_ALT })
-                    .text_color(if active { c(0xffffff) } else { TEXT })
+                    .text_color(icon_color)
+                    .when(active, |el| el.bg(ACCENT))
                     .tooltip(move |_w, cx| cx.new(|_| SimpleTooltip(label)).into())
-                    .child(glyph)
+                    .child(icon)
+                    .child(
+                        div()
+                            .text_size(px(9.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(label),
+                    )
                     .on_click(listener),
             );
         }
         rail = rail.child(div().flex_1());
-        for (label, id, tip, is_open) in [
-            ("J", "nav-journal", "Practice Journal", self.journal_open),
-            ("L", "nav-studies", "Studies rail", self.studies_open),
-        ] {
-            let journal = id == "nav-journal";
-            let listener = cx.listener(
-                move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                    if journal {
-                        this.journal_open = !this.journal_open;
-                    } else {
-                        this.studies_open = !this.studies_open;
-                    }
-                    cx.notify();
-                },
-            );
-            rail = rail.child(
-                div()
-                    .id(id)
-                    .size(px(34.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(if is_open { ACCENT } else { ROW_ALT })
-                    .text_color(if is_open { c(0xffffff) } else { TEXT })
-                    .tooltip(move |_w, cx| cx.new(|_| SimpleTooltip(tip)).into())
-                    .child(label)
-                    .on_click(listener),
-            );
-        }
         rail
     }
 
