@@ -9,6 +9,7 @@ mod persist;
 mod stats_view;
 mod theme;
 
+use bajang_core::extra_stats::{compute_gap_fill_stats, compute_opening_candle_stats};
 use bajang_core::ib_stats::{compute_ib_stats, IbSession, Weekday};
 use bajang_core::storage::{
     merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
@@ -1136,6 +1137,43 @@ impl BajangApp {
             .bg(CARD)
             .border_1()
             .border_color(BORDER);
+        let studies = [
+            ("IB", stats_view::StatsStudy::Ib),
+            ("Gap Fill", stats_view::StatsStudy::GapFill),
+            ("Opening Candle", stats_view::StatsStudy::OpeningCandle),
+        ]
+        .into_iter()
+        .fold(div().flex().flex_row().gap_1(), |row, (label, study)| {
+            let selected = self.stats_state.study == study;
+            let listener = cx.listener(
+                move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.stats_state.study = study;
+                    cx.notify();
+                },
+            );
+            row.child(
+                div()
+                    .id(format!("stats-study-{label}"))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if selected { ACCENT } else { ROW_ALT })
+                    .text_color(if selected { ACCENT_DARK } else { TEXT })
+                    .child(label)
+                    .on_click(listener),
+            )
+        });
+        controls = controls.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(div().text_xs().text_color(MUTED).child("Report"))
+                .child(studies),
+        );
         let asset_row = assets.iter().enumerate().fold(
             div().flex().flex_row().flex_wrap().gap_1(),
             |row, (idx, asset)| {
@@ -1315,6 +1353,12 @@ impl BajangApp {
             .bars()
             .map(|bars| compute_ib_stats(bars, session, self.chart.ib_bars, None));
         let day_by_day_open = self.stats_state.day_by_day_open;
+        let study = self.stats_state.study;
+        let gap_report = self.stats_state.bars().map(compute_gap_fill_stats);
+        let opening_report = self
+            .stats_state
+            .bars()
+            .map(|bars| compute_opening_candle_stats(bars, self.chart.ib_bars));
         let body = stats_view::render_body(
             report.as_ref(),
             all_report.as_ref(),
@@ -1323,6 +1367,9 @@ impl BajangApp {
             &self.stats_state.source_label,
             session,
             day_by_day_open,
+            study,
+            gap_report.as_ref(),
+            opening_report.as_ref(),
             cx.listener(|this, _, _, cx| {
                 this.stats_state.day_by_day_open = !this.stats_state.day_by_day_open;
                 cx.notify();
