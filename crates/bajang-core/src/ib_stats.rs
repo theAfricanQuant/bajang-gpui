@@ -32,6 +32,53 @@ pub enum IbOutcome {
     DoubleBreak,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IbColor {
+    Green,
+    Red,
+    Doji,
+}
+impl IbColor {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Green => "Green",
+            Self::Red => "Red",
+            Self::Doji => "Doji",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IbColorBreakdown {
+    pub total: usize,
+    pub single_up: usize,
+    pub single_down: usize,
+    pub double_break: usize,
+    pub no_break: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IbByColorStats {
+    pub green: IbColorBreakdown,
+    pub red: IbColorBreakdown,
+    pub doji: IbColorBreakdown,
+}
+pub fn compute_ib_by_color(report: &IbStatsReport) -> IbByColorStats {
+    let mut out = IbByColorStats::default();
+    for day in &report.days {
+        let c = match day.color {
+            IbColor::Green => &mut out.green,
+            IbColor::Red => &mut out.red,
+            IbColor::Doji => &mut out.doji,
+        };
+        c.total += 1;
+        match day.outcome {
+            IbOutcome::SingleUp => c.single_up += 1,
+            IbOutcome::SingleDown => c.single_down += 1,
+            IbOutcome::DoubleBreak => c.double_break += 1,
+            IbOutcome::NoBreak => c.no_break += 1,
+        }
+    }
+    out
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakSide {
     Up,
     Down,
@@ -44,6 +91,7 @@ pub struct IbDayRow {
     pub ib_low: f64,
     pub ib_range: f64,
     pub outcome: IbOutcome,
+    pub color: IbColor,
     pub first_break: Option<BreakSide>,
     pub ext_05x: bool,
     pub ext_10x: bool,
@@ -406,6 +454,13 @@ pub fn compute_ib_stats(
                             ib_low: lo,
                             ib_range: range,
                             outcome,
+                            color: if ib[n - 1].close > ib[0].open {
+                                IbColor::Green
+                            } else if ib[n - 1].close < ib[0].open {
+                                IbColor::Red
+                            } else {
+                                IbColor::Doji
+                            },
                             first_break,
                             ext_05x: ext(0.5),
                             ext_10x: ext(1.),
@@ -514,6 +569,72 @@ mod tests {
         assert_eq!(report.days[0].ib_low, 9.);
         assert_eq!(report.days[0].outcome, IbOutcome::SingleUp);
     }
+    #[test]
+    fn ib_color_uses_first_open_and_last_close() {
+        let make = |open, close| {
+            let bars = vec![
+                OhlcvBar {
+                    timestamp: ts(2026, 1, 5, 14, 30),
+                    open,
+                    high: 12.,
+                    low: 8.,
+                    close: open,
+                    volume: 0.,
+                },
+                OhlcvBar {
+                    timestamp: ts(2026, 1, 5, 14, 35),
+                    open: close,
+                    high: 12.,
+                    low: 8.,
+                    close,
+                    volume: 0.,
+                },
+            ];
+            compute_ib_stats(&bars, IbSession::NewYork, 2, None).days[0].color
+        };
+        assert_eq!(make(10., 11.), IbColor::Green);
+        assert_eq!(make(10., 9.), IbColor::Red);
+        assert_eq!(make(10., 10.), IbColor::Doji);
+    }
+    #[test]
+    fn ib_by_color_aggregates_outcomes_and_empty() {
+        let empty = compute_ib_by_color(&report(vec![]));
+        assert_eq!(empty, IbByColorStats::default());
+        let mut green = dr(1, Weekday::Mon, 1., IbOutcome::SingleUp, None, false);
+        green.color = IbColor::Green;
+        let mut red = dr(2, Weekday::Tue, 1., IbOutcome::SingleDown, None, false);
+        red.color = IbColor::Red;
+        let mut red2 = dr(3, Weekday::Wed, 1., IbOutcome::DoubleBreak, None, false);
+        red2.color = IbColor::Red;
+        let mut doji = dr(4, Weekday::Thu, 1., IbOutcome::NoBreak, None, false);
+        doji.color = IbColor::Doji;
+        let stats = compute_ib_by_color(&report(vec![green, red, red2, doji]));
+        assert_eq!(
+            stats.green,
+            IbColorBreakdown {
+                total: 1,
+                single_up: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            stats.red,
+            IbColorBreakdown {
+                total: 2,
+                single_down: 1,
+                double_break: 1,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            stats.doji,
+            IbColorBreakdown {
+                total: 1,
+                no_break: 1,
+                ..Default::default()
+            }
+        );
+    }
     fn report(days: Vec<IbDayRow>) -> IbStatsReport {
         IbStatsReport {
             total_days: days.len(),
@@ -544,6 +665,7 @@ mod tests {
             ib_low: 0.,
             ib_range: range,
             outcome,
+            color: IbColor::Green,
             first_break,
             ext_05x: false,
             ext_10x,
