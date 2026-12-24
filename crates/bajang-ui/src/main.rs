@@ -1,25 +1,29 @@
 mod chart;
+mod drawings;
 mod extra_studies;
 mod overlays;
 mod theme;
 
+use bajang_core::storage::{
+    merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
+};
 use bajang_core::studies::{
     august_london_study, august_new_york_study, compute_study_summary, june_study, Study,
     StudySummary,
-};
-use bajang_core::storage::{
-    merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
 };
 use bajang_core::validation::{
     compute_journal_stats, format_r, validate_practice_draft, JournalStats,
 };
 use bajang_data::Timeframe;
 use chart::{fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState};
+use drawings::DrawingTool;
 use extra_studies::ExtraStudy;
-use overlays::{clamp_ib_bars, study_style, OverlayLayer, DEFAULT_IB_BARS, MAX_IB_BARS, MIN_IB_BARS};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_platform::application;
+use overlays::{
+    clamp_ib_bars, study_style, OverlayLayer, DEFAULT_IB_BARS, MAX_IB_BARS, MIN_IB_BARS,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -359,14 +363,18 @@ impl BajangApp {
             self.chart.active_symbol(),
             timeframe_label(self.chart.timeframe)
         );
-        let studies_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-            this.studies_open = !this.studies_open;
-            cx.notify();
-        });
-        let journal_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-            this.journal_open = !this.journal_open;
-            cx.notify();
-        });
+        let studies_listener = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.studies_open = !this.studies_open;
+                cx.notify();
+            },
+        );
+        let journal_listener = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.journal_open = !this.journal_open;
+                cx.notify();
+            },
+        );
         let badge = if !self.storage_ready {
             div()
                 .px_3()
@@ -449,7 +457,10 @@ impl BajangApp {
                                 el.bg(ACCENT).text_color(ACCENT_DARK)
                             })
                             .when(!self.studies_open, |el| {
-                                el.bg(ROW_ALT).border_1().border_color(BORDER).text_color(MUTED)
+                                el.bg(ROW_ALT)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .text_color(MUTED)
                             })
                             .tooltip(|_window, cx| cx.new(|_| SimpleTooltip("Studies rail")).into())
                             .child("◧")
@@ -468,9 +479,14 @@ impl BajangApp {
                                 el.bg(ACCENT).text_color(ACCENT_DARK)
                             })
                             .when(!self.journal_open, |el| {
-                                el.bg(ROW_ALT).border_1().border_color(BORDER).text_color(MUTED)
+                                el.bg(ROW_ALT)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .text_color(MUTED)
                             })
-                            .tooltip(|_window, cx| cx.new(|_| SimpleTooltip("Practice Journal")).into())
+                            .tooltip(|_window, cx| {
+                                cx.new(|_| SimpleTooltip("Practice Journal")).into()
+                            })
                             .child("◨")
                             .on_click(journal_listener),
                     ),
@@ -492,14 +508,19 @@ impl BajangApp {
                         def.extra.map(|e| e.accent()).unwrap_or(ACCENT),
                     ),
                 };
-                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                    this.active_study = index;
-                    this.status = None;
-                    if let Some(study) = &this.defs[index].study {
-                        this.chart.on_study_changed(study);
-                    }
-                    cx.notify();
-                });
+                let listener = cx.listener(
+                    move |this: &mut Self,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Self>| {
+                        this.active_study = index;
+                        this.status = None;
+                        if let Some(study) = &this.defs[index].study {
+                            this.chart.on_study_changed(study);
+                        }
+                        cx.notify();
+                    },
+                );
                 col.child(
                     div()
                         .id(format!("rail-study-{index}"))
@@ -512,7 +533,9 @@ impl BajangApp {
                         .rounded_md()
                         .cursor_pointer()
                         .when(active, |el| el.bg(CARD).border_l_2().border_color(accent))
-                        .when(!active, |el| el.text_color(MUTED).hover(|el| el.bg(ROW_ALT)))
+                        .when(!active, |el| {
+                            el.text_color(MUTED).hover(|el| el.bg(ROW_ALT))
+                        })
                         .child(
                             div()
                                 .size(px(6.))
@@ -521,15 +544,17 @@ impl BajangApp {
                                 .when(!active, |el| el.bg(BORDER)),
                         )
                         .child(
-                            div().flex().flex_col().child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .when(active, |el| el.text_color(TEXT))
-                                    .child(title),
-                            ).child(
-                                div().text_sm().text_color(MUTED).child(instrument),
-                            ),
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .when(active, |el| el.text_color(TEXT))
+                                        .child(title),
+                                )
+                                .child(div().text_sm().text_color(MUTED).child(instrument)),
                         )
                         .on_click(listener),
                 )
@@ -549,10 +574,15 @@ impl BajangApp {
             div().flex().flex_col().gap_1(),
             |col, (i, &layer)| {
                 let enabled = layer.is_enabled(&toggles);
-                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                    layer.toggle(&mut this.chart.overlay_toggles);
-                    cx.notify();
-                });
+                let listener = cx.listener(
+                    move |this: &mut Self,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Self>| {
+                        layer.toggle(&mut this.chart.overlay_toggles);
+                        cx.notify();
+                    },
+                );
                 col.child(
                     div()
                         .id(format!("overlay-toggle-{i}"))
@@ -572,9 +602,7 @@ impl BajangApp {
                                 .text_color(TEXT)
                         })
                         .when(!enabled, |el| {
-                            el.bg(ROW_ALT)
-                                .border_color(BORDER)
-                                .text_color(MUTED)
+                            el.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
                         })
                         .child(
                             div()
@@ -591,20 +619,28 @@ impl BajangApp {
         // Slice 8b: IB-specific toggle chips (Quadrants / 1.0x Ext), only
         // meaningful while a session (IB) study is selected.
         let ib_extras = self.defs[self.active_study].study.is_some().then(|| {
-            let chip_specs = [("Quadrants", toggles.quadrants), ("1.0x Ext", toggles.ext_1x)];
+            let chip_specs = [
+                ("Quadrants", toggles.quadrants),
+                ("1.0x Ext", toggles.ext_1x),
+            ];
             chip_specs.into_iter().enumerate().fold(
                 div().flex().flex_row().gap_1(),
                 |row, (i, (label, enabled))| {
-                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                        if i == 0 {
-                            this.chart.overlay_toggles.quadrants =
-                                !this.chart.overlay_toggles.quadrants;
-                        } else {
-                            this.chart.overlay_toggles.ext_1x =
-                                !this.chart.overlay_toggles.ext_1x;
-                        }
-                        cx.notify();
-                    });
+                    let listener = cx.listener(
+                        move |this: &mut Self,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Self>| {
+                            if i == 0 {
+                                this.chart.overlay_toggles.quadrants =
+                                    !this.chart.overlay_toggles.quadrants;
+                            } else {
+                                this.chart.overlay_toggles.ext_1x =
+                                    !this.chart.overlay_toggles.ext_1x;
+                            }
+                            cx.notify();
+                        },
+                    );
                     row.child(
                         div()
                             .id(format!("ib-extra-toggle-{i}"))
@@ -625,9 +661,7 @@ impl BajangApp {
                                     .font_weight(FontWeight::SEMIBOLD)
                             })
                             .when(!enabled, |el| {
-                                el.bg(ROW_ALT)
-                                    .border_color(BORDER)
-                                    .text_color(MUTED)
+                                el.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
                             })
                             .child(
                                 div()
@@ -645,26 +679,32 @@ impl BajangApp {
         let ib_bars = clamp_ib_bars(self.chart.ib_bars);
         let at_min = ib_bars <= MIN_IB_BARS;
         let at_max = ib_bars >= MAX_IB_BARS;
-        let ib_dec = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-            let next = clamp_ib_bars(this.chart.ib_bars.saturating_sub(1));
-            if next != this.chart.ib_bars {
-                this.chart.ib_bars = next;
-                cx.notify();
-            }
-        });
-        let ib_reset = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-            if this.chart.ib_bars != DEFAULT_IB_BARS {
-                this.chart.ib_bars = DEFAULT_IB_BARS;
-                cx.notify();
-            }
-        });
-        let ib_inc = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-            let next = clamp_ib_bars(this.chart.ib_bars.saturating_add(1));
-            if next != this.chart.ib_bars {
-                this.chart.ib_bars = next;
-                cx.notify();
-            }
-        });
+        let ib_dec = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                let next = clamp_ib_bars(this.chart.ib_bars.saturating_sub(1));
+                if next != this.chart.ib_bars {
+                    this.chart.ib_bars = next;
+                    cx.notify();
+                }
+            },
+        );
+        let ib_reset = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if this.chart.ib_bars != DEFAULT_IB_BARS {
+                    this.chart.ib_bars = DEFAULT_IB_BARS;
+                    cx.notify();
+                }
+            },
+        );
+        let ib_inc = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                let next = clamp_ib_bars(this.chart.ib_bars.saturating_add(1));
+                if next != this.chart.ib_bars {
+                    this.chart.ib_bars = next;
+                    cx.notify();
+                }
+            },
+        );
         let ib_stepper = div()
             .flex()
             .flex_row()
@@ -768,13 +808,19 @@ impl BajangApp {
 
     /// Center workspace: view toggle plus either Study Data or Chart Preview.
     fn render_center(&mut self, cx: &mut Context<Self>) -> Div {
-        let toggle = |app: &mut Self, id: &'static str, label: &'static str, view: CenterView, cx: &mut Context<Self>| {
+        let toggle = |app: &mut Self,
+                      id: &'static str,
+                      label: &'static str,
+                      view: CenterView,
+                      cx: &mut Context<Self>| {
             let active = app.center_view == view;
-            let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.center_view = view;
-                this.status = None;
-                cx.notify();
-            });
+            let listener = cx.listener(
+                move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.center_view = view;
+                    this.status = None;
+                    cx.notify();
+                },
+            );
             div()
                 .id(id)
                 .px_3()
@@ -798,7 +844,13 @@ impl BajangApp {
             .border_1()
             .border_color(BORDER)
             .child(toggle(self, "view-chart", "Chart", CenterView::Chart, cx))
-            .child(toggle(self, "view-study-data", "Study Data", CenterView::StudyData, cx));
+            .child(toggle(
+                self,
+                "view-study-data",
+                "Study Data",
+                CenterView::StudyData,
+                cx,
+            ));
         let body = match self.center_view {
             CenterView::Chart => self.render_chart(cx),
             CenterView::StudyData => self.render_study_data(),
@@ -975,11 +1027,15 @@ impl BajangApp {
                     let slot_w = (geo.width / vis_len as f32).max(1.0);
                     let dx_bars = ((px_x - anchor_x) / slot_w).round() as isize;
                     if dx_bars >= 0 {
-                        this.chart.viewport.offset_from_end =
-                            this.chart.drag_start_offset.saturating_add(dx_bars as usize);
+                        this.chart.viewport.offset_from_end = this
+                            .chart
+                            .drag_start_offset
+                            .saturating_add(dx_bars as usize);
                     } else {
-                        this.chart.viewport.offset_from_end =
-                            this.chart.drag_start_offset.saturating_sub((-dx_bars) as usize);
+                        this.chart.viewport.offset_from_end = this
+                            .chart
+                            .drag_start_offset
+                            .saturating_sub((-dx_bars) as usize);
                     }
                     this.chart.viewport.clamp(total);
                     this.chart.hovered_bar_idx = None;
@@ -1002,6 +1058,45 @@ impl BajangApp {
                 }
             },
             |this, pos, cx| {
+                let key = drawings::DrawingStore::key(
+                    this.chart.active_symbol(),
+                    timeframe_label(this.chart.timeframe),
+                );
+                let tool = this
+                    .chart
+                    .drawings
+                    .by_key
+                    .get(&key)
+                    .map(|d| d.tool)
+                    .unwrap_or(DrawingTool::None);
+                if tool != DrawingTool::None {
+                    if let Some(geo) = this.chart.plot_geo.get() {
+                        let x = f32::from(pos.x);
+                        let y = f32::from(pos.y);
+                        let range = this.chart.viewport.visible_range(this.chart.bars.len());
+                        if let Some(vi) = index_from_x(x, geo.origin_x, geo.width, range.len()) {
+                            let vis = &this.chart.bars[range.clone()];
+                            let scale = chart::PriceScale::from_bars_with_levels(
+                                vis,
+                                &[],
+                                geo.origin_y,
+                                geo.height,
+                            );
+                            let point = drawings::DrawingPoint {
+                                timestamp: this.chart.bars[range.start + vi].timestamp,
+                                price: scale.y_to_price(y),
+                            };
+                            this.chart
+                                .drawings
+                                .by_key
+                                .entry(key)
+                                .or_default()
+                                .start_or_commit_click(tool, point);
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
                 this.chart.drag_anchor_x = Some(f32::from(pos.x));
                 this.chart.drag_start_offset = this.chart.viewport.offset_from_end;
                 cx.notify();
@@ -1019,6 +1114,29 @@ impl BajangApp {
                 kind.toggle(&mut this.chart.indicator_toggles);
                 cx.notify();
             },
+            |this, tool, cx| {
+                let key = drawings::DrawingStore::key(
+                    this.chart.active_symbol(),
+                    timeframe_label(this.chart.timeframe),
+                );
+                let state = this.chart.drawings.by_key.entry(key).or_default();
+                state.tool = tool;
+                state.pending = None;
+                cx.notify();
+            },
+            |this, clear, cx| {
+                let key = drawings::DrawingStore::key(
+                    this.chart.active_symbol(),
+                    timeframe_label(this.chart.timeframe),
+                );
+                let state = this.chart.drawings.by_key.entry(key).or_default();
+                if clear {
+                    state.clear_active();
+                } else {
+                    state.undo_last();
+                }
+                cx.notify();
+            },
         )
     }
 
@@ -1034,7 +1152,10 @@ impl BajangApp {
             None => "—".to_string(),
         };
         let header_cell = |text: &'static str, width: Option<Pixels>, align: Option<TextAlign>| {
-            let mut cell = div().text_sm().text_color(MUTED).font_weight(FontWeight::MEDIUM);
+            let mut cell = div()
+                .text_sm()
+                .text_color(MUTED)
+                .font_weight(FontWeight::MEDIUM);
             if let Some(width) = width {
                 cell = cell.w(width);
             } else {
@@ -1077,10 +1198,34 @@ impl BajangApp {
                 .py_2()
                 .when(index % 2 == 1, |el| el.bg(ROW_ALT))
                 .child(div().w(px(96.)).text_sm().child(row.date.clone()))
-                .child(div().flex_1().text_right().text_sm().child(price(row.ib_high)))
-                .child(div().flex_1().text_right().text_sm().child(price(row.ib_low)))
-                .child(div().flex_1().text_right().text_sm().child(price(row.post_high)))
-                .child(div().flex_1().text_right().text_sm().child(price(row.post_low)))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_right()
+                        .text_sm()
+                        .child(price(row.ib_high)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_right()
+                        .text_sm()
+                        .child(price(row.ib_low)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_right()
+                        .text_sm()
+                        .child(price(row.post_high)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_right()
+                        .text_sm()
+                        .child(price(row.post_low)),
+                )
                 .child(
                     div().w(px(120.)).child(
                         div()
@@ -1093,7 +1238,14 @@ impl BajangApp {
                             .child(label),
                     ),
                 )
-                .child(div().w(px(48.)).text_center().text_sm().text_color(MUTED).child(ext))
+                .child(
+                    div()
+                        .w(px(48.))
+                        .text_center()
+                        .text_sm()
+                        .text_color(MUTED)
+                        .child(ext),
+                )
         });
         div()
             .flex_1()
@@ -1165,64 +1317,88 @@ impl BajangApp {
     }
 
     fn render_log_form(&mut self, cx: &mut Context<Self>) -> Div {
-        let r_buttons = R_PRESETS.iter().fold(div().flex().flex_row().gap_2().flex_wrap(), |row, &r| {
-            let selected = self.selected_r == Some(r);
-            let label = format_r(r);
-            let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.selected_r = Some(r);
-                this.status = None;
-                cx.notify();
-            });
-            row.child(
-                div()
-                    .id(format!("r-preset-{}", r.to_bits()))
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
-                    .when(!selected, |el| {
-                        el.bg(ROW_ALT).border_1().border_color(BORDER).text_color(TEXT)
-                    })
-                    .child(label)
-                    .on_click(listener),
-            )
-        });
-        let adherence_buttons = [true, false].into_iter().fold(div().flex().flex_row().gap_2(), |row, followed| {
-            let selected = self.adherence == Some(followed);
-            let (label, id) = if followed {
-                ("Followed Rules", "adherence-yes")
-            } else {
-                ("Broke Rules", "adherence-no")
-            };
-            let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.adherence = Some(followed);
-                this.status = None;
-                cx.notify();
-            });
-            row.child(
-                div()
-                    .id(id)
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
-                    .when(!selected, |el| {
-                        el.bg(ROW_ALT).border_1().border_color(BORDER).text_color(TEXT)
-                    })
-                    .child(label)
-                    .on_click(listener),
-            )
-        });
+        let r_buttons =
+            R_PRESETS
+                .iter()
+                .fold(div().flex().flex_row().gap_2().flex_wrap(), |row, &r| {
+                    let selected = self.selected_r == Some(r);
+                    let label = format_r(r);
+                    let listener = cx.listener(
+                        move |this: &mut Self,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Self>| {
+                            this.selected_r = Some(r);
+                            this.status = None;
+                            cx.notify();
+                        },
+                    );
+                    row.child(
+                        div()
+                            .id(format!("r-preset-{}", r.to_bits()))
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                            .when(!selected, |el| {
+                                el.bg(ROW_ALT)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .text_color(TEXT)
+                            })
+                            .child(label)
+                            .on_click(listener),
+                    )
+                });
+        let adherence_buttons =
+            [true, false]
+                .into_iter()
+                .fold(div().flex().flex_row().gap_2(), |row, followed| {
+                    let selected = self.adherence == Some(followed);
+                    let (label, id) = if followed {
+                        ("Followed Rules", "adherence-yes")
+                    } else {
+                        ("Broke Rules", "adherence-no")
+                    };
+                    let listener = cx.listener(
+                        move |this: &mut Self,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Self>| {
+                            this.adherence = Some(followed);
+                            this.status = None;
+                            cx.notify();
+                        },
+                    );
+                    row.child(
+                        div()
+                            .id(id)
+                            .px_3()
+                            .py_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                            .when(!selected, |el| {
+                                el.bg(ROW_ALT)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .text_color(TEXT)
+                            })
+                            .child(label)
+                            .on_click(listener),
+                    )
+                });
         let storage_ready = self.storage_ready;
-        let save_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-            this.save_entry(cx);
-        });
+        let save_listener = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.save_entry(cx);
+            },
+        );
         let mut save_button = div()
             .id("save-entry")
             .px_4()
@@ -1233,7 +1409,10 @@ impl BajangApp {
             .text_color(ACCENT_DARK)
             .child("Save Entry");
         if storage_ready {
-            save_button = save_button.bg(ACCENT).cursor_pointer().on_click(save_listener);
+            save_button = save_button
+                .bg(ACCENT)
+                .cursor_pointer()
+                .on_click(save_listener);
         } else {
             save_button = save_button.bg(NEUTRAL_BG).text_color(MUTED).opacity(0.5);
         }
@@ -1289,14 +1468,23 @@ impl BajangApp {
                 .border_b_1()
                 .border_color(ROW_ALT)
                 .child(
-                    div().flex_1().flex().flex_col().gap_1().child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(entry.study_label.clone()),
-                    ).child(
-                        div().text_sm().text_color(MUTED).child(entry.created_at.clone()),
-                    ),
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(entry.study_label.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(MUTED)
+                                .child(entry.created_at.clone()),
+                        ),
                 )
                 .child(
                     div()
@@ -1369,9 +1557,7 @@ impl Render for BajangApp {
                     .flex_row()
                     .flex_1()
                     .overflow_hidden()
-                    .when(self.studies_open, |el| {
-                        el.child(self.render_study_rail(cx))
-                    })
+                    .when(self.studies_open, |el| el.child(self.render_study_rail(cx)))
                     .child(self.render_center(cx))
                     .when(self.journal_open, |el| {
                         el.child(self.render_journal_drawer(cx))

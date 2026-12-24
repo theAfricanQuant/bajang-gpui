@@ -16,6 +16,7 @@ use bajang_data::{fetch_yahoo_bars, Bar, DataError, FileBarCache, Timeframe};
 use gpui::prelude::*;
 use gpui::*;
 
+use crate::drawings::{Drawing, DrawingStore, DrawingTool};
 use crate::extra_studies::{
     ib_study_status, paint_gap_fill, paint_ib_quadrants_and_ext, paint_midnight_open,
     paint_session_pivots, paint_weekly_open, status_meta, to_ohlcv_bars, ExtraStudy,
@@ -939,6 +940,7 @@ pub struct ChartState {
     pub indicator_toggles: IndicatorToggles,
     pub indicators_open: bool,
     pub ib_bars: usize,
+    pub drawings: DrawingStore,
     stashed_live: Option<(Vec<Bar>, DataSource, Option<String>, bool)>,
 }
 
@@ -1010,6 +1012,7 @@ impl ChartState {
             indicator_toggles: IndicatorToggles::default(),
             indicators_open: false,
             ib_bars: DEFAULT_IB_BARS,
+            drawings: DrawingStore::default(),
             stashed_live: None,
         }
     }
@@ -1212,6 +1215,8 @@ pub fn render_chart_panel<V: 'static>(
     on_pointer_up: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_indicators_panel: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_indicator: impl Fn(&mut V, IndicatorKind, &mut Context<V>) + 'static + Clone,
+    on_drawing_tool: impl Fn(&mut V, DrawingTool, &mut Context<V>) + 'static + Clone,
+    on_drawing_edit: impl Fn(&mut V, bool, &mut Context<V>) + 'static + Clone,
 ) -> Div {
     let symbol = state.active_symbol();
     let tf = state.timeframe;
@@ -1244,30 +1249,58 @@ pub fn render_chart_panel<V: 'static>(
                     ext_color: accent,
                 },
                 match es {
-ExtraStudy::InsideBars => format!(
+                    ExtraStudy::InsideBars => format!(
                         "Inside Bars · {} found",
-                        extra_data.as_ref().map(|d| d.inside_bars.len()).unwrap_or(0)
+                        extra_data
+                            .as_ref()
+                            .map(|d| d.inside_bars.len())
+                            .unwrap_or(0)
                     ),
                     ExtraStudy::OutsideDay => extra_data
                         .as_ref()
                         .and_then(|d| d.outside_day)
-                        .map(|d| format!(
-                            "Outside Day · {}",
-                            if d.is_outside { "Completed" } else if d.broke_high || d.broke_low { "Single Break" } else { "Inside" }
-                        ))
+                        .map(|d| {
+                            format!(
+                                "Outside Day · {}",
+                                if d.is_outside {
+                                    "Completed"
+                                } else if d.broke_high || d.broke_low {
+                                    "Single Break"
+                                } else {
+                                    "Inside"
+                                }
+                            )
+                        })
                         .unwrap_or_else(|| "Outside Day · Inside".to_string()),
                     ExtraStudy::OpeningCandle => extra_data
                         .as_ref()
                         .and_then(|d| d.opening_candle)
-                        .map(|d| format!(
-                            "{} · {}",
-                            match d.direction { CandleDirection::Bullish => "Bullish", CandleDirection::Bearish => "Bearish", CandleDirection::Doji => "Doji" },
-                            if d.status == bajang_core::gap_fill::StudyStatus::Forming { "Forming" } else if d.continued == Some(true) { "Continued" } else if d.continued == Some(false) { "Failed" } else { "Completed" }
-                        ))
+                        .map(|d| {
+                            format!(
+                                "{} · {}",
+                                match d.direction {
+                                    CandleDirection::Bullish => "Bullish",
+                                    CandleDirection::Bearish => "Bearish",
+                                    CandleDirection::Doji => "Doji",
+                                },
+                                if d.status == bajang_core::gap_fill::StudyStatus::Forming {
+                                    "Forming"
+                                } else if d.continued == Some(true) {
+                                    "Continued"
+                                } else if d.continued == Some(false) {
+                                    "Failed"
+                                } else {
+                                    "Completed"
+                                }
+                            )
+                        })
                         .unwrap_or_else(|| "Opening Candle · Forming".to_string()),
                     ExtraStudy::MarketSessions => format!(
                         "Market Sessions · {} boxes",
-                        extra_data.as_ref().map(|d| d.session_boxes.len()).unwrap_or(0)
+                        extra_data
+                            .as_ref()
+                            .map(|d| d.session_boxes.len())
+                            .unwrap_or(0)
                     ),
                     _ => es.label().to_string(),
                 },
@@ -1405,6 +1438,52 @@ ExtraStudy::InsideBars => format!(
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     on_toggle_indicators_panel(this, cx);
                 })),
+        )
+        .child({
+            let active = state.drawings.active(symbol, timeframe_label(tf));
+            [
+                (DrawingTool::None, "Cursor"),
+                (DrawingTool::Box, "Box"),
+                (DrawingTool::Trendline, "Trend"),
+                (DrawingTool::VLine, "VLine"),
+                (DrawingTool::HLine, "HLine"),
+            ]
+            .into_iter()
+            .fold(div().flex().flex_row().gap_0p5(), |row, (tool, label)| {
+                let cb = on_drawing_tool.clone();
+                row.child(
+                    div()
+                        .id(format!("drawing-{label}"))
+                        .px_1p5()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .when(active.tool == tool, |e| {
+                            e.bg(ACCENT).text_color(ACCENT_DARK)
+                        })
+                        .when(active.tool != tool, |e| e.bg(ROW_ALT).text_color(TEXT))
+                        .child(label)
+                        .on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, tool, cx)),
+                        ),
+                )
+            })
+        })
+        .child(tool_btn("drawing-undo", "Undo").on_click(cx.listener({
+            let cb = on_drawing_edit.clone();
+            move |this, _: &ClickEvent, _, cx| cb(this, false, cx)
+        })))
+        .child(tool_btn("drawing-clear", "Clear").on_click(
+            cx.listener(move |this, _: &ClickEvent, _, cx| on_drawing_edit(this, true, cx)),
+        ))
+        .when(
+            state
+                .drawings
+                .active(symbol, timeframe_label(tf))
+                .pending
+                .is_some(),
+            |e| e.child(div().text_xs().text_color(ACCENT).child("Click 2nd point…")),
         )
         .child(
             div()
@@ -1814,6 +1893,7 @@ ExtraStudy::InsideBars => format!(
     let visible_range_for_canvas = range.clone();
     let all_bars_for_canvas: Vec<Bar> = state.bars.clone();
     let extra_canvas: Option<(ExtraStudy, ExtraStudyData)> = active_extra.zip(extra_data);
+    let drawings_for_canvas = state.drawings.active(symbol, timeframe_label(tf));
 
     let vis_ma: Option<Vec<Option<f64>>> = indicators.ma.map(|s| s[range.clone()].to_vec());
     let vis_vwap: Option<Vec<Option<f64>>> = indicators.vwap.map(|s| s[range.clone()].to_vec());
@@ -1914,6 +1994,123 @@ ExtraStudy::InsideBars => format!(
                 plot_top,
                 price_area_h,
             );
+
+            // Drawings use their timestamp anchors against the currently visible bars.
+            let anchors: Vec<(i64, f64)> = visible_bars
+                .iter()
+                .map(|b| (b.timestamp, b.close))
+                .collect();
+            let drawing_x = |ts| crate::drawings::timestamp_x(ts, &anchors, plot_left, plot_width);
+            let paint_segment =
+                |window: &mut Window, x1: f32, y1: f32, x2: f32, y2: f32, color: Rgba| {
+                    let mut path = PathBuilder::stroke(px(1.5));
+                    path.move_to(point(px(x1), px(y1)));
+                    path.line_to(point(px(x2), px(y2)));
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, color);
+                    }
+                };
+            for item in &drawings_for_canvas.items {
+                match *item {
+                    Drawing::VLine { timestamp } => {
+                        if let Some(x) = drawing_x(timestamp) {
+                            for yy in (plot_top as i32..(plot_top + price_area_h) as i32).step_by(9)
+                            {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(x), px(yy as f32)),
+                                        size(px(1.5), px(5.0)),
+                                    ),
+                                    with_alpha(ACCENT, 0.8),
+                                ));
+                            }
+                        }
+                    }
+                    Drawing::HLine { price } if price.is_finite() => {
+                        let y = scale.price_to_y(price);
+                        for xx in (plot_left as i32..(plot_left + plot_width) as i32).step_by(9) {
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(xx as f32), px(y)), size(px(5.0), px(1.5))),
+                                ACCENT,
+                            ));
+                        }
+                        crate::extra_studies::paint_axis_tag(
+                            window,
+                            cx,
+                            plot_left + plot_width,
+                            y,
+                            PRICE_AXIS_WIDTH,
+                            format_price(price).into(),
+                            ACCENT,
+                            ACCENT_DARK,
+                            TEXT,
+                        );
+                    }
+                    Drawing::Trendline { p1, p2 } | Drawing::Box { p1, p2 } => {
+                        if let (Some(x1), Some(x2)) =
+                            (drawing_x(p1.timestamp), drawing_x(p2.timestamp))
+                        {
+                            let y1 = scale.price_to_y(p1.price);
+                            let y2 = scale.price_to_y(p2.price);
+                            if matches!(item, Drawing::Box { .. }) {
+                                let left = x1.min(x2);
+                                let top = y1.min(y2);
+                                let w = (x2 - x1).abs().max(1.0);
+                                let h = (y2 - y1).abs().max(1.0);
+                                window.paint_quad(fill(
+                                    Bounds::new(point(px(left), px(top)), size(px(w), px(h))),
+                                    with_alpha(ACCENT, 0.10),
+                                ));
+                                paint_segment(window, left, top, left + w, top, ACCENT);
+                                paint_segment(window, left, top + h, left + w, top + h, ACCENT);
+                                paint_segment(window, left, top, left, top + h, ACCENT);
+                                paint_segment(window, left + w, top, left + w, top + h, ACCENT);
+                            } else {
+                                paint_segment(window, x1, y1, x2, y2, ACCENT);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(p1) = drawings_for_canvas.pending {
+                if matches!(
+                    drawings_for_canvas.tool,
+                    DrawingTool::Box | DrawingTool::Trendline
+                ) {
+                    if let (Some(x1), Some(vi), Some(cursor_y)) =
+                        (drawing_x(p1.timestamp), hovered_vis_idx, hover_y)
+                    {
+                        if let Some(bar) = visible_bars.get(vi) {
+                            let x2 = drawing_x(bar.timestamp).unwrap_or(x1);
+                            let y1 = scale.price_to_y(p1.price);
+                            if drawings_for_canvas.tool == DrawingTool::Trendline {
+                                paint_segment(
+                                    window,
+                                    x1,
+                                    y1,
+                                    x2,
+                                    cursor_y,
+                                    with_alpha(ACCENT, 0.65),
+                                );
+                            } else {
+                                let left = x1.min(x2);
+                                let top = y1.min(cursor_y);
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(left), px(top)),
+                                        size(
+                                            px((x2 - x1).abs().max(1.0)),
+                                            px((cursor_y - y1).abs().max(1.0)),
+                                        ),
+                                    ),
+                                    with_alpha(ACCENT, 0.08),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
 
             // Horizontal grid lines + right-side price axis labels
             let tick_count = 5usize;
@@ -2280,7 +2477,14 @@ ExtraStudy::InsideBars => format!(
                     }
                     ExtraStudy::MarketSessions => {
                         use bajang_core::sessions::MarketSession;
-                        let boxes: Vec<_> = data.session_boxes.iter().filter(|b| b.start_idx < visible_range_for_canvas.end && b.end_idx >= visible_range_for_canvas.start).collect();
+                        let boxes: Vec<_> = data
+                            .session_boxes
+                            .iter()
+                            .filter(|b| {
+                                b.start_idx < visible_range_for_canvas.end
+                                    && b.end_idx >= visible_range_for_canvas.start
+                            })
+                            .collect();
                         for b in &boxes {
                             let (label, color) = match b.session {
                                 MarketSession::Asian => ("Asian", c(0xa78bfa)),
@@ -2288,30 +2492,83 @@ ExtraStudy::InsideBars => format!(
                                 MarketSession::NewYork => ("NY", c(0xfbbf24)),
                             };
                             let first = b.start_idx.max(visible_range_for_canvas.start);
-                            let last = b.end_idx.min(visible_range_for_canvas.end.saturating_sub(1));
-                            let x0 = plot_left + (first - visible_range_for_canvas.start) as f32 * slot_w;
-                            let x1 = plot_left + (last - visible_range_for_canvas.start + 1) as f32 * slot_w;
+                            let last = b
+                                .end_idx
+                                .min(visible_range_for_canvas.end.saturating_sub(1));
+                            let x0 = plot_left
+                                + (first - visible_range_for_canvas.start) as f32 * slot_w;
+                            let x1 = plot_left
+                                + (last - visible_range_for_canvas.start + 1) as f32 * slot_w;
                             let ya = scale.price_to_y(b.high);
                             let yb = scale.price_to_y(b.low);
                             let top = ya.min(yb).max(plot_top);
                             let bottom = ya.max(yb).min(plot_bottom);
                             if bottom > top {
-                                window.paint_quad(fill(Bounds::new(point(px(x0), px(top)), size(px((x1-x0).max(1.0)), px(bottom-top))), with_alpha(color, 0.10)));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(x0), px(top)),
+                                        size(px((x1 - x0).max(1.0)), px(bottom - top)),
+                                    ),
+                                    with_alpha(color, 0.10),
+                                ));
                                 for y in [ya, yb] {
                                     if y >= plot_top && y <= plot_bottom {
-                                        window.paint_quad(fill(Bounds::new(point(px(x0), px(y)), size(px((x1-x0).max(1.0)), px(1.0))), with_alpha(color, 0.65)));
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(px(x0), px(y)),
+                                                size(px((x1 - x0).max(1.0)), px(1.0)),
+                                            ),
+                                            with_alpha(color, 0.65),
+                                        ));
                                     }
                                 }
                             }
-                            let latest = !boxes.iter().any(|other| other.session == b.session && other.end_idx > b.end_idx);
+                            let latest = !boxes.iter().any(|other| {
+                                other.session == b.session && other.end_idx > b.end_idx
+                            });
                             if latest {
                                 let tag_x = x0 + 3.0;
-                                window.paint_quad(fill(Bounds::new(point(px(tag_x), px((top + 2.0).max(plot_top))), size(px(38.0), px(14.0))), with_alpha(color, 0.85)));
-                                let run = TextRun { len: label.len(), font: font("sans-serif"), color: TEXT.into(), background_color: None, underline: None, strikethrough: None };
-                                let line = window.text_system().shape_line(label.into(), px(9.0), &[run], None);
-                                let _ = line.paint(point(px(tag_x + 3.0), px((top + 4.0).max(plot_top))), px(10.0), TextAlign::Left, None, window, cx);
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(tag_x), px((top + 2.0).max(plot_top))),
+                                        size(px(38.0), px(14.0)),
+                                    ),
+                                    with_alpha(color, 0.85),
+                                ));
+                                let run = TextRun {
+                                    len: label.len(),
+                                    font: font("sans-serif"),
+                                    color: TEXT.into(),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                };
+                                let line = window.text_system().shape_line(
+                                    label.into(),
+                                    px(9.0),
+                                    &[run],
+                                    None,
+                                );
+                                let _ = line.paint(
+                                    point(px(tag_x + 3.0), px((top + 4.0).max(plot_top))),
+                                    px(10.0),
+                                    TextAlign::Left,
+                                    None,
+                                    window,
+                                    cx,
+                                );
                                 for (suffix, price) in [("H", b.high), ("L", b.low)] {
-                                    crate::extra_studies::paint_axis_tag(window, cx, plot_left + plot_width, scale.price_to_y(price), PRICE_AXIS_WIDTH, format!("{} {}", suffix, format_price(price)).into(), ROW_ALT, color, TEXT);
+                                    crate::extra_studies::paint_axis_tag(
+                                        window,
+                                        cx,
+                                        plot_left + plot_width,
+                                        scale.price_to_y(price),
+                                        PRICE_AXIS_WIDTH,
+                                        format!("{} {}", suffix, format_price(price)).into(),
+                                        ROW_ALT,
+                                        color,
+                                        TEXT,
+                                    );
                                 }
                             }
                         }
