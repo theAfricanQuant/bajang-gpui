@@ -85,7 +85,7 @@ impl DrawingState {
 
 pub fn tick_size_and_unit(symbol: &str) -> (f64, &'static str) {
     let s = symbol.to_ascii_uppercase();
-    if s.contains("GC") {
+    if s.starts_with("GC=") {
         (0.10, "ticks")
     } else if s.ends_with("=X") && s.contains("JPY") {
         (0.01, "pips")
@@ -105,7 +105,7 @@ pub fn measure_summary(
     let delta = p2.price - p1.price;
     let (tick, unit) = tick_size_and_unit(symbol);
     let count = delta / tick;
-    let pct = if p1.price == 0.0 {
+    let pct = if !p1.price.is_finite() || p1.price == 0.0 {
         0.0
     } else {
         delta / p1.price * 100.0
@@ -248,5 +248,7 @@ mod tests {
         assert!(measure_summary("SPY", p(100.), p(101.), 3).contains("+1.00"));
         assert!(measure_summary("SPY", p(100.), p(99.), -3).contains("-1.00"));
         assert!(measure_summary("SPY", p(0.), p(1.), 3).contains("+0.00%"));
+        assert!(measure_summary("SPY", p(f64::NAN), p(1.), 3).contains("+0.00%"));
+        assert_eq!(tick_size_and_unit("GCO"), (0.01, "ticks"));
     }
 }

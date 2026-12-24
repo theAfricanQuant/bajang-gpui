@@ -18,7 +18,8 @@ use bajang_core::validation::{
 };
 use bajang_data::Timeframe;
 use chart::{
-    fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState, IndicatorAction,
+    fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState,
+    IndicatorAction, TemplateAction,
 };
 use drawings::DrawingTool;
 use extra_studies::ExtraStudy;
@@ -257,6 +258,7 @@ impl BajangApp {
         chart.indicators = saved_chart.indicators;
         chart.show_volume = saved_chart.show_volume;
         chart.show_session_demarcators = saved_chart.show_session_demarcators;
+        chart.templates = saved_chart.templates;
         if chart_notice.is_some() {
             chart.status_message = chart_notice;
         }
@@ -295,6 +297,7 @@ impl BajangApp {
             indicators: self.chart.indicators.clone(),
             show_volume: self.chart.show_volume,
             show_session_demarcators: self.chart.show_session_demarcators,
+            templates: self.chart.templates.clone(),
         };
         if let Err(err) = persist::save_if_ready(path, &state, self.chart_storage_ready) {
             self.chart.status_message = Some(format!("Chart state save failed: {err}"));
@@ -1252,6 +1255,42 @@ impl BajangApp {
             },
             |this, cx| {
                 this.chart.show_session_demarcators = !this.chart.show_session_demarcators;
+                this.save_chart_state();
+                cx.notify();
+            },
+            |this, action, cx| {
+                match action {
+                    TemplateAction::Save => {
+                        let mut n = 1;
+                        while this
+                            .chart
+                            .templates
+                            .iter()
+                            .any(|t| t.name == format!("Setup {n}"))
+                        {
+                            n += 1;
+                        }
+                        this.chart.templates.push(persist::ChartTemplate {
+                            name: format!("Setup {n}"),
+                            indicators: this.chart.indicators.items.clone(),
+                            show_volume: this.chart.show_volume,
+                            show_session_demarcators: this.chart.show_session_demarcators,
+                            ib_bars: this.chart.ib_bars,
+                        });
+                    }
+                    TemplateAction::Apply(index) => {
+                        if let Some(template) = this.chart.templates.get(index).cloned() {
+                            this.chart.ib_bars = template.apply_to(&mut this.chart.indicators);
+                            this.chart.show_volume = template.show_volume;
+                            this.chart.show_session_demarcators = template.show_session_demarcators;
+                        }
+                    }
+                    TemplateAction::Delete(index) => {
+                        if index < this.chart.templates.len() {
+                            this.chart.templates.remove(index);
+                        }
+                    }
+                }
                 this.save_chart_state();
                 cx.notify();
             },

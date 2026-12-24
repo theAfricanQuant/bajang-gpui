@@ -28,6 +28,7 @@ use crate::overlays::{
     study_style, visible_overlay_levels, with_alpha, OverlayComputation, OverlayToggles,
     StudyOverlayStyle, DEFAULT_IB_BARS,
 };
+use crate::persist::ChartTemplate;
 use crate::theme::{
     c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, ROW_ALT, TEXT,
     UP_BG, UP_FG, WARN_BG, WARN_FG,
@@ -686,6 +687,13 @@ pub struct PlotGeometry {
     pub height: f32,
 }
 
+#[derive(Clone, Copy)]
+pub enum TemplateAction {
+    Save,
+    Apply(usize),
+    Delete(usize),
+}
+
 pub struct ChartState {
     pub show_volume: bool,
     pub show_session_demarcators: bool,
@@ -708,6 +716,7 @@ pub struct ChartState {
     pub indicators: IndicatorListState,
     pub indicators_open: bool,
     pub ib_bars: usize,
+    pub templates: Vec<ChartTemplate>,
     pub drawings: DrawingStore,
     stashed_live: Option<(Vec<Bar>, DataSource, Option<String>, bool)>,
 }
@@ -783,6 +792,7 @@ impl ChartState {
             indicators: IndicatorListState::default(),
             indicators_open: false,
             ib_bars: DEFAULT_IB_BARS,
+            templates: Vec::new(),
             drawings: DrawingStore::default(),
             stashed_live: None,
         }
@@ -915,6 +925,7 @@ pub fn render_chart_panel<V: 'static>(
     on_drawing_edit: impl Fn(&mut V, bool, &mut Context<V>) + 'static + Clone,
     on_toggle_volume: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_sessions: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_template_action: impl Fn(&mut V, TemplateAction, &mut Context<V>) + 'static + Clone,
 ) -> Div {
     let symbol = state.active_symbol();
     let tf = state.timeframe;
@@ -1414,6 +1425,63 @@ pub fn render_chart_panel<V: 'static>(
                 IndicatorAction::Clear,
                 "indicator-clear-all",
             ));
+        }
+        let save_cb = on_template_action.clone();
+        row = row.child(
+            div()
+                .id("template-save")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .text_color(ACCENT)
+                .child("+ Save")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    save_cb(this, TemplateAction::Save, cx)
+                })),
+        );
+        for (index, template) in state.templates.iter().enumerate() {
+            let apply_cb = on_template_action.clone();
+            let delete_cb = on_template_action.clone();
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .id(format!("template-apply-{index}"))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(TEXT)
+                            .child(template.name.clone())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                apply_cb(this, TemplateAction::Apply(index), cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(format!("template-delete-{index}"))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(MUTED)
+                            .child("×")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                delete_cb(this, TemplateAction::Delete(index), cx)
+                            })),
+                    ),
+            );
         }
         row
     });
