@@ -351,9 +351,26 @@ pub fn render_body(
             .gap_1()
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(TEXT)
+                    .text_color(if title == "Green IB" {
+                        rgb(0x4ade80)
+                    } else {
+                        rgb(0xf87171)
+                    })
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .rounded_full()
+                            .bg(if title == "Green IB" {
+                                rgb(0x4ade80)
+                            } else {
+                                rgb(0xf87171)
+                            }),
+                    )
                     .child(title.to_string()),
             )
             .child(bar)
@@ -395,37 +412,56 @@ pub fn render_body(
             .fold(
                 div().flex().flex_col().gap_1().child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(TEXT)
+                        .text_color(if label == "Green IB" {
+                            rgb(0x4ade80)
+                        } else {
+                            rgb(0xf87171)
+                        })
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(if label == "Green IB" {
+                                    rgb(0x4ade80)
+                                } else {
+                                    rgb(0xf87171)
+                                }),
+                        )
                         .child(label.to_string()),
                 ),
                 |el, (name, count)| {
                     el.child(
                         div()
                             .flex()
-                            .justify_between()
+                            .items_center()
                             .text_xs()
                             .text_color(MUTED)
-                            .child(format!(
-                                "{name}       {count}       {}",
-                                pct_str(count, c.total)
-                            )),
+                            .child(div().flex_1().child(name))
+                            .child(div().w(px(64.)).text_right().child(count.to_string()))
+                            .child(div().w(px(48.)).text_right().child(pct_str(count, c.total))),
                     )
                 },
             )
             .child(
                 div()
                     .flex()
-                    .justify_between()
+                    .items_center()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(TEXT)
-                    .child(format!(
-                        "Total       {}       {}",
-                        c.total,
-                        pct_str(c.total, c.total)
-                    )),
+                    .child(div().flex_1().child("Total"))
+                    .child(div().w(px(64.)).text_right().child(c.total.to_string()))
+                    .child(
+                        div()
+                            .w(px(48.))
+                            .text_right()
+                            .child(pct_str(c.total, c.total)),
+                    ),
             )
     };
     let color_panel = div()
@@ -475,6 +511,9 @@ pub fn render_body(
                 .border_color(BORDER)
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(TEXT)
@@ -483,11 +522,13 @@ pub fn render_body(
                 .child(
                     div()
                         .flex()
-                        .justify_between()
+                        .items_center()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(MUTED)
-                        .child("Category                         Frequency       %"),
+                        .child(div().flex_1().child("Category"))
+                        .child(div().w(px(64.)).text_right().child("Frequency"))
+                        .child(div().w(px(48.)).text_right().child("%")),
                 )
                 .child(frequency_group("Green IB", by_color.green))
                 .child(frequency_group("Red IB", by_color.red))

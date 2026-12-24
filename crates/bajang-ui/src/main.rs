@@ -1,8 +1,9 @@
-#![recursion_limit = "512"]
+#![recursion_limit = "2048"]
 mod chart;
 mod drawings;
 mod extra_studies;
 mod indicator_ui;
+mod nav_rail;
 mod overlays;
 mod persist;
 mod stats_view;
@@ -137,11 +138,7 @@ fn utc_now_rfc3339() -> String {
 
 // ------------------------------------------------------------------- app ---
 
-#[derive(Clone, Copy, PartialEq)]
-enum CenterView {
-    Chart,
-    Stats,
-}
+use nav_rail::AppView;
 
 #[derive(Clone)]
 enum Status {
@@ -171,7 +168,7 @@ impl Render for SimpleTooltip {
 struct BajangApp {
     defs: Vec<StudyDef>,
     active_study: usize,
-    center_view: CenterView,
+    center_view: AppView,
     studies_open: bool,
     journal_open: bool,
     entries: Vec<JournalEntry>,
@@ -270,7 +267,7 @@ impl BajangApp {
         let mut app = Self {
             defs,
             active_study: default_study,
-            center_view: CenterView::Chart,
+            center_view: AppView::Chart,
             studies_open: true,
             journal_open: true,
             entries,
@@ -445,6 +442,8 @@ impl BajangApp {
                 .font_weight(FontWeight::MEDIUM)
                 .bg(DOWN_BG)
                 .text_color(DOWN_FG)
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .child("Storage error")
         } else {
             div()
@@ -455,6 +454,8 @@ impl BajangApp {
                 .font_weight(FontWeight::MEDIUM)
                 .bg(NEUTRAL_BG)
                 .text_color(NEUTRAL_FG)
+                .flex_shrink_0()
+                .whitespace_nowrap()
                 .child(format!("{} saved", self.entries.len()))
         };
         div()
@@ -482,7 +483,7 @@ impl BajangApp {
                         div()
                             .text_xl()
                             .font_weight(FontWeight::BOLD)
-                            .child("Bajang"),
+                            .child("Bàjāng"),
                     ),
             )
             .child(
@@ -872,7 +873,7 @@ impl BajangApp {
         let toggle = |app: &mut Self,
                       id: &'static str,
                       label: &'static str,
-                      view: CenterView,
+                      view: AppView,
                       cx: &mut Context<Self>| {
             let active = app.center_view == view;
             let listener = cx.listener(
@@ -904,17 +905,12 @@ impl BajangApp {
             .bg(CARD)
             .border_1()
             .border_color(BORDER)
-            .child(toggle(self, "view-chart", "Chart", CenterView::Chart, cx))
-            .child(toggle(
-                self,
-                "view-study-data",
-                "Stats",
-                CenterView::Stats,
-                cx,
-            ));
+            .child(toggle(self, "view-chart", "Chart", AppView::Chart, cx))
+            .child(toggle(self, "view-study-data", "Stats", AppView::Stats, cx));
         let body = match self.center_view {
-            CenterView::Chart => self.render_chart(cx),
-            CenterView::Stats => self.render_stats_view(cx),
+            AppView::Home => self.render_home(cx),
+            AppView::Chart => self.render_chart(cx),
+            AppView::Stats => self.render_stats_view(cx),
         };
         div()
             .flex_1()
@@ -923,8 +919,209 @@ impl BajangApp {
             .gap_3()
             .p_4()
             .overflow_hidden()
-            .child(toggle_bar)
+            .when(self.center_view != AppView::Home, |el| el.child(toggle_bar))
             .child(body)
+    }
+
+    fn render_home(&mut self, cx: &mut Context<Self>) -> Div {
+        let assets = FORTRESS_ASSETS;
+        let cards = assets.iter().enumerate().fold(
+            div().flex().flex_wrap().gap_3(),
+            |grid, (idx, asset)| {
+                let select = cx.listener(
+                    move |this: &mut Self,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Self>| {
+                        if nav_rail::safe_asset(idx).is_none() {
+                            return;
+                        }
+                        this.stats_state.asset_idx = idx;
+                        this.chart.symbol_index = idx;
+                        this.chart.raw_m5 = None;
+                        this.chart.viewport.reset();
+                        this.stats_state.ensure_loaded();
+                        this.center_view = AppView::Stats;
+                        this.trigger_chart_fetch(false, cx);
+                        cx.notify();
+                    },
+                );
+                let chart_select = cx.listener(
+                    move |this: &mut Self,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Self>| {
+                        cx.stop_propagation();
+                        if nav_rail::safe_asset(idx).is_none() {
+                            return;
+                        }
+                        this.chart.symbol_index = idx;
+                        this.chart.raw_m5 = None;
+                        this.stats_state.asset_idx = idx;
+                        this.chart.viewport.reset();
+                        this.center_view = AppView::Chart;
+                        this.trigger_chart_fetch(false, cx);
+                        cx.notify();
+                    },
+                );
+                grid.child(
+                    div()
+                        .id(format!("home-market-{}", asset.symbol))
+                        .w(px(160.))
+                        .p_3()
+                        .rounded_lg()
+                        .cursor_pointer()
+                        .bg(CARD)
+                        .border_1()
+                        .border_color(BORDER)
+                        .tooltip(move |_window, cx| {
+                            cx.new(|_| SimpleTooltip("Open Fortress IB stats")).into()
+                        })
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .child(asset.symbol),
+                        )
+                        .child(div().mt_1().text_xs().text_color(MUTED).child(asset.label))
+                        .child(
+                            div()
+                                .mt_3()
+                                .text_xs()
+                                .text_color(ACCENT)
+                                .child("Open stats →"),
+                        )
+                        .child(
+                            div()
+                                .id(format!("home-chart-{}", asset.symbol))
+                                .mt_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(ROW_ALT)
+                                .text_xs()
+                                .text_color(TEXT)
+                                .child("Chart")
+                                .on_click(chart_select),
+                        )
+                        .on_click(select),
+                )
+            },
+        );
+        let heading = div()
+            .text_xl()
+            .font_weight(FontWeight::BOLD)
+            .child("Bàjāng · Fortress M5 Terminal")
+            .child(div().mt_1().text_sm().text_color(MUTED).child(format!(
+                "{} Fortress markets · local Parquet · rule: by close",
+                nav_rail::market_count()
+            )));
+        let session = div()
+            .px_3()
+            .py_2()
+            .rounded_full()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .text_sm()
+            .child(format!(
+                "{} IB{} ({}m)",
+                self.stats_state.session.label(),
+                self.chart.ib_bars,
+                self.chart.ib_bars * 5
+            ));
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(heading)
+                    .child(session),
+            )
+            .child(cards)
+    }
+
+    fn render_nav_rail(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut rail = div()
+            .w(px(48.))
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_2()
+            .py_2()
+            .bg(CARD)
+            .border_r_1()
+            .border_color(BORDER);
+        for (view, glyph, label, id) in [
+            (AppView::Home, "H", "Home · Daily Briefing", "nav-home"),
+            (AppView::Chart, "C", "Chart · GPU candlesticks", "nav-chart"),
+            (AppView::Stats, "S", "Stats · IB reports", "nav-stats"),
+        ] {
+            let active = self.center_view == view;
+            let listener = cx.listener(
+                move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.center_view = view;
+                    this.status = None;
+                    cx.notify();
+                },
+            );
+            rail = rail.child(
+                div()
+                    .id(id)
+                    .size(px(34.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if active { ACCENT } else { ROW_ALT })
+                    .text_color(if active { c(0xffffff) } else { TEXT })
+                    .tooltip(move |_w, cx| cx.new(|_| SimpleTooltip(label)).into())
+                    .child(glyph)
+                    .on_click(listener),
+            );
+        }
+        rail = rail.child(div().flex_1());
+        for (label, id, tip, is_open) in [
+            ("J", "nav-journal", "Practice Journal", self.journal_open),
+            ("L", "nav-studies", "Studies rail", self.studies_open),
+        ] {
+            let journal = id == "nav-journal";
+            let listener = cx.listener(
+                move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    if journal {
+                        this.journal_open = !this.journal_open;
+                    } else {
+                        this.studies_open = !this.studies_open;
+                    }
+                    cx.notify();
+                },
+            );
+            rail = rail.child(
+                div()
+                    .id(id)
+                    .size(px(34.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .bg(if is_open { ACCENT } else { ROW_ALT })
+                    .text_color(if is_open { c(0xffffff) } else { TEXT })
+                    .tooltip(move |_w, cx| cx.new(|_| SimpleTooltip(tip)).into())
+                    .child(label)
+                    .on_click(listener),
+            );
+        }
+        rail
     }
 
     fn render_stats_view(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1040,23 +1237,60 @@ impl BajangApp {
             .into_iter()
             .fold(div().flex().flex_row().gap_1(), |row, session| {
                 let selected = self.stats_state.session == session;
-                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                    this.stats_state.session = session;
-                    cx.notify();
-                });
-                row.child(div().id(format!("stats-session-{}", session.label())).px_2().py_1().rounded_md().cursor_pointer().text_xs().bg(if selected { ACCENT } else { ROW_ALT }).text_color(if selected { ACCENT_DARK } else { TEXT }).child(session.label()).on_click(listener))
+                let listener = cx.listener(
+                    move |this: &mut Self,
+                          _: &ClickEvent,
+                          _: &mut Window,
+                          cx: &mut Context<Self>| {
+                        this.stats_state.session = session;
+                        cx.notify();
+                    },
+                );
+                row.child(
+                    div()
+                        .id(format!("stats-session-{}", session.label()))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .text_xs()
+                        .bg(if selected { ACCENT } else { ROW_ALT })
+                        .text_color(if selected { ACCENT_DARK } else { TEXT })
+                        .child(session.label())
+                        .on_click(listener),
+                )
             });
-        let ib_presets = [("15m", 3usize), ("30m", 6usize), ("45m", 9usize), ("60m", 12usize), ("90m", 18usize)]
-            .into_iter()
-            .fold(div().flex().flex_row().gap_1(), |row, (label, value)| {
-                let selected = self.chart.ib_bars == value;
-                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+        let ib_presets = [
+            ("15m", 3usize),
+            ("30m", 6usize),
+            ("45m", 9usize),
+            ("60m", 12usize),
+            ("90m", 18usize),
+        ]
+        .into_iter()
+        .fold(div().flex().flex_row().gap_1(), |row, (label, value)| {
+            let selected = self.chart.ib_bars == value;
+            let listener = cx.listener(
+                move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                     this.chart.ib_bars = value;
                     this.save_chart_state();
                     cx.notify();
-                });
-                row.child(div().id(format!("stats-ib-{value}")).px_2().py_1().rounded_md().cursor_pointer().text_xs().bg(if selected { ACCENT } else { ROW_ALT }).text_color(if selected { ACCENT_DARK } else { TEXT }).child(label).on_click(listener))
-            });
+                },
+            );
+            row.child(
+                div()
+                    .id(format!("stats-ib-{value}"))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if selected { ACCENT } else { ROW_ALT })
+                    .text_color(if selected { ACCENT_DARK } else { TEXT })
+                    .child(label)
+                    .on_click(listener),
+            )
+        });
         controls = controls.child(asset_row).child(
             div()
                 .flex()
@@ -1547,7 +1781,7 @@ impl BajangApp {
         );
         let mut save_button = div()
             .id("save-entry")
-            .px_4()
+            .px_3()
             .py_2()
             .rounded_md()
             .text_sm()
@@ -1703,6 +1937,7 @@ impl Render for BajangApp {
                     .flex_row()
                     .flex_1()
                     .overflow_hidden()
+                    .child(self.render_nav_rail(cx))
                     .when(self.studies_open, |el| el.child(self.render_study_rail(cx)))
                     .child(self.render_center(cx))
                     .when(self.journal_open, |el| {
@@ -1720,7 +1955,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(720.0), px(500.0))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from(bajang_core::app_name())),
+                    title: Some(SharedString::from("Bàjāng")),
                     appears_transparent: false,
                     traffic_light_position: None,
                 }),
