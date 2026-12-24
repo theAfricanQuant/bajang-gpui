@@ -7,6 +7,7 @@ use bajang_core::gap_fill::{compute_latest_gap_fill, GapFillStudy, StudyStatus};
 use bajang_core::indicators::OhlcvBar;
 use bajang_core::levels::{latest_midnight_open_et, latest_weekly_open, prior_day_pivots};
 use bajang_core::patterns::{inside_bar_indices, latest_opening_candle_continuation, latest_outside_day, OpeningCandleContinuation, OutsideDayResult};
+use bajang_core::sessions::{compute_session_boxes, SessionBox};
 use bajang_core::studies::Outcome;
 use bajang_data::Bar;
 use gpui::*;
@@ -70,10 +71,11 @@ pub enum ExtraStudy {
     InsideBars,
     OutsideDay,
     OpeningCandle,
+    MarketSessions,
 }
 
 impl ExtraStudy {
-    pub const ALL: [ExtraStudy; 7] = [
+    pub const ALL: [ExtraStudy; 8] = [
         ExtraStudy::GapFill,
         ExtraStudy::MidnightOpen,
         ExtraStudy::WeeklyOpen,
@@ -81,6 +83,7 @@ impl ExtraStudy {
         ExtraStudy::InsideBars,
         ExtraStudy::OutsideDay,
         ExtraStudy::OpeningCandle,
+        ExtraStudy::MarketSessions,
     ];
 
     pub fn label(self) -> &'static str {
@@ -92,6 +95,7 @@ impl ExtraStudy {
             ExtraStudy::InsideBars => "Inside Bars",
             ExtraStudy::OutsideDay => "Outside Day",
             ExtraStudy::OpeningCandle => "Opening Candle",
+            ExtraStudy::MarketSessions => "Market Sessions",
         }
     }
 
@@ -104,6 +108,7 @@ impl ExtraStudy {
             ExtraStudy::InsideBars => "Contained candle ranges",
             ExtraStudy::OutsideDay => "Prior-day range breaks",
             ExtraStudy::OpeningCandle => "Opening range continuation",
+            ExtraStudy::MarketSessions => "Asian / London / NY ranges",
         }
     }
 
@@ -116,6 +121,7 @@ impl ExtraStudy {
             ExtraStudy::InsideBars => "inside-bars",
             ExtraStudy::OutsideDay => "outside-day",
             ExtraStudy::OpeningCandle => "opening-candle",
+            ExtraStudy::MarketSessions => "market-sessions",
         }
     }
 
@@ -128,6 +134,7 @@ impl ExtraStudy {
             ExtraStudy::InsideBars => c(0xfbbf24),
             ExtraStudy::OutsideDay => c(0x38bdf8),
             ExtraStudy::OpeningCandle => c(0x34d399),
+            ExtraStudy::MarketSessions => c(0xa78bfa),
         }
     }
 }
@@ -145,6 +152,7 @@ pub struct ExtraStudyData {
     pub inside_bars: Vec<usize>,
     pub outside_day: Option<OutsideDayResult>,
     pub opening_candle: Option<OpeningCandleContinuation>,
+    pub session_boxes: Vec<SessionBox>,
 }
 
 impl ExtraStudyData {
@@ -161,6 +169,7 @@ impl ExtraStudyData {
             inside_bars: inside_bar_indices(&ohlcv),
             outside_day: latest_outside_day(&ohlcv),
             opening_candle: latest_opening_candle_continuation(&ohlcv, ib_bars),
+            session_boxes: compute_session_boxes(&ohlcv),
         }
     }
 
@@ -184,6 +193,7 @@ impl ExtraStudyData {
             ExtraStudy::InsideBars => Some(Vec::new()),
             ExtraStudy::OutsideDay => self.outside_day.map(|d| vec![d.prior_high, d.prior_low, d.high, d.low]),
             ExtraStudy::OpeningCandle => self.opening_candle.map(|d| vec![d.high, d.low, d.open, d.close]),
+            ExtraStudy::MarketSessions => Some(self.session_boxes.iter().flat_map(|b| [b.high, b.low]).collect()),
         }
         .unwrap_or_default()
     }
@@ -701,6 +711,22 @@ mod tests {
         assert!(ExtraStudyData::compute(&[]).opening_candle.is_none());
         let one = [Bar { timestamp: 0, open: 1.0, high: 2.0, low: 0.0, close: 1.0, volume: 0.0 }];
         assert_eq!(ExtraStudyData::compute(&one).opening_candle.map(|o| o.status), Some(StudyStatus::Forming));
+    }
+
+    #[::core::prelude::v1::test]
+    fn market_sessions_wrapper_handles_empty_and_multiple_sessions() {
+        assert!(ExtraStudyData::compute(&[]).session_boxes.is_empty());
+        let bars = vec![
+            bar(0, 60 * 60, 10.0, 12.0, 9.0, 11.0),
+            bar(0, 8 * 60 * 60, 11.0, 14.0, 10.0, 13.0),
+            bar(0, 15 * 60 * 60, 13.0, 16.0, 12.0, 15.0),
+        ];
+        let data = ExtraStudyData::compute(&bars);
+        assert_eq!(data.session_boxes.len(), 3);
+        assert_eq!(data.session_boxes[0].session, bajang_core::sessions::MarketSession::Asian);
+        assert_eq!(data.session_boxes[1].session, bajang_core::sessions::MarketSession::London);
+        assert_eq!(data.session_boxes[2].session, bajang_core::sessions::MarketSession::NewYork);
+        assert_eq!(data.levels(ExtraStudy::MarketSessions).len(), 6);
     }
 
     #[::core::prelude::v1::test]

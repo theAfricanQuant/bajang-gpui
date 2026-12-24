@@ -1045,6 +1045,7 @@ pub fn render_chart_panel<V: 'static>(
                     ExtraStudy::InsideBars => format!("Inside Bars · {} found", extra_data.as_ref().map(|d| d.inside_bars.len()).unwrap_or(0)),
                     ExtraStudy::OutsideDay => extra_data.as_ref().and_then(|d| d.outside_day).map(|d| format!("Outside Day · {}", if d.is_outside { "Completed" } else if d.broke_high || d.broke_low { "Single Break" } else { "Inside" })).unwrap_or_else(|| "Outside Day · Inside".to_string()),
                     ExtraStudy::OpeningCandle => extra_data.as_ref().and_then(|d| d.opening_candle).map(|d| format!("{} · {}", match d.direction { CandleDirection::Bullish => "Bullish", CandleDirection::Bearish => "Bearish", CandleDirection::Doji => "Doji" }, if d.status == bajang_core::gap_fill::StudyStatus::Forming { "Forming" } else if d.continued == Some(true) { "Continued" } else if d.continued == Some(false) { "Failed" } else { "Completed" })).unwrap_or_else(|| "Opening Candle · Forming".to_string()),
+                    ExtraStudy::MarketSessions => format!("Market Sessions · {} boxes", extra_data.as_ref().map(|d| d.session_boxes.len()).unwrap_or(0)),
                     _ => es.label().to_string(),
                 },
             )
@@ -1838,6 +1839,44 @@ pub fn render_chart_panel<V: 'static>(
                                 }
                             }
                             for price in [d.open, d.close] { let y = scale.price_to_y(price); window.paint_quad(fill(Bounds::new(point(px(plot_left), px(y)), size(px(plot_width), px(1.0))), color)); }
+                        }
+                    }
+                    ExtraStudy::MarketSessions => {
+                        use bajang_core::sessions::MarketSession;
+                        let boxes: Vec<_> = data.session_boxes.iter().filter(|b| b.start_idx < visible_range_for_canvas.end && b.end_idx >= visible_range_for_canvas.start).collect();
+                        for b in &boxes {
+                            let (label, color) = match b.session {
+                                MarketSession::Asian => ("Asian", c(0xa78bfa)),
+                                MarketSession::London => ("London", c(0x60a5fa)),
+                                MarketSession::NewYork => ("NY", c(0xfbbf24)),
+                            };
+                            let first = b.start_idx.max(visible_range_for_canvas.start);
+                            let last = b.end_idx.min(visible_range_for_canvas.end.saturating_sub(1));
+                            let x0 = plot_left + (first - visible_range_for_canvas.start) as f32 * slot_w;
+                            let x1 = plot_left + (last - visible_range_for_canvas.start + 1) as f32 * slot_w;
+                            let ya = scale.price_to_y(b.high);
+                            let yb = scale.price_to_y(b.low);
+                            let top = ya.min(yb).max(plot_top);
+                            let bottom = ya.max(yb).min(plot_bottom);
+                            if bottom > top {
+                                window.paint_quad(fill(Bounds::new(point(px(x0), px(top)), size(px((x1-x0).max(1.0)), px(bottom-top))), with_alpha(color, 0.10)));
+                                for y in [ya, yb] {
+                                    if y >= plot_top && y <= plot_bottom {
+                                        window.paint_quad(fill(Bounds::new(point(px(x0), px(y)), size(px((x1-x0).max(1.0)), px(1.0))), with_alpha(color, 0.65)));
+                                    }
+                                }
+                            }
+                            let latest = !boxes.iter().any(|other| other.session == b.session && other.end_idx > b.end_idx);
+                            if latest {
+                                let tag_x = x0 + 3.0;
+                                window.paint_quad(fill(Bounds::new(point(px(tag_x), px((top + 2.0).max(plot_top))), size(px(38.0), px(14.0))), with_alpha(color, 0.85)));
+                                let run = TextRun { len: label.len(), font: font("sans-serif"), color: TEXT.into(), background_color: None, underline: None, strikethrough: None };
+                                let line = window.text_system().shape_line(label.into(), px(9.0), &[run], None);
+                                let _ = line.paint(point(px(tag_x + 3.0), px((top + 4.0).max(plot_top))), px(10.0), TextAlign::Left, None, window, cx);
+                                for (suffix, price) in [("H", b.high), ("L", b.low)] {
+                                    crate::extra_studies::paint_axis_tag(window, cx, plot_left + plot_width, scale.price_to_y(price), PRICE_AXIS_WIDTH, format!("{} {}", suffix, format_price(price)).into(), ROW_ALT, color, TEXT);
+                                }
+                            }
                         }
                     }
                 }
