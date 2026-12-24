@@ -375,7 +375,7 @@ pub fn render_body(
                     .gap_1()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if title == "Green IB" {
+                    .text_color(if title == "Bullish IB" {
                         rgb(0x4ade80)
                     } else {
                         rgb(0xf87171)
@@ -384,7 +384,7 @@ pub fn render_body(
                         div()
                             .size(px(6.))
                             .rounded_full()
-                            .bg(if title == "Green IB" {
+                            .bg(if title == "Bullish IB" {
                                 rgb(0x4ade80)
                             } else {
                                 rgb(0xf87171)
@@ -436,7 +436,7 @@ pub fn render_body(
                         .gap_1()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if label == "Green IB" {
+                        .text_color(if label == "Bullish IB" {
                             rgb(0x4ade80)
                         } else {
                             rgb(0xf87171)
@@ -445,7 +445,7 @@ pub fn render_body(
                             div()
                                 .size(px(6.))
                                 .rounded_full()
-                                .bg(if label == "Green IB" {
+                                .bg(if label == "Bullish IB" {
                                     rgb(0x4ade80)
                                 } else {
                                     rgb(0xf87171)
@@ -512,8 +512,8 @@ pub fn render_body(
                         .items_end()
                         .justify_center()
                         .gap_6()
-                        .child(color_card("Green IB", by_color.green))
-                        .child(color_card("Red IB", by_color.red)),
+                        .child(color_card("Bullish IB", by_color.green))
+                        .child(color_card("Bearish IB", by_color.red)),
                 )
                 .child(legend),
         )
@@ -549,11 +549,11 @@ pub fn render_body(
                         .child(div().w(px(64.)).text_right().child("Frequency"))
                         .child(div().w(px(48.)).text_right().child("%")),
                 )
-                .child(frequency_group("Green IB", by_color.green))
-                .child(frequency_group("Red IB", by_color.red))
+                .child(frequency_group("Bullish IB", by_color.green))
+                .child(frequency_group("Bearish IB", by_color.red))
                 .when(by_color.doji.total > 0, |el| {
                     el.child(div().text_xs().text_color(MUTED).child(format!(
-                        "Doji IBs: {} (excluded from Green/Red bars)",
+                        "Doji IBs: {} (excluded from Bullish/Bearish bars)",
                         by_color.doji.total
                     )))
                 }),
