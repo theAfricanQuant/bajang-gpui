@@ -1050,11 +1050,22 @@ impl BajangApp {
         let report = self.stats_state.bars().map(|bars| {
             compute_ib_stats(bars, session, self.chart.ib_bars, self.stats_state.weekday)
         });
+        let all_report = self
+            .stats_state
+            .bars()
+            .map(|bars| compute_ib_stats(bars, session, self.chart.ib_bars, None));
+        let day_by_day_open = self.stats_state.day_by_day_open;
         let body = stats_view::render_body(
             report.as_ref(),
+            all_report.as_ref(),
             self.chart.ib_bars,
             self.stats_state.error.as_deref(),
             &self.stats_state.source_label,
+            day_by_day_open,
+            cx.listener(|this, _, _, cx| {
+                this.stats_state.day_by_day_open = !this.stats_state.day_by_day_open;
+                cx.notify();
+            }),
         );
         div()
             .flex_1()

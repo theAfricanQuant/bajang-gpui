@@ -1,6 +1,6 @@
 //! Fortress powered initial balance statistics view.
 use crate::theme::*;
-use bajang_core::ib_stats::{IbOutcome, IbStatsReport, Weekday};
+use bajang_core::ib_stats::{compute_ib_decision_stats, IbOutcome, IbStatsReport, Weekday};
 use bajang_core::indicators::OhlcvBar;
 use bajang_data::fortress::{load_fortress_bars, StatsWindow, FORTRESS_ASSETS};
 use gpui::prelude::*;
@@ -34,6 +34,7 @@ pub struct StatsState {
     pub asset_idx: usize,
     pub window: StatsWindow,
     pub weekday: Option<Weekday>,
+    pub day_by_day_open: bool,
     cache: HashMap<CacheKey, Result<Vec<OhlcvBar>, String>>,
     pub error: Option<String>,
     pub source_label: String,
@@ -44,6 +45,7 @@ impl Default for StatsState {
             asset_idx: 0,
             window: StatsWindow::SixMonths,
             weekday: None,
+            day_by_day_open: false,
             cache: HashMap::new(),
             error: None,
             source_label: "Fortress M5 · XAUUSD · loading…".into(),
@@ -198,9 +200,12 @@ fn date_key(d: i64) -> String {
 }
 pub fn render_body(
     report: Option<&IbStatsReport>,
+    all_report: Option<&IbStatsReport>,
     ib_bars: usize,
     error: Option<&str>,
     source: &str,
+    day_by_day_open: bool,
+    on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let root = div()
         .id("stats-scroll")
@@ -228,6 +233,7 @@ pub fn render_body(
                 .child("No Fortress bars available for this selection."),
         );
     };
+    let decision = all_report.map(|a| compute_ib_decision_stats(a, r));
     let (likely, p) = if r.total_days == 0 {
         ("No Break", 0)
     } else {
@@ -415,7 +421,7 @@ pub fn render_body(
                     .child(div().w(px(145.)).text_xs().text_color(ACCENT).child(ext)),
             )
         });
-    let table = div()
+    let mut table = div()
         .flex()
         .flex_col()
         .min_h(px(150.))
@@ -440,6 +446,271 @@ pub fn render_body(
         )
         .child(headers)
         .child(rows);
+    let should = div()
+        .text_sm()
+        .font_weight(FontWeight::BOLD)
+        .text_color(TEXT)
+        .child("Should I Trade Today?");
+    let mut decision_rows = div().flex().flex_col().gap_2().child(should);
+    if let Some(d) = decision {
+        let bucket_card = |title: &str, c: bajang_core::ib_stats::DecisionCounts, latest: bool| {
+            div()
+                .flex_1()
+                .p_3()
+                .rounded_lg()
+                .bg(if latest { UP_BG } else { CARD })
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child(title.to_string()),
+                )
+                .child(div().text_xs().text_color(MUTED).child(format!(
+                    "Single {} · Double {} · 1.0x {} · n {}",
+                    pct_str(c.single_break_count, c.count),
+                    pct_str(c.double_break_count, c.count),
+                    pct_str(c.ext_10x_count, c.count),
+                    c.count
+                )))
+        };
+        let latest = d
+            .latest_bucket
+            .map(|b| {
+                format!(
+                    "Latest: {:?} (P{:.0})",
+                    b,
+                    d.latest_percentile.unwrap_or(0.)
+                )
+            })
+            .unwrap_or_else(|| "Latest: —".into());
+        let size = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .rounded_lg()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .child("IB Size Edge"),
+                    )
+                    .child(div().text_xs().text_color(ACCENT).child(latest)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(bucket_card(
+                        "Small",
+                        d.small,
+                        matches!(
+                            d.latest_bucket,
+                            Some(bajang_core::ib_stats::IbSizeBucket::Small)
+                        ),
+                    ))
+                    .child(bucket_card(
+                        "Medium",
+                        d.medium,
+                        matches!(
+                            d.latest_bucket,
+                            Some(bajang_core::ib_stats::IbSizeBucket::Medium)
+                        ),
+                    ))
+                    .child(bucket_card(
+                        "Large",
+                        d.large,
+                        matches!(
+                            d.latest_bucket,
+                            Some(bajang_core::ib_stats::IbSizeBucket::Large)
+                        ),
+                    )),
+            );
+        let fb = d.first_break;
+        let hold = |label: &str, total: usize, held: usize, reversed: usize| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().text_color(TEXT).child(format!(
+                    "{label} → {} hold / {} reverse (n {total})",
+                    pct_str(held, total),
+                    pct_str(reversed, total)
+                )))
+                .child(
+                    div().flex().h(px(8.)).rounded_full().bg(ROW_ALT).child(
+                        div()
+                            .h(px(8.))
+                            .w(relative(if total == 0 {
+                                0.
+                            } else {
+                                held as f32 / total as f32
+                            }))
+                            .rounded_full()
+                            .bg(UP_FG),
+                    ),
+                )
+        };
+        let first = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT)
+                    .child("First-Break Hold vs. Reversal"),
+            )
+            .child(hold(
+                "When Up breaks first",
+                fb.up_first_total,
+                fb.up_first_held,
+                fb.up_first_reversed,
+            ))
+            .child(hold(
+                "When Down breaks first",
+                fb.down_first_total,
+                fb.down_first_held,
+                fb.down_first_reversed,
+            ));
+        let prior_row = |name: &str, c: bajang_core::ib_stats::PriorDayCounts, active: bool| {
+            div()
+                .flex()
+                .justify_between()
+                .px_1()
+                .py_1()
+                .rounded_sm()
+                .bg(if active { UP_BG } else { CARD })
+                .text_xs()
+                .text_color(TEXT)
+                .child(format!(
+                    "{name}   {}   {}   {}   n {}",
+                    pct_str(c.next_single, c.next_total),
+                    pct_str(c.next_double, c.next_total),
+                    pct_str(c.next_no_break, c.next_total),
+                    c.next_total
+                ))
+        };
+        let prior = div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .rounded_lg()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT)
+                    .child("Prior-Day Context"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("After   Single %   Double %   No Break %   n"),
+            )
+            .child(prior_row(
+                "Single Up",
+                d.prior_single_up,
+                matches!(d.latest_prior_outcome, Some(IbOutcome::SingleUp)),
+            ))
+            .child(prior_row(
+                "Single Down",
+                d.prior_single_down,
+                matches!(d.latest_prior_outcome, Some(IbOutcome::SingleDown)),
+            ))
+            .child(prior_row(
+                "Double Break",
+                d.prior_double_break,
+                matches!(d.latest_prior_outcome, Some(IbOutcome::DoubleBreak)),
+            ))
+            .child(prior_row(
+                "No Break",
+                d.prior_no_break,
+                matches!(d.latest_prior_outcome, Some(IbOutcome::NoBreak)),
+            ));
+        let names = ["Mon", "Tue", "Wed", "Thu", "Fri"];
+        let weekday = d.weekdays.iter().enumerate().fold(
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child("Weekday Edge"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(MUTED)
+                        .child("Day   Single %   Double %   1.0x %   n"),
+                ),
+            |el, (i, (_, c))| {
+                el.child(div().text_xs().text_color(TEXT).child(format!(
+                    "{}   {}   {}   {}   n {}",
+                    names[i],
+                    pct_str(c.single_break_count, c.count),
+                    pct_str(c.double_break_count, c.count),
+                    pct_str(c.ext_10x_count, c.count),
+                    c.count
+                )))
+            },
+        );
+        decision_rows = decision_rows
+            .child(div().flex().flex_row().gap_2().child(size).child(first))
+            .child(div().flex().flex_row().gap_2().child(prior).child(weekday));
+    }
+    let toggle = div()
+        .id("day-by-day-toggle")
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .bg(ROW_ALT)
+        .text_sm()
+        .text_color(TEXT)
+        .cursor_pointer()
+        .child(if day_by_day_open {
+            "Hide Day by day".to_string()
+        } else {
+            format!("Show Day by day ({})", r.days.len())
+        })
+        .on_click(on_toggle);
+    table = table.when(!day_by_day_open, |el| {
+        el.child(div().h(px(0.)).overflow_hidden())
+    });
     root.child(kpis)
         .child(
             div()
@@ -450,7 +721,9 @@ pub fn render_body(
                 .child(outcomes)
                 .child(extensions),
         )
-        .child(table)
+        .child(decision_rows)
+        .child(toggle)
+        .when(day_by_day_open, |el| el.child(table))
 }
 #[cfg(test)]
 mod tests {
