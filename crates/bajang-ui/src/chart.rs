@@ -9,8 +9,10 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use bajang_core::gap_fill::StudyStatus;
 use bajang_core::indicators::{atr, ema, rsi, sma, vwap};
 use bajang_core::patterns::CandleDirection;
+use bajang_core::power_hour::PowerHourOutcome;
 use bajang_core::studies::{Outcome, Study};
 use bajang_data::{fetch_yahoo_bars, Bar, DataError, FileBarCache, Timeframe};
 use gpui::prelude::*;
@@ -1011,6 +1013,26 @@ pub fn render_chart_panel<V: 'static>(
                             .map(|d| d.session_boxes.len())
                             .unwrap_or(0)
                     ),
+                    ExtraStudy::PowerHour => extra_data
+                        .as_ref()
+                        .and_then(|d| d.power_hour.as_ref())
+                        .and_then(|(days, _)| days.first())
+                        .map(|d| {
+                            format!(
+                                "Power Hour · {}",
+                                if d.status == StudyStatus::Forming {
+                                    "Forming"
+                                } else {
+                                    match d.outcome {
+                                        PowerHourOutcome::BrokeHigh => "Broke High",
+                                        PowerHourOutcome::BrokeLow => "Broke Low",
+                                        PowerHourOutcome::BrokeBoth => "Broke Both",
+                                        PowerHourOutcome::NoBreak => "No Break",
+                                    }
+                                }
+                            )
+                        })
+                        .unwrap_or_else(|| "Power Hour · Forming".to_string()),
                     _ => es.label().to_string(),
                 },
             )
@@ -1035,6 +1057,11 @@ pub fn render_chart_panel<V: 'static>(
         Some(ExtraStudy::OpeningCandle) => extra_data
             .as_ref()
             .and_then(|d| d.opening_candle)
+            .map(|d| status_meta(d.status)),
+        Some(ExtraStudy::PowerHour) => extra_data
+            .as_ref()
+            .and_then(|d| d.power_hour.as_ref())
+            .and_then(|(days, _)| days.first())
             .map(|d| status_meta(d.status)),
         _ => overlay_comp
             .overlays
@@ -2531,6 +2558,58 @@ pub fn render_chart_panel<V: 'static>(
                                         color,
                                         TEXT,
                                     );
+                                }
+                            }
+                        }
+                    }
+                    ExtraStudy::PowerHour => {
+                        if let Some(day) =
+                            data.power_hour.as_ref().and_then(|(days, _)| days.first())
+                        {
+                            let color = c(0xf97316);
+                            for (label, price) in
+                                [("PH Ref H", day.ref_high), ("PH Ref L", day.ref_low)]
+                            {
+                                if !price.is_finite() {
+                                    continue;
+                                }
+                                let y = scale.price_to_y(price);
+                                if !y.is_finite() {
+                                    continue;
+                                }
+                                crate::overlays::paint_dashed_hline(
+                                    window,
+                                    plot_left,
+                                    plot_left + plot_width,
+                                    y,
+                                    1.0,
+                                    5.0,
+                                    4.0,
+                                    color,
+                                );
+                                crate::extra_studies::paint_axis_tag(
+                                    window,
+                                    cx,
+                                    plot_left + plot_width,
+                                    y,
+                                    PRICE_AXIS_WIDTH,
+                                    format!("{} {}", label, format_price(price)).into(),
+                                    ROW_ALT,
+                                    color,
+                                    TEXT,
+                                );
+                            }
+                            if day.ph_high.is_finite() && day.ph_low.is_finite() {
+                                let y0 = scale.price_to_y(day.ph_high);
+                                let y1 = scale.price_to_y(day.ph_low);
+                                if y0.is_finite() && y1.is_finite() {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(plot_left), px(y0.min(y1))),
+                                            size(px(plot_width), px((y1 - y0).abs().max(1.0))),
+                                        ),
+                                        with_alpha(color, 0.08),
+                                    ));
                                 }
                             }
                         }
