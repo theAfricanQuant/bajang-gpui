@@ -687,6 +687,8 @@ pub struct PlotGeometry {
 }
 
 pub struct ChartState {
+    pub show_volume: bool,
+    pub show_session_demarcators: bool,
     pub symbol_index: usize,
     pub timeframe: Timeframe,
     pub bars: Vec<Bar>,
@@ -760,6 +762,8 @@ impl ChartState {
         viewport.clamp(bars.len());
 
         Self {
+            show_volume: true,
+            show_session_demarcators: false,
             symbol_index: default_symbol_idx,
             timeframe: tf,
             bars,
@@ -909,6 +913,8 @@ pub fn render_chart_panel<V: 'static>(
     on_toggle_indicator: impl Fn(&mut V, IndicatorAction, &mut Context<V>) + 'static + Clone,
     on_drawing_tool: impl Fn(&mut V, DrawingTool, &mut Context<V>) + 'static + Clone,
     on_drawing_edit: impl Fn(&mut V, bool, &mut Context<V>) + 'static + Clone,
+    on_toggle_volume: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_toggle_sessions: impl Fn(&mut V, &mut Context<V>) + 'static,
 ) -> Div {
     let symbol = state.active_symbol();
     let tf = state.timeframe;
@@ -1027,6 +1033,8 @@ pub fn render_chart_panel<V: 'static>(
     };
 
     let ind_active_count = state.indicators.items.len();
+    let show_volume_for_canvas = state.show_volume;
+    let show_sessions_for_canvas = state.show_session_demarcators;
     let ohlcv = to_ohlcv_bars(&state.bars);
     let closes: Vec<f64> = state.bars.iter().map(|b| b.close).collect();
     let indicator_series: Vec<(IndicatorInstance, Vec<Option<f64>>)> = state
@@ -1129,6 +1137,20 @@ pub fn render_chart_panel<V: 'static>(
             },
         )))
         .child(
+            tool_btn("chart-vol", "Vol")
+                .when(state.show_volume, |e| e.text_color(ACCENT))
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| on_toggle_volume(this, cx)),
+                ),
+        )
+        .child(
+            tool_btn("chart-sess", "Sess")
+                .when(state.show_session_demarcators, |e| e.text_color(ACCENT))
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| on_toggle_sessions(this, cx)),
+                ),
+        )
+        .child(
             div()
                 .id("chart-indicators-btn")
                 .px_2()
@@ -1161,6 +1183,7 @@ pub fn render_chart_panel<V: 'static>(
                 (DrawingTool::Trendline, "Trend"),
                 (DrawingTool::VLine, "VLine"),
                 (DrawingTool::HLine, "HLine"),
+                (DrawingTool::Measure, "Measure"),
             ]
             .into_iter()
             .fold(div().flex().flex_row().gap_0p5(), |row, (tool, label)| {
@@ -1692,9 +1715,10 @@ pub fn render_chart_panel<V: 'static>(
                 return;
             }
 
-            let has_volume = visible_bars
-                .iter()
-                .any(|b| b.volume > 0.0 && b.volume.is_finite());
+            let has_volume = show_volume_for_canvas
+                && visible_bars
+                    .iter()
+                    .any(|b| b.volume > 0.0 && b.volume.is_finite());
             let has_rsi = visible_indicator_series
                 .iter()
                 .any(|(inst, _)| matches!(inst.kind, IndicatorType::Rsi { .. }));
@@ -1727,6 +1751,73 @@ pub fn render_chart_panel<V: 'static>(
                 price_area_h,
             );
             drawing_scale_ref.set(Some(scale));
+
+            if show_sessions_for_canvas {
+                let mut last_day = None;
+                let boxes =
+                    bajang_core::sessions::compute_session_boxes(&to_ohlcv_bars(&visible_bars));
+                let mut marks: Vec<(usize, &'static str, Rgba)> = boxes
+                    .iter()
+                    .map(|b| {
+                        (
+                            b.start_idx,
+                            match b.session {
+                                bajang_core::sessions::MarketSession::Asian => "A",
+                                bajang_core::sessions::MarketSession::London => "L",
+                                bajang_core::sessions::MarketSession::NewYork => "NY",
+                            },
+                            match b.session {
+                                bajang_core::sessions::MarketSession::Asian => c(0x55aaff),
+                                bajang_core::sessions::MarketSession::London => c(0xffbb55),
+                                bajang_core::sessions::MarketSession::NewYork => c(0xbb88ff),
+                            },
+                        )
+                    })
+                    .collect();
+                for (idx, bar) in visible_bars.iter().enumerate() {
+                    let day = bar.timestamp.div_euclid(86_400);
+                    if last_day.is_some_and(|d| d != day) {
+                        marks.push((idx, "", MUTED));
+                    }
+                    last_day = Some(day);
+                }
+                for (idx, tag, color) in marks {
+                    if idx >= visible_bars.len() {
+                        continue;
+                    }
+                    let x = plot_left + idx as f32 * plot_width / visible_bars.len() as f32;
+                    let mut y = plot_top;
+                    while y < plot_top + price_area_h {
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(x), px(y)), size(px(1.0), px(3.0))),
+                            with_alpha(color, 0.42),
+                        ));
+                        y += 6.0;
+                    }
+                    if !tag.is_empty() {
+                        let label = SharedString::from(tag);
+                        let run = TextRun {
+                            len: label.len(),
+                            font: font("sans-serif"),
+                            color: with_alpha(color, 0.8).into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line = window
+                            .text_system()
+                            .shape_line(label, px(9.0), &[run], None);
+                        let _ = line.paint(
+                            point(px(x + 2.0), px(plot_top + 2.0)),
+                            px(11.0),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }
 
             // Drawings use their timestamp anchors against the currently visible bars.
             let anchors: Vec<(i64, f64)> = visible_bars
@@ -1841,6 +1932,76 @@ pub fn render_chart_panel<V: 'static>(
                                 ));
                             }
                         }
+                    }
+                }
+            }
+
+            if drawings_for_canvas.tool == DrawingTool::Measure {
+                let measure = drawings_for_canvas.measured.or_else(|| {
+                    drawings_for_canvas.pending.and_then(|p1| {
+                        hovered_vis_idx.and_then(|vi| {
+                            visible_bars.get(vi).map(|b| {
+                                (
+                                    p1,
+                                    crate::drawings::DrawingPoint {
+                                        timestamp: b.timestamp,
+                                        price: hover_y
+                                            .map(|y| scale.y_to_price(y))
+                                            .unwrap_or(b.close),
+                                    },
+                                )
+                            })
+                        })
+                    })
+                });
+                if let Some((p1, p2)) = measure {
+                    if let (Some(x1), Some(x2)) = (drawing_x(p1.timestamp), drawing_x(p2.timestamp))
+                    {
+                        let y1 = scale.price_to_y(p1.price);
+                        let y2 = scale.price_to_y(p2.price);
+                        let left = x1.min(x2);
+                        let top = y1.min(y2);
+                        let w = (x2 - x1).abs().max(1.0);
+                        let h = (y2 - y1).abs().max(1.0);
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(left), px(top)), size(px(w), px(h))),
+                            with_alpha(ACCENT, 0.12),
+                        ));
+                        paint_segment(window, left, top, left + w, top, ACCENT);
+                        paint_segment(window, left, top + h, left + w, top + h, ACCENT);
+                        let bi = visible_bars
+                            .iter()
+                            .position(|b| b.timestamp == p1.timestamp)
+                            .unwrap_or(0) as isize;
+                        let bj = visible_bars
+                            .iter()
+                            .position(|b| b.timestamp == p2.timestamp)
+                            .unwrap_or(0) as isize;
+                        let label = SharedString::from(crate::drawings::measure_summary(
+                            symbol,
+                            p1,
+                            p2,
+                            bj - bi,
+                        ));
+                        let run = TextRun {
+                            len: label.len(),
+                            font: font("sans-serif"),
+                            color: TEXT.into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line = window
+                            .text_system()
+                            .shape_line(label, px(11.0), &[run], None);
+                        let _ = line.paint(
+                            point(px(left), px((top - 16.0).max(plot_top))),
+                            px(14.0),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
                     }
                 }
             }
@@ -2348,9 +2509,8 @@ pub fn render_chart_panel<V: 'static>(
                 // Multiple RSI instances share this single oscillator sub-pane.
                 let rsi_top = plot_top + plot_height - rsi_area_h;
                 let rsi_bottom = plot_top + plot_height;
-                let rsi_to_y = |value: f64| {
-                    rsi_bottom - (value.clamp(0.0, 100.0) as f32 / 100.0) * rsi_area_h
-                };
+                let rsi_to_y =
+                    |value: f64| rsi_bottom - (value.clamp(0.0, 100.0) as f32 / 100.0) * rsi_area_h;
                 let rsi_color = c(0xf472b6);
                 window.paint_quad(fill(
                     Bounds::new(

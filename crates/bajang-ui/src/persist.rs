@@ -9,10 +9,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChartPersistState {
     pub drawings: DrawingStore,
     pub indicators: IndicatorListState,
+    #[serde(default = "default_true")]
+    pub show_volume: bool,
+    #[serde(default)]
+    pub show_session_demarcators: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+impl Default for ChartPersistState {
+    fn default() -> Self {
+        Self {
+            drawings: DrawingStore::default(),
+            indicators: IndicatorListState::default(),
+            show_volume: true,
+            show_session_demarcators: false,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -33,7 +51,7 @@ pub fn load(path: &Path) -> Result<ChartPersistState, PersistError> {
     let bytes = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ChartPersistState::default())
+            return Ok(ChartPersistState::default());
         }
         Err(e) => return Err(PersistError(format!("cannot read chart state: {e}"))),
     };
@@ -140,6 +158,18 @@ mod tests {
         assert!(ready);
         assert!(notice.is_none());
         assert!(state.drawings.by_key.is_empty());
+    }
+    #[test]
+    fn older_json_uses_display_defaults() {
+        let p = dir().join("chart_state.json");
+        fs::write(
+            &p,
+            br#"{"drawings":{"by_key":{}},"indicators":{"items":[]}}"#,
+        )
+        .unwrap();
+        let loaded = load(&p).unwrap();
+        assert!(loaded.show_volume);
+        assert!(!loaded.show_session_demarcators);
     }
     #[test]
     fn round_trip_and_next_id() {
