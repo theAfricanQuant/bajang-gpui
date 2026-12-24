@@ -42,7 +42,11 @@ pub fn latest_outside_day(bars: &[OhlcvBar]) -> Option<OutsideDayResult> {
     let mut valid: Vec<_> = bars.iter().filter(|b| finite_prices(b)).collect();
     valid.sort_by_key(|b| b.timestamp);
     let latest = valid.last()?.timestamp.div_euclid(86_400);
-    let mut prior_key = None;
+    let prior_key = valid
+        .iter()
+        .map(|bar| bar.timestamp.div_euclid(86_400))
+        .filter(|&day| day < latest)
+        .max()?;
     let (mut prior_high, mut prior_low) = (f64::NEG_INFINITY, f64::INFINITY);
     let (mut high, mut low) = (f64::NEG_INFINITY, f64::INFINITY);
     for bar in valid {
@@ -50,13 +54,11 @@ pub fn latest_outside_day(bars: &[OhlcvBar]) -> Option<OutsideDayResult> {
         if day == latest {
             high = high.max(bar.high);
             low = low.min(bar.low);
-        } else if day < latest {
-            prior_key = Some(day);
+        } else if day == prior_key {
             prior_high = prior_high.max(bar.high);
             prior_low = prior_low.min(bar.low);
         }
     }
-    prior_key?;
     let broke_high = high > prior_high;
     let broke_low = low < prior_low;
     let is_outside = broke_high && broke_low;
@@ -210,6 +212,33 @@ mod tests {
     }
 
     #[test]
+    fn outside_day_uses_only_the_most_recent_prior_day() {
+        let result = latest_outside_day(&[
+            bar(0, 50., 100., -20., 50.),
+            bar(86_400, 5., 10., 2., 5.),
+            bar(2 * 86_400, 5., 11., 1., 5.),
+        ])
+        .unwrap();
+        assert_eq!((result.prior_high, result.prior_low), (10., 2.));
+        assert!(result.broke_high);
+        assert!(result.broke_low);
+    }
+
+    #[test]
+    fn outside_day_ignores_non_finite_bars() {
+        let result = latest_outside_day(&[
+            bar(0, 5., 10., 2., 5.),
+            bar(1, 5., 500., 1., f64::NAN),
+            bar(86_400, 5., 11., 1., 5.),
+            bar(86_401, 5., 900., -100., f64::INFINITY),
+        ])
+        .unwrap();
+        assert_eq!((result.prior_high, result.prior_low), (10., 2.));
+        assert_eq!((result.high, result.low), (11., 1.));
+        assert!(result.is_outside);
+    }
+
+    #[test]
     fn opening_continuation_bullish_bearish_doji_and_forming() {
         for (opening_close, session_close, expected) in [
             (12., 13., Some(true)),
@@ -232,6 +261,11 @@ mod tests {
             latest_opening_candle_continuation(&[bar(86_400, 1., 2., 0., 2.)], 2).unwrap();
         assert_eq!(forming.status, StudyStatus::Forming);
         assert_eq!(forming.continued, None);
+        let bearish_forming =
+            latest_opening_candle_continuation(&[bar(86_400, 10., 11., 7., 8.)], 2).unwrap();
+        assert_eq!(bearish_forming.direction, CandleDirection::Bearish);
+        assert_eq!(bearish_forming.status, StudyStatus::Forming);
+        assert_eq!(bearish_forming.continued, None);
         assert!(latest_opening_candle_continuation(&[], 1).is_none());
         assert!(latest_opening_candle_continuation(&[bar(0, 1., 2., 0., 1.)], 0).is_none());
     }
