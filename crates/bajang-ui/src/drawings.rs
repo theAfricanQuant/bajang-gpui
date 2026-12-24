@@ -10,6 +10,7 @@ pub enum DrawingTool {
     Trendline,
     VLine,
     HLine,
+    Measure,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DrawingPoint {
@@ -29,6 +30,8 @@ pub struct DrawingState {
     pub tool: DrawingTool,
     #[serde(skip)]
     pub pending: Option<DrawingPoint>,
+    #[serde(skip)]
+    pub measured: Option<(DrawingPoint, DrawingPoint)>,
     pub items: Vec<Drawing>,
 }
 impl DrawingState {
@@ -49,14 +52,21 @@ impl DrawingState {
                 self.items.push(Drawing::HLine { price: point.price });
                 self.pending = None;
             }
-            DrawingTool::Box | DrawingTool::Trendline => {
+            DrawingTool::Box | DrawingTool::Trendline | DrawingTool::Measure => {
                 if let Some(p1) = self.pending.take() {
+                    if tool == DrawingTool::Measure {
+                        self.measured = Some((p1, point));
+                        return;
+                    }
                     self.items.push(if tool == DrawingTool::Box {
                         Drawing::Box { p1, p2: point }
                     } else {
                         Drawing::Trendline { p1, p2: point }
                     });
                 } else {
+                    if tool == DrawingTool::Measure {
+                        self.measured = None;
+                    }
                     self.pending = Some(point);
                 }
             }
@@ -65,11 +75,55 @@ impl DrawingState {
     pub fn clear_active(&mut self) {
         self.items.clear();
         self.pending = None;
+        self.measured = None;
     }
     pub fn undo_last(&mut self) {
         self.items.pop();
         self.pending = None;
     }
+}
+
+pub fn tick_size_and_unit(symbol: &str) -> (f64, &'static str) {
+    let s = symbol.to_ascii_uppercase();
+    if s.contains("GC") {
+        (0.10, "ticks")
+    } else if s.ends_with("=X") && s.contains("JPY") {
+        (0.01, "pips")
+    } else if s.ends_with("=X") {
+        (0.0001, "pips")
+    } else {
+        (0.01, "ticks")
+    }
+}
+
+pub fn measure_summary(
+    symbol: &str,
+    p1: DrawingPoint,
+    p2: DrawingPoint,
+    bar_delta: isize,
+) -> String {
+    let delta = p2.price - p1.price;
+    let (tick, unit) = tick_size_and_unit(symbol);
+    let count = delta / tick;
+    let pct = if p1.price == 0.0 {
+        0.0
+    } else {
+        delta / p1.price * 100.0
+    };
+    let seconds = p1.timestamp.abs_diff(p2.timestamp);
+    let duration = if seconds >= 86_400 {
+        format!("{}d", seconds / 86_400)
+    } else if seconds >= 3_600 {
+        format!("{}h", seconds / 3_600)
+    } else if seconds >= 60 {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{}s", seconds)
+    };
+    format!(
+        "{delta:+.4} · {count:+.1} {unit} · {pct:+.2}% · {} bars · {duration}",
+        bar_delta.unsigned_abs()
+    )
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DrawingStore {
@@ -176,5 +230,23 @@ mod tests {
             },
         );
         assert!(s.items.is_empty());
+    }
+    #[test]
+    fn tick_sizes() {
+        assert_eq!(tick_size_and_unit("GC=F"), (0.1, "ticks"));
+        assert_eq!(tick_size_and_unit("EURUSD=X"), (0.0001, "pips"));
+        assert_eq!(tick_size_and_unit("USDJPY=X"), (0.01, "pips"));
+        assert_eq!(tick_size_and_unit("SPY"), (0.01, "ticks"));
+        assert_eq!(tick_size_and_unit("AAPL"), (0.01, "ticks"));
+    }
+    #[test]
+    fn measure_summary_is_signed_and_zero_safe() {
+        let p = |price| DrawingPoint {
+            timestamp: 0,
+            price,
+        };
+        assert!(measure_summary("SPY", p(100.), p(101.), 3).contains("+1.00"));
+        assert!(measure_summary("SPY", p(100.), p(99.), -3).contains("-1.00"));
+        assert!(measure_summary("SPY", p(0.), p(1.), 3).contains("+0.00%"));
     }
 }

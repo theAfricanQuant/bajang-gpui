@@ -255,6 +255,8 @@ impl BajangApp {
         };
         chart.drawings = saved_chart.drawings;
         chart.indicators = saved_chart.indicators;
+        chart.show_volume = saved_chart.show_volume;
+        chart.show_session_demarcators = saved_chart.show_session_demarcators;
         if chart_notice.is_some() {
             chart.status_message = chart_notice;
         }
@@ -291,6 +293,8 @@ impl BajangApp {
         let state = ChartPersistState {
             drawings: self.chart.drawings.clone(),
             indicators: self.chart.indicators.clone(),
+            show_volume: self.chart.show_volume,
+            show_session_demarcators: self.chart.show_session_demarcators,
         };
         if let Err(err) = persist::save_if_ready(path, &state, self.chart_storage_ready) {
             self.chart.status_message = Some(format!("Chart state save failed: {err}"));
@@ -1010,6 +1014,7 @@ impl BajangApp {
                     );
                     if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) {
                         drawings.pending = None;
+                        drawings.measured = None;
                     }
                     this.chart.symbol_index = idx;
                     this.chart.viewport.reset();
@@ -1025,6 +1030,7 @@ impl BajangApp {
                     );
                     if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) {
                         drawings.pending = None;
+                        drawings.measured = None;
                     }
                     this.chart.timeframe = tf;
                     this.chart.viewport.reset();
@@ -1222,6 +1228,7 @@ impl BajangApp {
                 let state = this.chart.drawings.by_key.entry(key).or_default();
                 state.tool = tool;
                 state.pending = None;
+                state.measured = None;
                 cx.notify();
             },
             |this, clear, cx| {
@@ -1235,6 +1242,16 @@ impl BajangApp {
                 } else {
                     state.undo_last();
                 }
+                this.save_chart_state();
+                cx.notify();
+            },
+            |this, cx| {
+                this.chart.show_volume = !this.chart.show_volume;
+                this.save_chart_state();
+                cx.notify();
+            },
+            |this, cx| {
+                this.chart.show_session_demarcators = !this.chart.show_session_demarcators;
                 this.save_chart_state();
                 cx.notify();
             },
