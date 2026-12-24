@@ -21,6 +21,11 @@ pub enum IbOutcome {
     SingleDown,
     DoubleBreak,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreakSide {
+    Up,
+    Down,
+}
 #[derive(Debug, Clone, PartialEq)]
 pub struct IbDayRow {
     pub date_key: i64,
@@ -29,10 +34,179 @@ pub struct IbDayRow {
     pub ib_low: f64,
     pub ib_range: f64,
     pub outcome: IbOutcome,
+    pub first_break: Option<BreakSide>,
     pub ext_05x: bool,
     pub ext_10x: bool,
     pub ext_15x: bool,
     pub ext_20x: bool,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IbSizeBucket {
+    Small,
+    Medium,
+    Large,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DecisionCounts {
+    pub count: usize,
+    pub single_break_count: usize,
+    pub double_break_count: usize,
+    pub ext_10x_count: usize,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FirstBreakCounts {
+    pub up_first_total: usize,
+    pub up_first_held: usize,
+    pub up_first_reversed: usize,
+    pub down_first_total: usize,
+    pub down_first_held: usize,
+    pub down_first_reversed: usize,
+}
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PriorDayCounts {
+    pub next_total: usize,
+    pub next_single: usize,
+    pub next_double: usize,
+    pub next_no_break: usize,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct IbDecisionStats {
+    pub small: DecisionCounts,
+    pub medium: DecisionCounts,
+    pub large: DecisionCounts,
+    pub latest_bucket: Option<IbSizeBucket>,
+    pub latest_percentile: Option<f64>,
+    pub first_break: FirstBreakCounts,
+    pub prior_no_break: PriorDayCounts,
+    pub prior_single_up: PriorDayCounts,
+    pub prior_single_down: PriorDayCounts,
+    pub prior_double_break: PriorDayCounts,
+    pub latest_prior_outcome: Option<IbOutcome>,
+    pub weekdays: [(Weekday, DecisionCounts); 5],
+}
+
+pub fn compute_ib_decision_stats(
+    all_days_report: &IbStatsReport,
+    filtered_report: &IbStatsReport,
+) -> IbDecisionStats {
+    let mut ranges: Vec<f64> = all_days_report
+        .days
+        .iter()
+        .map(|d| d.ib_range)
+        .filter(|v| v.is_finite() && *v > 0.)
+        .collect();
+    ranges.sort_by(f64::total_cmp);
+    let quantile = |p: f64| {
+        if ranges.is_empty() {
+            0.
+        } else {
+            ranges[((ranges.len() - 1) as f64 * p).round() as usize]
+        }
+    };
+    let (q1, q2) = (quantile(1. / 3.), quantile(2. / 3.));
+    let mut out = IbDecisionStats {
+        small: DecisionCounts::default(),
+        medium: DecisionCounts::default(),
+        large: DecisionCounts::default(),
+        latest_bucket: None,
+        latest_percentile: None,
+        first_break: FirstBreakCounts::default(),
+        prior_no_break: PriorDayCounts::default(),
+        prior_single_up: PriorDayCounts::default(),
+        prior_single_down: PriorDayCounts::default(),
+        prior_double_break: PriorDayCounts::default(),
+        latest_prior_outcome: None,
+        weekdays: [
+            (Weekday::Mon, DecisionCounts::default()),
+            (Weekday::Tue, DecisionCounts::default()),
+            (Weekday::Wed, DecisionCounts::default()),
+            (Weekday::Thu, DecisionCounts::default()),
+            (Weekday::Fri, DecisionCounts::default()),
+        ],
+    };
+    let bump = |c: &mut DecisionCounts, d: &IbDayRow| {
+        c.count += 1;
+        c.single_break_count +=
+            matches!(d.outcome, IbOutcome::SingleUp | IbOutcome::SingleDown) as usize;
+        c.double_break_count += matches!(d.outcome, IbOutcome::DoubleBreak) as usize;
+        c.ext_10x_count += d.ext_10x as usize;
+    };
+    for d in &filtered_report.days {
+        let b = if d.ib_range <= q1 {
+            IbSizeBucket::Small
+        } else if d.ib_range <= q2 {
+            IbSizeBucket::Medium
+        } else {
+            IbSizeBucket::Large
+        };
+        match b {
+            IbSizeBucket::Small => bump(&mut out.small, d),
+            IbSizeBucket::Medium => bump(&mut out.medium, d),
+            IbSizeBucket::Large => bump(&mut out.large, d),
+        }
+    }
+    for d in &all_days_report.days {
+        let idx = match d.weekday {
+            Weekday::Mon => 0,
+            Weekday::Tue => 1,
+            Weekday::Wed => 2,
+            Weekday::Thu => 3,
+            Weekday::Fri => 4,
+        };
+        bump(&mut out.weekdays[idx].1, d);
+    }
+    if let Some(latest) = all_days_report.days.first() {
+        if !ranges.is_empty() {
+            out.latest_bucket = Some(if latest.ib_range <= q1 {
+                IbSizeBucket::Small
+            } else if latest.ib_range <= q2 {
+                IbSizeBucket::Medium
+            } else {
+                IbSizeBucket::Large
+            });
+            out.latest_percentile = Some(
+                ranges.partition_point(|v| *v <= latest.ib_range) as f64 * 100.
+                    / ranges.len() as f64,
+            );
+        }
+    }
+    for d in &filtered_report.days {
+        match d.first_break {
+            Some(BreakSide::Up) => {
+                out.first_break.up_first_total += 1;
+                out.first_break.up_first_held += matches!(d.outcome, IbOutcome::SingleUp) as usize;
+                out.first_break.up_first_reversed +=
+                    matches!(d.outcome, IbOutcome::DoubleBreak) as usize
+            }
+            Some(BreakSide::Down) => {
+                out.first_break.down_first_total += 1;
+                out.first_break.down_first_held +=
+                    matches!(d.outcome, IbOutcome::SingleDown) as usize;
+                out.first_break.down_first_reversed +=
+                    matches!(d.outcome, IbOutcome::DoubleBreak) as usize
+            }
+            None => {}
+        }
+    }
+    // days are newest first; traverse oldest to newest for prior -> next transitions.
+    let mut chronological = all_days_report.days.iter().collect::<Vec<_>>();
+    chronological.reverse();
+    for pair in chronological.windows(2) {
+        let prior = pair[0].outcome;
+        let next = pair[1].outcome;
+        let c = match prior {
+            IbOutcome::NoBreak => &mut out.prior_no_break,
+            IbOutcome::SingleUp => &mut out.prior_single_up,
+            IbOutcome::SingleDown => &mut out.prior_single_down,
+            IbOutcome::DoubleBreak => &mut out.prior_double_break,
+        };
+        c.next_total += 1;
+        c.next_single += matches!(next, IbOutcome::SingleUp | IbOutcome::SingleDown) as usize;
+        c.next_double += matches!(next, IbOutcome::DoubleBreak) as usize;
+        c.next_no_break += matches!(next, IbOutcome::NoBreak) as usize;
+    }
+    out.latest_prior_outcome = all_days_report.days.first().map(|d| d.outcome);
+    out
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct IbStatsReport {
@@ -198,6 +372,15 @@ pub fn compute_ib_stats(
                     (false, true) => IbOutcome::SingleDown,
                     _ => IbOutcome::DoubleBreak,
                 };
+                let first_break = post.iter().find_map(|b| {
+                    if b.close > hi {
+                        Some(BreakSide::Up)
+                    } else if b.close < lo {
+                        Some(BreakSide::Down)
+                    } else {
+                        None
+                    }
+                });
                 let ext = |k: f64| {
                     post.iter()
                         .any(|b| b.high >= hi + k * range || b.low <= lo - k * range)
@@ -211,6 +394,7 @@ pub fn compute_ib_stats(
                             ib_low: lo,
                             ib_range: range,
                             outcome,
+                            first_break,
                             ext_05x: ext(0.5),
                             ext_10x: ext(1.),
                             ext_15x: ext(1.5),
@@ -292,6 +476,138 @@ mod tests {
             None,
         );
         assert_eq!(r.days[0].outcome, IbOutcome::DoubleBreak);
+        assert_eq!(r.days[0].first_break, Some(BreakSide::Up));
+        let r = compute_ib_stats(
+            &day(&[(40, 10.5, 8.9, 8.99), (45, 11.1, 9., 11.1)]),
+            IbSession::NewYork,
+            2,
+            None,
+        );
+        assert_eq!(r.days[0].first_break, Some(BreakSide::Down));
+        let r = compute_ib_stats(&day(&[]), IbSession::NewYork, 2, None);
+        assert_eq!(r.days[0].first_break, None);
+    }
+    fn report(days: Vec<IbDayRow>) -> IbStatsReport {
+        IbStatsReport {
+            total_days: days.len(),
+            single_up: 0,
+            single_down: 0,
+            double_break: 0,
+            no_break: 0,
+            ext_05x_hits: 0,
+            ext_10x_hits: 0,
+            ext_15x_hits: 0,
+            ext_20x_hits: 0,
+            avg_ib_range: 0.,
+            days,
+        }
+    }
+    fn dr(
+        date_key: i64,
+        weekday: Weekday,
+        range: f64,
+        outcome: IbOutcome,
+        first_break: Option<BreakSide>,
+        ext_10x: bool,
+    ) -> IbDayRow {
+        IbDayRow {
+            date_key,
+            weekday,
+            ib_high: range,
+            ib_low: 0.,
+            ib_range: range,
+            outcome,
+            first_break,
+            ext_05x: false,
+            ext_10x,
+            ext_15x: false,
+            ext_20x: false,
+        }
+    }
+    #[test]
+    fn decision_stats_empty_single_and_equal_ranges_are_safe() {
+        let empty = report(vec![]);
+        let d = compute_ib_decision_stats(&empty, &empty);
+        assert_eq!(d.latest_bucket, None);
+        assert_eq!(d.small.count, 0);
+        let one = report(vec![dr(
+            3,
+            Weekday::Wed,
+            10.,
+            IbOutcome::SingleUp,
+            Some(BreakSide::Up),
+            false,
+        )]);
+        let d = compute_ib_decision_stats(&one, &one);
+        assert_eq!(d.latest_bucket, Some(IbSizeBucket::Small));
+        assert_eq!(d.latest_percentile, Some(100.));
+        let equal = report(vec![
+            dr(3, Weekday::Wed, 10., IbOutcome::NoBreak, None, false),
+            dr(2, Weekday::Tue, 10., IbOutcome::NoBreak, None, false),
+        ]);
+        let d = compute_ib_decision_stats(&equal, &equal);
+        assert_eq!(d.small.count, 2);
+        assert_eq!(d.medium.count, 0);
+        assert_eq!(d.latest_bucket, Some(IbSizeBucket::Small));
+    }
+    #[test]
+    fn decision_stats_hold_reversal_prior_order_and_weekdays() {
+        // Most recent first: Wed Double, Tue NoBreak, Mon SingleUp, Fri Double.
+        let all = report(vec![
+            dr(
+                4,
+                Weekday::Wed,
+                30.,
+                IbOutcome::DoubleBreak,
+                Some(BreakSide::Up),
+                true,
+            ),
+            dr(3, Weekday::Tue, 20., IbOutcome::NoBreak, None, false),
+            dr(
+                2,
+                Weekday::Mon,
+                10.,
+                IbOutcome::SingleUp,
+                Some(BreakSide::Up),
+                true,
+            ),
+            dr(
+                1,
+                Weekday::Fri,
+                40.,
+                IbOutcome::DoubleBreak,
+                Some(BreakSide::Down),
+                false,
+            ),
+        ]);
+        let d = compute_ib_decision_stats(&all, &all);
+        assert_eq!(
+            (
+                d.first_break.up_first_total,
+                d.first_break.up_first_held,
+                d.first_break.up_first_reversed
+            ),
+            (2, 1, 1)
+        );
+        assert_eq!(
+            (
+                d.first_break.down_first_total,
+                d.first_break.down_first_held,
+                d.first_break.down_first_reversed
+            ),
+            (1, 0, 1)
+        );
+        assert_eq!(d.prior_single_up.next_total, 1);
+        assert_eq!(d.prior_single_up.next_double, 0);
+        assert_eq!(d.prior_single_up.next_no_break, 1);
+        assert_eq!(d.prior_no_break.next_double, 1);
+        assert_eq!(d.latest_prior_outcome, Some(IbOutcome::DoubleBreak));
+        assert_eq!(d.weekdays[0].1.count, 1);
+        assert_eq!(d.weekdays[1].1.count, 1);
+        assert_eq!(d.weekdays[2].1.count, 1);
+        assert_eq!(d.weekdays[3].1.count, 0);
+        assert_eq!(d.weekdays[4].1.double_break_count, 1);
+        assert_eq!((d.small.count, d.medium.count, d.large.count), (2, 1, 1));
     }
     #[test]
     fn extensions() {
