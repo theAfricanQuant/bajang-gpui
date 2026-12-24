@@ -54,8 +54,8 @@ fn nth_sunday(y: i64, m: i64, n: i64) -> i64 {
     first + 7 * (n - 1)
 }
 
-/// True when `ts` falls inside the US DST window (2nd Sun Mar 02:00 UTC
-/// through 1st Sun Nov 02:00 UTC).
+/// True when `ts` falls inside the US DST window (2nd Sun Mar 07:00 UTC
+/// through 1st Sun Nov 06:00 UTC).
 fn us_dst(ts: i64) -> bool {
     let (y, _, _) = civil_from_days(ts.div_euclid(DAY));
     let start = days_from_civil(y, 3, nth_sunday(y, 3, 2)) * DAY + 7 * 3600;

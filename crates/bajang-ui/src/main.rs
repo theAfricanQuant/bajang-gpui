@@ -1345,20 +1345,34 @@ impl BajangApp {
                 .child(ib_presets),
         );
         let session = self.stats_state.session;
-        let report = self.stats_state.bars().map(|bars| {
-            compute_ib_stats(bars, session, self.chart.ib_bars, self.stats_state.weekday)
-        });
-        let all_report = self
-            .stats_state
-            .bars()
-            .map(|bars| compute_ib_stats(bars, session, self.chart.ib_bars, None));
         let day_by_day_open = self.stats_state.day_by_day_open;
         let study = self.stats_state.study;
-        let gap_report = self.stats_state.bars().map(compute_gap_fill_stats);
-        let opening_report = self
-            .stats_state
-            .bars()
-            .map(|bars| compute_opening_candle_stats(bars, self.chart.ib_bars));
+        let (report, all_report, gap_report, opening_report) = match study {
+            stats_view::StatsStudy::Ib => {
+                let report = self.stats_state.bars().map(|bars| {
+                    compute_ib_stats(bars, session, self.chart.ib_bars, self.stats_state.weekday)
+                });
+                let all_report = self
+                    .stats_state
+                    .bars()
+                    .map(|bars| compute_ib_stats(bars, session, self.chart.ib_bars, None));
+                (report, all_report, None, None)
+            }
+            stats_view::StatsStudy::GapFill => (
+                None,
+                None,
+                self.stats_state.bars().map(compute_gap_fill_stats),
+                None,
+            ),
+            stats_view::StatsStudy::OpeningCandle => (
+                None,
+                None,
+                None,
+                self.stats_state
+                    .bars()
+                    .map(|bars| compute_opening_candle_stats(bars, self.chart.ib_bars)),
+            ),
+        };
         let body = stats_view::render_body(
             report.as_ref(),
             all_report.as_ref(),
