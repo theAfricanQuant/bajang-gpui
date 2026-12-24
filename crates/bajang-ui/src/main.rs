@@ -738,7 +738,21 @@ impl BajangApp {
                             .text_color(MUTED)
                             .child("Studies"),
                     )
-                    .child(ib_stepper),
+                    .child(ib_stepper)
+                    .when(
+                        self.defs[self.active_study].study.is_some()
+                            || self.defs[self.active_study].extra == Some(ExtraStudy::OpeningCandle),
+                        |el| {
+                        [("15m", 3usize), ("30m", 6usize), ("60m", 12usize)].into_iter().fold(el.flex().flex_row().items_center().gap_1(), |row, (label, value)| {
+                            let selected = ib_bars == value;
+                            let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                this.chart.ib_bars = value;
+                                cx.notify();
+                            });
+                            row.child(div().id(format!("orb-{value}")).px_1().py_0p5().rounded_sm().text_xs().cursor_pointer().bg(if selected { CARD } else { ROW_ALT }).text_color(if selected { rail_accent } else { MUTED }).child(label).on_click(listener))
+                        })
+                        },
+                    ),
             )
             .child(items)
             .child(
