@@ -65,6 +65,7 @@ impl DrawingState {
     }
     pub fn undo_last(&mut self) {
         self.items.pop();
+        self.pending = None;
     }
 }
 #[derive(Debug, Clone, Default)]
@@ -151,6 +152,14 @@ mod tests {
         assert_eq!(store.active("A", "1h").items.len(), 1);
         store.active_mut("A", "1h").clear_active();
         assert!(store.active("A", "5m").items.is_empty());
+    }
+    #[test]
+    fn undo_clears_pending_point() {
+        let mut state = DrawingState::default();
+        state.start_or_commit_click(DrawingTool::Trendline, P);
+        assert_eq!(state.pending, Some(P));
+        state.undo_last();
+        assert!(state.pending.is_none());
     }
     #[test]
     fn safety() {

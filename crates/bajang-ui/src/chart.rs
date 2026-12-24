@@ -935,6 +935,7 @@ pub struct ChartState {
     pub drag_anchor_x: Option<f32>,
     pub drag_start_offset: usize,
     pub plot_geo: Rc<Cell<Option<PlotGeometry>>>,
+    pub drawing_scale: Rc<Cell<Option<PriceScale>>>,
     pub fetch_gen: u64,
     pub overlay_toggles: OverlayToggles,
     pub indicator_toggles: IndicatorToggles,
@@ -1007,6 +1008,7 @@ impl ChartState {
             drag_anchor_x: None,
             drag_start_offset: 0,
             plot_geo: Rc::new(Cell::new(None)),
+            drawing_scale: Rc::new(Cell::new(None)),
             fetch_gen: 0,
             overlay_toggles: OverlayToggles::default(),
             indicator_toggles: IndicatorToggles::default(),
@@ -1887,6 +1889,7 @@ pub fn render_chart_panel<V: 'static>(
     });
     let hover_y = state.hover_y;
     let plot_geo_ref = Rc::clone(&state.plot_geo);
+    let drawing_scale_ref = Rc::clone(&state.drawing_scale);
     let overlays_for_canvas = overlay_comp.overlays;
     let toggles_for_canvas = state.overlay_toggles;
     let style_for_canvas = overlay_style;
@@ -1994,6 +1997,7 @@ pub fn render_chart_panel<V: 'static>(
                 plot_top,
                 price_area_h,
             );
+            drawing_scale_ref.set(Some(scale));
 
             // Drawings use their timestamp anchors against the currently visible bars.
             let anchors: Vec<(i64, f64)> = visible_bars

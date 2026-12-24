@@ -956,6 +956,8 @@ impl BajangApp {
             cx,
             |this, idx, cx| {
                 if this.chart.symbol_index != idx {
+                    let old_key = drawings::DrawingStore::key(this.chart.active_symbol(), timeframe_label(this.chart.timeframe));
+                    if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) { drawings.pending = None; }
                     this.chart.symbol_index = idx;
                     this.chart.viewport.reset();
                     this.chart.hovered_bar_idx = None;
@@ -964,6 +966,8 @@ impl BajangApp {
             },
             |this, tf: Timeframe, cx| {
                 if this.chart.timeframe != tf {
+                    let old_key = drawings::DrawingStore::key(this.chart.active_symbol(), timeframe_label(this.chart.timeframe));
+                    if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) { drawings.pending = None; }
                     this.chart.timeframe = tf;
                     this.chart.viewport.reset();
                     this.chart.hovered_bar_idx = None;
@@ -1073,15 +1077,10 @@ impl BajangApp {
                     if let Some(geo) = this.chart.plot_geo.get() {
                         let x = f32::from(pos.x);
                         let y = f32::from(pos.y);
-                        let range = this.chart.viewport.visible_range(this.chart.bars.len());
-                        if let Some(vi) = index_from_x(x, geo.origin_x, geo.width, range.len()) {
-                            let vis = &this.chart.bars[range.clone()];
-                            let scale = chart::PriceScale::from_bars_with_levels(
-                                vis,
-                                &[],
-                                geo.origin_y,
-                                geo.height,
-                            );
+                        if let Some(scale) = this.chart.drawing_scale.get() {
+                            let range = this.chart.viewport.visible_range(this.chart.bars.len());
+                            if y < scale.top || y > scale.top + scale.height { return; }
+                            if let Some(vi) = index_from_x(x, geo.origin_x, geo.width, range.len()) {
                             let point = drawings::DrawingPoint {
                                 timestamp: this.chart.bars[range.start + vi].timestamp,
                                 price: scale.y_to_price(y),
@@ -1093,6 +1092,7 @@ impl BajangApp {
                                 .or_default()
                                 .start_or_commit_click(tool, point);
                             cx.notify();
+                            }
                         }
                     }
                     return;
