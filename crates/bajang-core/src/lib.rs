@@ -8,6 +8,7 @@ pub mod patterns;
 pub mod power_hour;
 pub mod sessions;
 pub mod storage;
+pub mod stretch;
 pub mod studies;
 pub mod validation;
 
