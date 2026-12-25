@@ -523,8 +523,8 @@ impl BajangApp {
 
     // ------------------------------------------------------------- render ---
 
-    /// Top bar: brand, left/right sidebar
-    /// toggle pills, and a status badge (saved count or storage error).
+    /// Top bar: brand, right-aligned sidebar toggle pills, and a status badge
+    /// (saved count or storage error).
     fn render_top_bar(&mut self, cx: &mut Context<Self>) -> Div {
         let studies_listener = cx.listener(
             |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
@@ -591,7 +591,7 @@ impl BajangApp {
                             .child("Bàjāng"),
                     ),
             )
-            .child(div().w(px(1.0)).h(px(24.0)).bg(BORDER))
+            .child(div().flex_1())
             .child(
                 div()
                     .flex()
@@ -651,7 +651,7 @@ impl BajangApp {
                             .on_click(journal_listener),
                     ),
             )
-            .child(div().flex_1())
+            .child(div().w(px(1.0)).h(px(24.0)).bg(BORDER))
             .child(badge)
     }
 
