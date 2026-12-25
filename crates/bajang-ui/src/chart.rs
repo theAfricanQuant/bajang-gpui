@@ -9,7 +9,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use bajang_core::gap_fill::StudyStatus;
-use bajang_core::indicators::{atr, ema, rsi, sma, vwap};
+use bajang_core::indicators::{
+    atr, bollinger, ema, macd, rsi, sma, vwap, BollingerBands, MacdResult, MacdVariant,
+};
 use bajang_core::patterns::CandleDirection;
 use bajang_core::power_hour::PowerHourOutcome;
 use bajang_core::studies::{Outcome, Study};
@@ -102,11 +104,17 @@ pub enum IndicatorAction {
     AddVwap,
     AddAtr,
     AddRsi,
+    AddBb,
+    AddMacd,
     Clear,
     Visible(u64),
     Edit(u64),
     Remove(u64),
     MaKind(u64, MaKind),
+    MacdVariant(u64, MacdVariant),
+    BbMult(u64, isize),
+    BbReset(u64),
+    MacdParam(u64, char, isize),
     Step(u64, isize),
     Reset(u64),
 }
@@ -972,6 +980,48 @@ pub fn render_chart_panel<V: 'static>(
     let show_sessions_for_canvas = state.show_session_demarcators;
     let ohlcv = to_ohlcv_bars(&state.bars);
     let closes: Vec<f64> = state.bars.iter().map(|b| b.close).collect();
+    let indicator_bands: Vec<(u64, BollingerBands)> = state
+        .indicators
+        .items
+        .iter()
+        .filter_map(|inst| match inst.kind {
+            IndicatorType::Bollinger {
+                period,
+                std_mult_tenths,
+            } => Some((
+                inst.id,
+                bollinger(
+                    &closes,
+                    period.clamp(1, 200),
+                    std_mult_tenths.clamp(5, 50) as f64 / 10.0,
+                ),
+            )),
+            _ => None,
+        })
+        .collect();
+    let indicator_macd: Vec<(u64, MacdResult)> = state
+        .indicators
+        .items
+        .iter()
+        .filter_map(|inst| match inst.kind {
+            IndicatorType::Macd {
+                fast,
+                slow,
+                signal,
+                variant,
+            } => Some((
+                inst.id,
+                macd(
+                    &closes,
+                    fast.clamp(1, 100),
+                    slow.clamp(1, 100),
+                    signal.clamp(1, 100),
+                    variant,
+                ),
+            )),
+            _ => None,
+        })
+        .collect();
     let indicator_series: Vec<(IndicatorInstance, Vec<Option<f64>>)> = state
         .indicators
         .items
@@ -990,6 +1040,16 @@ pub fn render_chart_panel<V: 'static>(
                 IndicatorType::Vwap => vwap(&ohlcv),
                 IndicatorType::Atr { period } => atr(&ohlcv, period.clamp(1, 100)),
                 IndicatorType::Rsi { period } => rsi(&closes, period.clamp(1, 100)),
+                IndicatorType::Bollinger { .. } => indicator_bands
+                    .iter()
+                    .find(|(id, _)| *id == inst.id)
+                    .map(|(_, bands)| bands.middle.clone())
+                    .unwrap_or_default(),
+                IndicatorType::Macd { .. } => indicator_macd
+                    .iter()
+                    .find(|(id, _)| *id == inst.id)
+                    .map(|(_, result)| result.macd.clone())
+                    .unwrap_or_default(),
             };
             (inst, values)
         })
@@ -1341,21 +1401,52 @@ pub fn render_chart_panel<V: 'static>(
             .bg(ROW_ALT)
             .border_b_1()
             .border_color(BORDER)
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("Moving Averages / Trend"),
+            )
             .child(picker("+ MA", IndicatorAction::AddMa, "indicator-add-ma"))
             .child(picker(
                 "+ VWAP",
                 IndicatorAction::AddVwap,
                 "indicator-add-vwap",
             ))
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("Volatility"),
+            )
+            .child(picker(
+                "+ Bollinger Bands (BB)",
+                IndicatorAction::AddBb,
+                "indicator-add-bb",
+            ))
             .child(picker(
                 "+ ATR",
                 IndicatorAction::AddAtr,
                 "indicator-add-atr",
             ))
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("Momentum / Oscillators"),
+            )
             .child(picker(
                 "+ RSI",
                 IndicatorAction::AddRsi,
                 "indicator-add-rsi",
+            ))
+            .child(picker(
+                "+ MACD (EMA / DEMA / SMA)",
+                IndicatorAction::AddMacd,
+                "indicator-add-macd",
             ));
         if !state.indicators.items.is_empty() {
             row = row.child(picker(
@@ -1518,9 +1609,25 @@ pub fn render_chart_panel<V: 'static>(
                 IndicatorType::Vwap => "VWAP".to_string(),
                 IndicatorType::Atr { period } => format!("ATR {period}"),
                 IndicatorType::Rsi { period } => format!("RSI {period}"),
+                IndicatorType::Bollinger {
+                    period,
+                    std_mult_tenths,
+                } => format!("BB({period}, {:.1}σ)", std_mult_tenths as f32 / 10.0),
+                IndicatorType::Macd {
+                    fast,
+                    slow,
+                    signal,
+                    variant,
+                } => format!(
+                    "MACD({fast},{slow},{signal} · {})",
+                    match variant {
+                        MacdVariant::ClassicEma => "Classic",
+                        MacdVariant::ZeroLagDema => "Zero-Lag",
+                        MacdVariant::Sma => "SMA",
+                    }
+                ),
             };
             let color = c(inst.color_hex);
-            let instance_id = inst.id;
             let button = |text: &'static str, action: IndicatorAction, id: String| {
                 let cb = on_toggle_indicator.clone();
                 div()
@@ -1562,10 +1669,12 @@ pub fn render_chart_panel<V: 'static>(
                     format!("indicator-remove-{}", inst.id),
                 ));
             if state.indicators.editing_id == Some(inst.id) {
+                let instance_id = inst.id;
                 let period = match inst.kind {
                     IndicatorType::Ma { period, .. }
                     | IndicatorType::Atr { period }
                     | IndicatorType::Rsi { period } => Some(period),
+                    IndicatorType::Bollinger { period, .. } => Some(period),
                     _ => None,
                 };
                 if let Some(period) = period {
@@ -1617,6 +1726,117 @@ pub fn render_chart_panel<V: 'static>(
                         format!("indicator-plus-{}", inst.id),
                     ));
                     row = row.child(editor);
+                }
+                if let IndicatorType::Bollinger {
+                    std_mult_tenths, ..
+                } = inst.kind
+                {
+                    let mut e = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_3()
+                        .pb_1()
+                        .text_xs();
+                    for (label, action) in [
+                        ("−", IndicatorAction::BbMult(inst.id, -1)),
+                        ("+", IndicatorAction::BbMult(inst.id, 1)),
+                    ] {
+                        let cb = on_toggle_indicator.clone();
+                        e = e.child(
+                            div()
+                                .id(format!("bb-mult-{}-{label}", inst.id))
+                                .px_1p5()
+                                .cursor_pointer()
+                                .text_color(TEXT)
+                                .child(label)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cb(this, action, cx)
+                                })),
+                        );
+                    }
+                    let cb = on_toggle_indicator.clone();
+                    e = e.child(
+                        div()
+                            .id(format!("bb-mult-reset-{}", instance_id))
+                            .px_1p5()
+                            .cursor_pointer()
+                            .text_color(TEXT)
+                            .child(format!("{:.1}σ", std_mult_tenths as f32 / 10.0))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cb(this, IndicatorAction::BbReset(instance_id), cx)
+                            })),
+                    );
+                    row = row.child(e);
+                }
+                if let IndicatorType::Macd {
+                    fast,
+                    slow,
+                    signal,
+                    variant,
+                } = inst.kind
+                {
+                    let mut e = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_3()
+                        .pb_1()
+                        .text_xs();
+                    for v in MacdVariant::ALL {
+                        let v = *v;
+                        let cb = on_toggle_indicator.clone();
+                        e = e.child(
+                            div()
+                                .id(format!("macd-var-{}-{v:?}", instance_id))
+                                .px_1p5()
+                                .cursor_pointer()
+                                .when(v == variant, |x| x.text_color(ACCENT))
+                                .child(v.label())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cb(this, IndicatorAction::MacdVariant(instance_id, v), cx)
+                                })),
+                        );
+                    }
+                    for (ch, val) in [('F', fast), ('S', slow), ('G', signal)] {
+                        for delta in [-1, 1] {
+                            let cb = on_toggle_indicator.clone();
+                            e = e.child(
+                                div()
+                                    .id(format!("macd-{ch}-{delta}-{}", instance_id))
+                                    .px_1p5()
+                                    .cursor_pointer()
+                                    .text_color(TEXT)
+                                    .child(if delta < 0 {
+                                        format!("{ch}−")
+                                    } else {
+                                        format!("{ch}+")
+                                    })
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        cb(
+                                            this,
+                                            IndicatorAction::MacdParam(instance_id, ch, delta),
+                                            cx,
+                                        )
+                                    })),
+                            );
+                        }
+                        let cb = on_toggle_indicator.clone();
+                        e = e.child(
+                            div()
+                                .id(format!("macd-{ch}-value-{}", instance_id))
+                                .px_1p5()
+                                .cursor_pointer()
+                                .text_color(ACCENT)
+                                .child(val.to_string())
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    cb(this, IndicatorAction::Reset(instance_id), cx)
+                                })),
+                        );
+                    }
+                    row = row.child(e);
                 }
             }
             row
@@ -1728,13 +1948,23 @@ pub fn render_chart_panel<V: 'static>(
             let has_rsi = visible_indicator_series
                 .iter()
                 .any(|(inst, _)| matches!(inst.kind, IndicatorType::Rsi { .. }));
+            let has_macd = visible_indicator_series
+                .iter()
+                .any(|(inst, _)| matches!(inst.kind, IndicatorType::Macd { .. }));
+            let macd_area_h = if has_macd {
+                (plot_height * 0.22).clamp(58.0, 82.0)
+            } else {
+                0.0
+            };
+            let macd_gap = if has_macd { 8.0 } else { 0.0 };
             let rsi_area_h = if has_rsi {
                 (plot_height * 0.20).clamp(48.0, 80.0)
             } else {
                 0.0
             };
             let rsi_gap = if has_rsi { 8.0 } else { 0.0 };
-            let upper_height = (plot_height - rsi_area_h - rsi_gap).max(40.0);
+            let upper_height =
+                (plot_height - rsi_area_h - rsi_gap - macd_area_h - macd_gap).max(40.0);
             let vol_area_h = if has_volume {
                 (upper_height * VOL_HEIGHT_FRAC).max(20.0)
             } else {
@@ -2534,9 +2764,62 @@ pub fn render_chart_panel<V: 'static>(
                 let color = c(inst.color_hex);
                 match inst.kind {
                     IndicatorType::Atr { .. } => {}
+                    IndicatorType::Macd { .. } => {}
+                    IndicatorType::Bollinger { .. } => {
+                        let Some((_, bands)) =
+                            indicator_bands.iter().find(|(id, _)| *id == inst.id)
+                        else {
+                            continue;
+                        };
+                        let upper = bands
+                            .upper
+                            .get(visible_range_for_canvas.clone())
+                            .unwrap_or(&[]);
+                        let lower = bands
+                            .lower
+                            .get(visible_range_for_canvas.clone())
+                            .unwrap_or(&[]);
+                        let middle = bands
+                            .middle
+                            .get(visible_range_for_canvas.clone())
+                            .unwrap_or(&[]);
+                        paint_series_line(
+                            window,
+                            upper,
+                            plot_left,
+                            slot_w,
+                            plot_top,
+                            price_bottom,
+                            1.0,
+                            with_alpha(color, 0.72),
+                            |v| scale.price_to_y(v),
+                        );
+                        paint_series_line(
+                            window,
+                            lower,
+                            plot_left,
+                            slot_w,
+                            plot_top,
+                            price_bottom,
+                            1.0,
+                            with_alpha(color, 0.72),
+                            |v| scale.price_to_y(v),
+                        );
+                        paint_series_line(
+                            window,
+                            middle,
+                            plot_left,
+                            slot_w,
+                            plot_top,
+                            price_bottom,
+                            1.0,
+                            with_alpha(MUTED, 0.75),
+                            |v| scale.price_to_y(v),
+                        );
+                    }
                     IndicatorType::Rsi { .. } => {
-                        let rsi_top = plot_top + plot_height - rsi_area_h;
-                        let rsi_bottom = plot_top + plot_height;
+                        let rsi_bottom = plot_top + plot_height - macd_area_h - macd_gap;
+                        let rsi_top = rsi_bottom - rsi_area_h;
                         paint_series_line(
                             window,
                             series,
@@ -2565,8 +2848,8 @@ pub fn render_chart_panel<V: 'static>(
 
             if has_rsi {
                 // Multiple RSI instances share this single oscillator sub-pane.
-                let rsi_top = plot_top + plot_height - rsi_area_h;
-                let rsi_bottom = plot_top + plot_height;
+                let rsi_bottom = plot_top + plot_height - macd_area_h - macd_gap;
+                let rsi_top = rsi_bottom - rsi_area_h;
                 let rsi_to_y =
                     |value: f64| rsi_bottom - (value.clamp(0.0, 100.0) as f32 / 100.0) * rsi_area_h;
                 let rsi_color = c(0xf472b6);
@@ -2652,6 +2935,140 @@ pub fn render_chart_panel<V: 'static>(
                         );
                         label_x += 82.0;
                     }
+                }
+            }
+
+            if has_macd {
+                let top = plot_top + plot_height - macd_area_h;
+                let bottom = plot_top + plot_height;
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(plot_left), px(top - 4.0)),
+                        size(px(plot_width), px(1.0)),
+                    ),
+                    AXIS_LINE_COLOR,
+                ));
+                let mut label_x = plot_left + 4.0;
+                let mid = (top + bottom) * 0.5;
+                crate::overlays::paint_dashed_hline(
+                    window,
+                    plot_left,
+                    plot_left + plot_width,
+                    mid,
+                    1.0,
+                    4.0,
+                    4.0,
+                    with_alpha(MUTED, 0.65),
+                );
+                for (inst, _) in visible_indicator_series
+                    .iter()
+                    .filter(|(i, _)| matches!(i.kind, IndicatorType::Macd { .. }))
+                {
+                    let IndicatorType::Macd {
+                        fast,
+                        slow,
+                        signal,
+                        variant,
+                    } = inst.kind
+                    else {
+                        continue;
+                    };
+                    let Some((_, result)) = indicator_macd.iter().find(|(id, _)| *id == inst.id)
+                    else {
+                        continue;
+                    };
+                    let macd_line = result
+                        .macd
+                        .get(visible_range_for_canvas.clone())
+                        .unwrap_or(&[]);
+                    let signal_line = result
+                        .signal
+                        .get(visible_range_for_canvas.clone())
+                        .unwrap_or(&[]);
+                    let histogram = result
+                        .histogram
+                        .get(visible_range_for_canvas.clone())
+                        .unwrap_or(&[]);
+                    let maxv = macd_line
+                        .iter()
+                        .chain(signal_line.iter())
+                        .chain(histogram.iter())
+                        .flatten()
+                        .filter(|v| v.is_finite())
+                        .map(|v| v.abs())
+                        .fold(0.0_f64, f64::max)
+                        .max(1e-9);
+                    let y = |v: f64| mid - (v / maxv) as f32 * (macd_area_h * 0.42);
+                    for (idx, h) in histogram.iter().enumerate() {
+                        if let Some(h) = h.filter(|x| x.is_finite()) {
+                            let x = plot_left + (idx as f32 + 0.18) * slot_w;
+                            let yy = y(h);
+                            let bar = Bounds::new(
+                                point(px(x), px(yy.min(mid))),
+                                size(px((slot_w * 0.64).max(1.0)), px((yy - mid).abs().max(1.0))),
+                            );
+                            window.paint_quad(fill(
+                                bar,
+                                if h >= 0.0 { c(0x34d399) } else { c(0xfb7185) },
+                            ));
+                        }
+                    }
+                    paint_series_line(
+                        window,
+                        macd_line,
+                        plot_left,
+                        slot_w,
+                        top,
+                        bottom,
+                        1.4,
+                        c(inst.color_hex),
+                        y,
+                    );
+                    paint_series_line(
+                        window,
+                        signal_line,
+                        plot_left,
+                        slot_w,
+                        top,
+                        bottom,
+                        1.1,
+                        c(0xfbbf24),
+                        y,
+                    );
+                    let latest = macd_line
+                        .iter()
+                        .rev()
+                        .find_map(|v| *v)
+                        .filter(|v| v.is_finite())
+                        .map(|v| format!("{v:.3}"))
+                        .unwrap_or_else(|| "—".to_string());
+                    let kind = match variant {
+                        MacdVariant::ClassicEma => "Classic",
+                        MacdVariant::ZeroLagDema => "Zero-Lag",
+                        MacdVariant::Sma => "SMA",
+                    };
+                    let msg = SharedString::from(format!(
+                        "MACD({fast},{slow},{signal} · {kind}) {latest}"
+                    ));
+                    let run = TextRun {
+                        len: msg.len(),
+                        font: font("sans-serif"),
+                        color: c(inst.color_hex).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(msg, px(9.5), &[run], None);
+                    let label_width = f32::from(line.width());
+                    let _ = line.paint(
+                        point(px(label_x), px(top + 1.0)),
+                        px(12.0),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    label_x += label_width + 12.0;
                 }
             }
 

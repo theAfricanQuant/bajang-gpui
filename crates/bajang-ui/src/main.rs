@@ -746,9 +746,10 @@ impl BajangApp {
                 div()
                     .id("ib-bars-dropdown")
                     .flex()
-                    .flex_col()
-                    .max_h(px(240.))
-                    .overflow_y_scroll()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_1()
+                    .p_1()
                     .bg(CARD)
                     .border_1()
                     .border_color(BORDER)
@@ -768,13 +769,13 @@ impl BajangApp {
                     menu.child(
                         div()
                             .id(format!("ib-bars-{value}"))
-                            .px_2()
+                            .px_1p5()
                             .py_1()
                             .cursor_pointer()
                             .text_xs()
                             .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
                             .when(!selected, |el| el.text_color(TEXT))
-                            .child(format!("IB{value} ({}m)", value * 5))
+                            .child(format!("{value} · {}m", value * 5))
                             .on_click(listener),
                     )
                 },
@@ -1603,11 +1604,25 @@ impl BajangApp {
                     IndicatorAction::AddRsi => {
                         indicators.add_rsi();
                     }
+                    IndicatorAction::AddBb => {
+                        indicators.add_bb();
+                    }
+                    IndicatorAction::AddMacd => {
+                        indicators.add_macd();
+                    }
                     IndicatorAction::Clear => indicators.clear_all(),
                     IndicatorAction::Visible(id) => indicators.toggle_visible(id),
                     IndicatorAction::Edit(id) => indicators.toggle_editing(id),
                     IndicatorAction::Remove(id) => indicators.remove(id),
                     IndicatorAction::MaKind(id, kind) => indicators.set_ma_kind(id, kind),
+                    IndicatorAction::MacdVariant(id, variant) => {
+                        indicators.set_macd_variant(id, variant)
+                    }
+                    IndicatorAction::BbMult(id, delta) => indicators.step_bb_mult(id, delta),
+                    IndicatorAction::BbReset(id) => indicators.reset_bb_mult(id),
+                    IndicatorAction::MacdParam(id, which, delta) => {
+                        indicators.step_macd_param(id, which, delta)
+                    }
                     IndicatorAction::Step(id, delta) => indicators.step_period(id, delta),
                     IndicatorAction::Reset(id) => indicators.reset_period(id),
                 }

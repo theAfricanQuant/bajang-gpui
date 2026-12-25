@@ -1,5 +1,40 @@
 //! Indicator instance state and editing helpers.
+use bajang_core::indicators::MacdVariant;
 use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+enum MacdVariantDto {
+    ClassicEma,
+    ZeroLagDema,
+    Sma,
+}
+impl From<MacdVariant> for MacdVariantDto {
+    fn from(v: MacdVariant) -> Self {
+        match v {
+            MacdVariant::ClassicEma => Self::ClassicEma,
+            MacdVariant::ZeroLagDema => Self::ZeroLagDema,
+            MacdVariant::Sma => Self::Sma,
+        }
+    }
+}
+impl From<MacdVariantDto> for MacdVariant {
+    fn from(v: MacdVariantDto) -> Self {
+        match v {
+            MacdVariantDto::ClassicEma => Self::ClassicEma,
+            MacdVariantDto::ZeroLagDema => Self::ZeroLagDema,
+            MacdVariantDto::Sma => Self::Sma,
+        }
+    }
+}
+mod macd_variant_serde {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(v: &MacdVariant, s: S) -> Result<S::Ok, S::Error> {
+        MacdVariantDto::from(*v).serialize(s)
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<MacdVariant, D::Error> {
+        Ok(MacdVariantDto::deserialize(d)?.into())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MaKind {
@@ -17,10 +52,28 @@ impl MaKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum IndicatorType {
-    Ma { kind: MaKind, period: usize },
+    Ma {
+        kind: MaKind,
+        period: usize,
+    },
     Vwap,
-    Atr { period: usize },
-    Rsi { period: usize },
+    Atr {
+        period: usize,
+    },
+    Rsi {
+        period: usize,
+    },
+    Bollinger {
+        period: usize,
+        std_mult_tenths: usize,
+    },
+    Macd {
+        fast: usize,
+        slow: usize,
+        signal: usize,
+        #[serde(with = "macd_variant_serde")]
+        variant: MacdVariant,
+    },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndicatorInstance {
@@ -84,6 +137,83 @@ impl IndicatorListState {
     pub fn add_rsi(&mut self) -> u64 {
         self.add(IndicatorType::Rsi { period: 14 })
     }
+    pub fn add_bb(&mut self) -> u64 {
+        self.add(IndicatorType::Bollinger {
+            period: 20,
+            std_mult_tenths: 20,
+        })
+    }
+    pub fn add_macd(&mut self) -> u64 {
+        self.add(IndicatorType::Macd {
+            fast: 12,
+            slow: 26,
+            signal: 9,
+            variant: MacdVariant::ClassicEma,
+        })
+    }
+    pub fn set_macd_variant(&mut self, id: u64, variant: MacdVariant) {
+        if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
+            if let IndicatorType::Macd {
+                fast, slow, signal, ..
+            } = i.kind
+            {
+                i.kind = IndicatorType::Macd {
+                    fast,
+                    slow,
+                    signal,
+                    variant,
+                };
+            }
+        }
+    }
+    pub fn step_bb_mult(&mut self, id: u64, delta: isize) {
+        if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
+            if let IndicatorType::Bollinger {
+                period,
+                std_mult_tenths,
+            } = i.kind
+            {
+                i.kind = IndicatorType::Bollinger {
+                    period,
+                    std_mult_tenths: (std_mult_tenths as isize + delta).clamp(5, 50) as usize,
+                };
+            }
+        }
+    }
+    pub fn reset_bb_mult(&mut self, id: u64) {
+        if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
+            if let IndicatorType::Bollinger { period, .. } = i.kind {
+                i.kind = IndicatorType::Bollinger {
+                    period,
+                    std_mult_tenths: 20,
+                };
+            }
+        }
+    }
+    pub fn step_macd_param(&mut self, id: u64, which: char, delta: isize) {
+        if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
+            if let IndicatorType::Macd {
+                mut fast,
+                mut slow,
+                mut signal,
+                variant,
+            } = i.kind
+            {
+                let p = match which {
+                    'F' | 'f' => &mut fast,
+                    'S' | 's' => &mut slow,
+                    _ => &mut signal,
+                };
+                *p = (*p as isize + delta).clamp(1, 100) as usize;
+                i.kind = IndicatorType::Macd {
+                    fast,
+                    slow,
+                    signal,
+                    variant,
+                };
+            }
+        }
+    }
     pub fn toggle_visible(&mut self, id: u64) {
         if let Some(i) = self.items.iter_mut().find(|i| i.id == id) {
             i.visible = !i.visible;
@@ -140,6 +270,24 @@ impl IndicatorListState {
                 IndicatorType::Rsi { period } => IndicatorType::Rsi {
                     period: step(period, 100),
                 },
+                IndicatorType::Bollinger {
+                    period,
+                    std_mult_tenths,
+                } => IndicatorType::Bollinger {
+                    period: step(period, 200),
+                    std_mult_tenths,
+                },
+                IndicatorType::Macd {
+                    fast,
+                    slow,
+                    signal,
+                    variant,
+                } => IndicatorType::Macd {
+                    fast: step(fast, 100),
+                    slow: step(slow, 100),
+                    signal: step(signal, 100),
+                    variant,
+                },
                 v => v,
             };
         }
@@ -150,6 +298,18 @@ impl IndicatorListState {
                 IndicatorType::Ma { kind, .. } => IndicatorType::Ma { kind, period: 20 },
                 IndicatorType::Atr { .. } => IndicatorType::Atr { period: 14 },
                 IndicatorType::Rsi { .. } => IndicatorType::Rsi { period: 14 },
+                IndicatorType::Bollinger {
+                    std_mult_tenths, ..
+                } => IndicatorType::Bollinger {
+                    period: 20,
+                    std_mult_tenths,
+                },
+                IndicatorType::Macd { variant, .. } => IndicatorType::Macd {
+                    fast: 12,
+                    slow: 26,
+                    signal: 9,
+                    variant,
+                },
                 v => v,
             };
         }
@@ -257,5 +417,63 @@ mod tests {
         assert_eq!(s.items[2].kind, IndicatorType::Rsi { period: 100 });
         s.reset_period(c);
         assert_eq!(s.items[2].kind, IndicatorType::Rsi { period: 14 });
+    }
+    #[test]
+    fn bb_macd_helpers_and_variant_cycle() {
+        let mut s = IndicatorListState::default();
+        let bb = s.add_bb();
+        assert_eq!(
+            s.items[0].kind,
+            IndicatorType::Bollinger {
+                period: 20,
+                std_mult_tenths: 20
+            }
+        );
+        s.step_bb_mult(bb, 99);
+        assert_eq!(
+            s.items[0].kind,
+            IndicatorType::Bollinger {
+                period: 20,
+                std_mult_tenths: 50
+            }
+        );
+        s.step_bb_mult(bb, -99);
+        assert_eq!(
+            s.items[0].kind,
+            IndicatorType::Bollinger {
+                period: 20,
+                std_mult_tenths: 5
+            }
+        );
+        let id = s.add_macd();
+        assert_eq!(
+            s.items[1].kind,
+            IndicatorType::Macd {
+                fast: 12,
+                slow: 26,
+                signal: 9,
+                variant: MacdVariant::ClassicEma
+            }
+        );
+        for variant in [
+            MacdVariant::ZeroLagDema,
+            MacdVariant::Sma,
+            MacdVariant::ClassicEma,
+        ] {
+            s.set_macd_variant(id, variant);
+            assert!(matches!(s.items[1].kind,IndicatorType::Macd{variant:v,..} if v==variant));
+        }
+    }
+    #[test]
+    fn serde_round_trip_keeps_legacy_items_and_new_variants() {
+        let legacy = r#"{"items":[{"id":7,"kind":{"Ma":{"kind":"Sma","period":50}},"visible":true,"color_hex":16755233}]}"#;
+        let mut s: IndicatorListState = serde_json::from_str(legacy).unwrap();
+        assert_eq!(s.items.len(), 1);
+        s.reset_ephemeral_and_ids();
+        s.add_bb();
+        s.add_macd();
+        let encoded = serde_json::to_string(&s).unwrap();
+        let decoded: IndicatorListState = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.items, s.items);
     }
 }
