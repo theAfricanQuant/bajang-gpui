@@ -28,9 +28,9 @@ use crate::extra_studies::{
 };
 use crate::indicator_ui::{IndicatorInstance, IndicatorListState, IndicatorType, MaKind};
 use crate::overlays::{
-    compute_overlays, format_header_badge, paint_overlay_lines_and_markers, paint_session_boxes,
-    study_style, visible_overlay_levels, with_alpha, OverlayComputation, OverlayToggles,
-    StudyOverlayStyle, DEFAULT_IB_BARS,
+    compute_overlays, format_header_badge, paint_overlay_lines_and_markers,
+    paint_selected_overlay_levels, paint_session_boxes, study_style, visible_overlay_levels,
+    with_alpha, OverlayComputation, OverlayToggles, StudyOverlayStyle, DEFAULT_IB_BARS,
 };
 use crate::persist::ChartTemplate;
 use crate::theme::{
@@ -2539,11 +2539,26 @@ pub fn render_chart_panel<V: 'static>(
             );
 
             // Slice 8b IB extras: quadrant midlines + ±1.0x IB-width projections
+            // Legacy fixture painter remains wired for its existing helper API;
+            // the individual selected levels are painted immediately below.
             paint_ib_quadrants_and_ext(
                 window,
                 &overlays_for_canvas,
                 &visible_range_for_canvas,
                 &toggles_for_canvas,
+                &style_for_canvas,
+                plot_left,
+                plot_width,
+                plot_top,
+                price_area_h,
+                slot_w,
+                |p| scale.price_to_y(p),
+            );
+            paint_selected_overlay_levels(
+                window,
+                &overlays_for_canvas,
+                &visible_range_for_canvas,
+                toggles_for_canvas.levels,
                 &style_for_canvas,
                 plot_left,
                 plot_width,

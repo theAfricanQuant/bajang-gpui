@@ -27,14 +27,44 @@ pub fn clamp_ib_bars(n: usize) -> usize {
 pub struct OverlayToggles {
     pub session_box: bool,
     pub ib_levels: bool,
-    pub half_ext: bool,
     pub break_markers: bool,
-    /// Slice 8b: subtle 25% / 50% / 75% midlines inside the IB range.
-    /// Off by default.
+    pub levels: OverlayLevels,
+    // Kept for the extra-study module's existing fixture API.
+    pub half_ext: bool,
     pub quadrants: bool,
-    /// Slice 8b: ±1.0× IB-width projection lines beyond IB High/Low.
-    /// Off by default.
     pub ext_1x: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OverlayLevels {
+    pub quad_25: bool,
+    pub quad_50: bool,
+    pub quad_75: bool,
+    pub ext_05: bool,
+    pub ext_10: bool,
+    pub ext_15: bool,
+    pub ext_20: bool,
+}
+
+impl OverlayLevels {
+    pub fn active_count(&self) -> usize {
+        [
+            self.quad_25,
+            self.quad_50,
+            self.quad_75,
+            self.ext_05,
+            self.ext_10,
+            self.ext_15,
+            self.ext_20,
+        ]
+        .into_iter()
+        .filter(|enabled| *enabled)
+        .count()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.active_count() == 0
+    }
 }
 
 impl Default for OverlayToggles {
@@ -42,8 +72,9 @@ impl Default for OverlayToggles {
         Self {
             session_box: true,
             ib_levels: true,
-            half_ext: true,
-            break_markers: true,
+            break_markers: false,
+            levels: OverlayLevels::default(),
+            half_ext: false,
             quadrants: false,
             ext_1x: false,
         }
@@ -54,15 +85,13 @@ impl Default for OverlayToggles {
 pub enum OverlayLayer {
     SessionBox,
     IbLevels,
-    HalfExt,
     BreakMarkers,
 }
 
 impl OverlayLayer {
-    pub const ALL: [OverlayLayer; 4] = [
+    pub const ALL: [OverlayLayer; 3] = [
         OverlayLayer::SessionBox,
         OverlayLayer::IbLevels,
-        OverlayLayer::HalfExt,
         OverlayLayer::BreakMarkers,
     ];
 
@@ -70,7 +99,6 @@ impl OverlayLayer {
         match self {
             OverlayLayer::SessionBox => "Session Box",
             OverlayLayer::IbLevels => "IB High/Low",
-            OverlayLayer::HalfExt => "0.5x Ext",
             OverlayLayer::BreakMarkers => "Break Markers",
         }
     }
@@ -79,7 +107,6 @@ impl OverlayLayer {
         match self {
             OverlayLayer::SessionBox => toggles.session_box,
             OverlayLayer::IbLevels => toggles.ib_levels,
-            OverlayLayer::HalfExt => toggles.half_ext,
             OverlayLayer::BreakMarkers => toggles.break_markers,
         }
     }
@@ -88,7 +115,6 @@ impl OverlayLayer {
         match self {
             OverlayLayer::SessionBox => toggles.session_box = !toggles.session_box,
             OverlayLayer::IbLevels => toggles.ib_levels = !toggles.ib_levels,
-            OverlayLayer::HalfExt => toggles.half_ext = !toggles.half_ext,
             OverlayLayer::BreakMarkers => toggles.break_markers = !toggles.break_markers,
         }
     }
@@ -690,7 +716,7 @@ pub fn visible_overlay_levels(
     visible_range: &std::ops::Range<usize>,
     toggles: &OverlayToggles,
 ) -> Vec<f64> {
-    if !toggles.ib_levels && !toggles.half_ext && !toggles.session_box && !toggles.ext_1x {
+    if !toggles.ib_levels && !toggles.session_box && toggles.levels.is_empty() {
         return Vec::new();
     }
     let mut levels = Vec::new();
@@ -702,17 +728,41 @@ pub fn visible_overlay_levels(
             levels.push(ov.ib_high);
             levels.push(ov.ib_low);
         }
-        if toggles.half_ext {
-            levels.push(ov.half_ext_up);
-            levels.push(ov.half_ext_down);
-        }
-        if toggles.ext_1x {
-            let width = ov.ib_high - ov.ib_low;
-            levels.push(ov.ib_high + width);
-            levels.push(ov.ib_low - width);
-        }
+        levels.extend(selected_overlay_prices(ov, toggles.levels));
     }
     levels
+}
+
+/// Returns only selected quadrant and extension prices for an IB overlay.
+pub fn selected_overlay_prices(ov: &IbOverlay, levels: OverlayLevels) -> Vec<f64> {
+    let width = ov.ib_high - ov.ib_low;
+    let mut prices = Vec::with_capacity(levels.active_count() * 2);
+    for (enabled, fraction) in [
+        (levels.quad_25, 0.25),
+        (levels.quad_50, 0.5),
+        (levels.quad_75, 0.75),
+    ] {
+        if enabled {
+            prices.push(ov.ib_low + width * fraction);
+        }
+    }
+    for (enabled, multiple) in [
+        (levels.ext_05, 0.5),
+        (levels.ext_10, 1.0),
+        (levels.ext_15, 1.5),
+        (levels.ext_20, 2.0),
+    ] {
+        if enabled {
+            if multiple == 0.5 {
+                prices.push(ov.half_ext_up);
+                prices.push(ov.half_ext_down);
+            } else {
+                prices.push(ov.ib_high + width * multiple);
+                prices.push(ov.ib_low - width * multiple);
+            }
+        }
+    }
+    prices
 }
 
 /// Paints a horizontal dashed line inside `[x_start, x_end]`.
@@ -846,16 +896,6 @@ pub fn paint_overlay_lines_and_markers(
             continue;
         }
 
-        // 0.5x IB extension dashed lines
-        if toggles.half_ext {
-            for ext_price in [ov.half_ext_up, ov.half_ext_down] {
-                let y = price_to_y(ext_price);
-                if y >= plot_top && y <= plot_bottom {
-                    paint_dashed_hline(window, x1, x2, y, 1.0, 6.0, 4.0, style.ext_color);
-                }
-            }
-        }
-
         // Crisp IB High / Low solid lines
         if toggles.ib_levels {
             for level in [ov.ib_high, ov.ib_low] {
@@ -951,12 +991,116 @@ pub fn paint_overlay_lines_and_markers(
     }
 }
 
+/// Paints individually selected quadrants and IB width extensions.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_selected_overlay_levels(
+    window: &mut Window,
+    overlays: &[IbOverlay],
+    visible_range: &std::ops::Range<usize>,
+    levels: OverlayLevels,
+    style: &StudyOverlayStyle,
+    plot_left: f32,
+    plot_width: f32,
+    plot_top: f32,
+    price_area_h: f32,
+    slot_w: f32,
+    price_to_y: impl Fn(f64) -> f32,
+) {
+    if levels.is_empty() {
+        return;
+    }
+    let right = plot_left + plot_width;
+    let bottom = plot_top + price_area_h;
+    for ov in overlays {
+        if ov.session_end_idx <= visible_range.start || ov.ib_start_idx >= visible_range.end {
+            continue;
+        }
+        let start = ov.ib_start_idx.saturating_sub(visible_range.start);
+        let end = ov
+            .session_end_idx
+            .saturating_sub(visible_range.start)
+            .min(visible_range.len());
+        let x1 = (plot_left + start as f32 * slot_w).clamp(plot_left, right);
+        let x2 = (plot_left + end as f32 * slot_w).clamp(plot_left, right);
+        if x2 <= x1 {
+            continue;
+        }
+        let prices = selected_overlay_prices(ov, levels);
+        for (index, price) in prices.into_iter().enumerate() {
+            let y = price_to_y(price);
+            if y >= plot_top && y <= bottom {
+                let extension = index
+                    >= usize::from(levels.quad_25)
+                        + usize::from(levels.quad_50)
+                        + usize::from(levels.quad_75);
+                paint_dashed_hline(
+                    window,
+                    x1,
+                    x2,
+                    y,
+                    1.0,
+                    if extension { 6.0 } else { 3.0 },
+                    4.0,
+                    with_alpha(style.ext_color, if extension { 0.60 } else { 0.35 }),
+                );
+            }
+        }
+    }
+}
+
 // ------------------------------------------------------------------ tests ---
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bajang_core::studies::{august_london_study, august_new_york_study, june_study};
+
+    #[::core::prelude::v1::test]
+    fn overlay_level_defaults_and_draft_apply_semantics() {
+        let defaults = OverlayToggles::default();
+        assert!(defaults.session_box);
+        assert!(defaults.ib_levels);
+        assert!(!defaults.break_markers);
+        assert!(defaults.levels.is_empty());
+        assert_eq!(defaults.levels.active_count(), 0);
+
+        let live = defaults.levels;
+        let mut draft = live;
+        draft.quad_50 = true;
+        assert_eq!(live.active_count(), 0); // Cancel discards the draft.
+        let applied = draft; // OK commits the draft.
+        assert!(applied.quad_50);
+        assert_eq!(applied.active_count(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn selected_overlay_prices_emit_only_checked_levels() {
+        let ov = IbOverlay {
+            date: "test".into(),
+            study_label: "test",
+            is_fixture: false,
+            ib_start_idx: 0,
+            ib_end_idx: 1,
+            session_end_idx: 2,
+            ib_high: 110.0,
+            ib_low: 100.0,
+            half_ext_up: 115.0,
+            half_ext_down: 95.0,
+            outcome: Outcome::NoBreak,
+            reached_half_ib_ext: false,
+            first_break_up_idx: None,
+            first_break_down_idx: None,
+        };
+        let prices = selected_overlay_prices(
+            &ov,
+            OverlayLevels {
+                quad_25: true,
+                ext_15: true,
+                ..OverlayLevels::default()
+            },
+        );
+        assert_eq!(prices, vec![102.5, 125.0, 85.0]);
+    }
 
     fn make_bar(ts: i64, open: f64, high: f64, low: f64, close: f64) -> Bar {
         Bar {

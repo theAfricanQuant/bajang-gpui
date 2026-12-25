@@ -14,7 +14,7 @@ use bajang_core::ib_stats::{compute_ib_by_color, compute_ib_stats, IbSession, We
 use bajang_core::storage::{
     merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
 };
-use bajang_core::studies::{august_london_study, august_new_york_study, june_study, Study};
+use bajang_core::studies::{august_london_study, august_new_york_study, Study};
 use bajang_core::validation::{
     compute_journal_stats, format_r, validate_practice_draft, JournalStats,
 };
@@ -29,7 +29,7 @@ use extra_studies::ExtraStudy;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_platform::application;
-use overlays::{clamp_ib_bars, study_style, OverlayLayer, MAX_IB_BARS, MIN_IB_BARS};
+use overlays::{clamp_ib_bars, study_style, OverlayLayer, OverlayLevels, MAX_IB_BARS, MIN_IB_BARS};
 use persist::ChartPersistState;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,7 +73,6 @@ fn build_study_defs() -> Vec<StudyDef> {
     let mut defs = vec![
         session("London Open", august_london_study()),
         session("New York Open", august_new_york_study()),
-        session("June (illustrative)", june_study()),
     ];
     for study in ExtraStudy::ALL {
         defs.push(extra(study.label(), study));
@@ -204,6 +203,8 @@ struct BajangApp {
     center_view: AppView,
     studies_open: bool,
     ib_dropdown_open: bool,
+    levels_dropdown_open: bool,
+    draft_overlay_levels: OverlayLevels,
     symbol_dropdown_open: bool,
     journal_open: bool,
     entries: Vec<JournalEntry>,
@@ -231,15 +232,9 @@ impl BajangApp {
         let session = default_session_for_symbol(asset.symbol);
         self.stats_state.session = session;
 
-        let active_is_june = self
-            .defs
-            .get(self.active_study)
-            .is_some_and(|def| def.label == "June (illustrative)");
-        if !active_is_june {
-            self.active_study = study_index_for_session(&self.defs, session);
-            if let Some(study) = self.defs[self.active_study].study.as_ref() {
-                self.chart.on_study_changed(study);
-            }
+        self.active_study = study_index_for_session(&self.defs, session);
+        if let Some(study) = self.defs[self.active_study].study.as_ref() {
+            self.chart.on_study_changed(study);
         }
     }
 
@@ -330,6 +325,8 @@ impl BajangApp {
             center_view: AppView::Chart,
             studies_open: true,
             ib_dropdown_open: false,
+            levels_dropdown_open: false,
+            draft_overlay_levels: OverlayLevels::default(),
             symbol_dropdown_open: false,
             journal_open: true,
             entries,
@@ -656,7 +653,14 @@ impl BajangApp {
                 let active = index == self.active_study;
                 let title = def.label;
                 let (instrument, accent) = match &def.study {
-                    Some(study) => (study.instrument.clone(), study_style(study).accent),
+                    Some(study) => (
+                        if def.label == "New York Open" {
+                            "New York session".to_string()
+                        } else {
+                            "London session".to_string()
+                        },
+                        study_style(study).accent,
+                    ),
                     None => (
                         def.extra.map(|e| e.subtitle()).unwrap_or("").to_string(),
                         def.extra.map(|e| e.accent()).unwrap_or(ACCENT),
@@ -780,64 +784,157 @@ impl BajangApp {
                 )
             },
         );
-        // Slice 8b: IB-specific toggle chips (Quadrants / 1.0x Ext), only
-        // meaningful while a session (IB) study is selected.
-        let ib_extras = self.defs[self.active_study].study.is_some().then(|| {
-            let chip_specs = [
-                ("Quadrants", toggles.quadrants),
-                ("1.0x Ext", toggles.ext_1x),
+        let levels_button = self.defs[self.active_study].study.is_some().then(|| {
+            let count = toggles.levels.active_count();
+            let listener = cx.listener(
+                |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                    if !this.levels_dropdown_open {
+                        this.draft_overlay_levels = this.chart.overlay_toggles.levels;
+                    }
+                    this.levels_dropdown_open = !this.levels_dropdown_open;
+                    cx.notify();
+                },
+            );
+            div()
+                .id("quadrants-extensions-toggle")
+                .w_full()
+                .px_2()
+                .py_2()
+                .rounded_md()
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text_xs()
+                .bg(ROW_ALT)
+                .border_1()
+                .border_color(BORDER)
+                .text_color(TEXT)
+                .child(if count == 0 {
+                    "Quadrants & Extensions ▾".to_string()
+                } else {
+                    format!("Quadrants & Extensions ({count}) ▾")
+                })
+                .on_click(listener)
+        });
+        let levels_menu = (self.levels_dropdown_open
+            && self.defs[self.active_study].study.is_some())
+        .then(|| {
+            let specs = [
+                ("Q1 (25%)", 0),
+                ("Q2 (50% Mid)", 1),
+                ("Q3 (75%)", 2),
+                ("0.5x Ext", 3),
+                ("1.0x Ext", 4),
+                ("1.5x Ext", 5),
+                ("2.0x Ext", 6),
             ];
-            chip_specs.into_iter().enumerate().fold(
-                div().flex().flex_row().gap_1(),
-                |row, (i, (label, enabled))| {
+            let mut menu = div()
+                .id("quadrants-extensions-menu")
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER);
+            for (group, range) in [("Quadrants", 0..3), ("Extensions", 3..7)] {
+                menu = menu.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(MUTED)
+                        .child(group),
+                );
+                for (label, index) in specs[range].iter().copied() {
+                    let selected = match index {
+                        0 => self.draft_overlay_levels.quad_25,
+                        1 => self.draft_overlay_levels.quad_50,
+                        2 => self.draft_overlay_levels.quad_75,
+                        3 => self.draft_overlay_levels.ext_05,
+                        4 => self.draft_overlay_levels.ext_10,
+                        5 => self.draft_overlay_levels.ext_15,
+                        _ => self.draft_overlay_levels.ext_20,
+                    };
                     let listener = cx.listener(
-                        move |this: &mut Self,
-                              _: &ClickEvent,
-                              _: &mut Window,
-                              cx: &mut Context<Self>| {
-                            if i == 0 {
-                                this.chart.overlay_toggles.quadrants =
-                                    !this.chart.overlay_toggles.quadrants;
-                            } else {
-                                this.chart.overlay_toggles.ext_1x =
-                                    !this.chart.overlay_toggles.ext_1x;
+                        move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                            let level = &mut this.draft_overlay_levels;
+                            match index {
+                                0 => level.quad_25 = !level.quad_25,
+                                1 => level.quad_50 = !level.quad_50,
+                                2 => level.quad_75 = !level.quad_75,
+                                3 => level.ext_05 = !level.ext_05,
+                                4 => level.ext_10 = !level.ext_10,
+                                5 => level.ext_15 = !level.ext_15,
+                                _ => level.ext_20 = !level.ext_20,
                             }
                             cx.notify();
                         },
                     );
-                    row.child(
+                    menu = menu.child(
                         div()
-                            .id(format!("ib-extra-toggle-{i}"))
+                            .id(format!("overlay-level-{index}"))
                             .flex()
-                            .flex_row()
                             .items_center()
-                            .gap_1p5()
+                            .gap_2()
+                            .px_1()
+                            .py_1()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .text_color(if selected { TEXT } else { MUTED })
+                            .child(if selected { "☑" } else { "□" })
+                            .child(label)
+                            .on_click(listener),
+                    );
+                }
+            }
+            let cancel = cx.listener(
+                |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                    this.levels_dropdown_open = false;
+                    cx.notify();
+                },
+            );
+            let apply = cx.listener(
+                |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                    this.chart.overlay_toggles.levels = this.draft_overlay_levels;
+                    this.levels_dropdown_open = false;
+                    cx.notify();
+                },
+            );
+            menu.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .justify_between()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        div()
+                            .id("overlay-level-cancel")
                             .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .text_color(MUTED)
+                            .child("Cancel")
+                            .on_click(cancel),
+                    )
+                    .child(
+                        div()
+                            .id("overlay-level-ok")
+                            .px_3()
                             .py_1()
                             .rounded_md()
                             .cursor_pointer()
                             .text_xs()
-                            .border_1()
-                            .when(enabled, |el| {
-                                el.bg(CARD)
-                                    .border_color(rail_accent)
-                                    .text_color(TEXT)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                            })
-                            .when(!enabled, |el| {
-                                el.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
-                            })
-                            .child(
-                                div()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .when(enabled, |el| el.bg(rail_accent))
-                                    .when(!enabled, |el| el.bg(BORDER)),
-                            )
-                            .child(label)
-                            .on_click(listener),
-                    )
-                },
+                            .whitespace_nowrap()
+                            .bg(ACCENT)
+                            .text_color(ACCENT_DARK)
+                            .child("OK")
+                            .on_click(apply),
+                    ),
             )
         });
         let ib_bars = clamp_ib_bars(self.chart.ib_bars);
@@ -947,7 +1044,8 @@ impl BajangApp {
                             .child("Active overlays"),
                     )
                     .child(overlays)
-                    .when_some(ib_extras, |el, chips| el.child(chips)),
+                    .when_some(levels_button, |el, button| el.child(button))
+                    .when_some(levels_menu, |el, menu| el.child(menu)),
             )
     }
 
@@ -2614,7 +2712,9 @@ fn format_scanner_range(value: f64) -> String {
 
 #[cfg(test)]
 mod scanner_tests {
-    use super::{default_session_for_symbol, format_scanner_range, scanner_likely_outcome};
+    use super::{
+        build_study_defs, default_session_for_symbol, format_scanner_range, scanner_likely_outcome,
+    };
     use bajang_core::ib_stats::{IbSession, IbStatsReport};
 
     fn report(
@@ -2663,6 +2763,16 @@ mod scanner_tests {
                 "{symbol}"
             );
         }
+    }
+
+    #[test]
+    fn studies_sidebar_contains_only_london_and_new_york_sessions() {
+        let visible: Vec<_> = build_study_defs()
+            .into_iter()
+            .filter(|def| def.study.is_some())
+            .map(|def| def.label)
+            .collect();
+        assert_eq!(visible, vec!["London Open", "New York Open"]);
     }
 
     #[test]
