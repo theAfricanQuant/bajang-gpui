@@ -33,6 +33,30 @@ use crate::overlays::{
     study_style, visible_overlay_levels, with_alpha, OverlayComputation, OverlayToggles,
     StudyOverlayStyle, DEFAULT_IB_BARS,
 };
+
+fn latest_overlays_by_session<'a>(
+    overlays: &'a [crate::overlays::IbOverlay],
+    london_enabled: bool,
+    new_york_enabled: bool,
+) -> (
+    Option<&'a crate::overlays::IbOverlay>,
+    Option<&'a crate::overlays::IbOverlay>,
+) {
+    let latest_for = |session: &str, enabled: bool| {
+        enabled
+            .then(|| {
+                overlays
+                    .iter()
+                    .filter(|overlay| overlay.study_label == session)
+                    .max_by_key(|overlay| (overlay.ib_start_idx, overlay.session_end_idx))
+            })
+            .flatten()
+    };
+    (
+        latest_for("London", london_enabled),
+        latest_for("New York", new_york_enabled),
+    )
+}
 use crate::persist::ChartTemplate;
 use crate::theme::{
     c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, ROW_ALT, TEXT,
@@ -1072,7 +1096,7 @@ pub fn render_chart_panel<V: 'static>(
     }
     let extra_data: Option<ExtraStudyData> =
         active_extra.map(|_| ExtraStudyData::compute_with_ib_bars(&state.bars, state.ib_bars));
-    let (overlay_style, mut study_badge_text) = match active_extra {
+    let (overlay_style, study_badge_text) = match active_extra {
         Some(es) => {
             let accent = es.accent();
             (
@@ -1167,11 +1191,28 @@ pub fn render_chart_panel<V: 'static>(
             format_header_badge(active_study, &overlay_comp, state.ib_bars, format_price),
         ),
     };
-    if active_extra.is_none() && enabled_studies.len() > 1 {
-        study_badge_text.push_str(" · LDN + NY");
-    }
+    let london_enabled = active_extra.is_none()
+        && enabled_studies.iter().any(|study| {
+            study.study_key.contains("london-open") || study.study_key.contains("ldn-open")
+        });
+    let new_york_enabled = active_extra.is_none()
+        && enabled_studies.iter().any(|study| {
+            study.study_key.contains("ny-open") || study.study_key.contains("new-york-open")
+        });
+    let study_badge_text = if london_enabled && new_york_enabled {
+        format!("Session IBs · IB{}", state.ib_bars)
+    } else {
+        study_badge_text
+    };
+    let (latest_london, latest_new_york) =
+        latest_overlays_by_session(&overlay_comp.overlays, london_enabled, new_york_enabled);
     let overlay_status_chip = overlay_comp.status_chip.clone();
-    let ib_color_badge = overlay_comp.latest().and_then(|ov| {
+    let ib_color_badge = (if london_enabled && new_york_enabled {
+        None
+    } else {
+        overlay_comp.latest()
+    })
+    .and_then(|ov| {
         let first = state.bars.get(ov.ib_start_idx)?;
         let last = state.bars.get(ov.ib_end_idx.checked_sub(1)?)?;
         let (label, tint) = if last.close > first.open {
@@ -1185,7 +1226,7 @@ pub fn render_chart_panel<V: 'static>(
     });
     // Live StudyStatus pill: Gap Fill uses the core study status; session
     // studies derive Forming / In Play / Completed from the latest overlay.
-    let status_pill: Option<(&'static str, Rgba, Rgba)> = match active_extra {
+    let mut status_pill: Option<(&'static str, Rgba, Rgba)> = match active_extra {
         Some(ExtraStudy::GapFill) => extra_data
             .as_ref()
             .and_then(|d| d.gap_fill)
@@ -1209,6 +1250,42 @@ pub fn render_chart_panel<V: 'static>(
             .and_then(|ov| ib_study_status(ov, &state.bars))
             .map(status_meta),
     };
+    if london_enabled && new_york_enabled {
+        status_pill = None;
+    }
+    let session_outcome = |outcome: Outcome| match outcome {
+        Outcome::SingleUp => "Up",
+        Outcome::SingleDown => "Down",
+        Outcome::DoubleBreak => "Both",
+        Outcome::NoBreak => "No break",
+        Outcome::Excluded => "Excluded",
+    };
+    let london_pill = latest_london.map(|overlay| {
+        (
+            format!(
+                "LDN IB{} · H {} · L {} · {}",
+                state.ib_bars,
+                format_price(overlay.ib_high),
+                format_price(overlay.ib_low),
+                session_outcome(overlay.outcome)
+            ),
+            rgb(0x60a5fa),
+            "Realized outcome of latest London IB (not a forecast)",
+        )
+    });
+    let new_york_pill = latest_new_york.map(|overlay| {
+        (
+            format!(
+                "NY IB{} · H {} · L {} · {}",
+                state.ib_bars,
+                format_price(overlay.ib_high),
+                format_price(overlay.ib_low),
+                session_outcome(overlay.outcome)
+            ),
+            rgb(0xfbbf24),
+            "Realized outcome of latest New York IB (not a forecast)",
+        )
+    });
 
     let ind_active_count = state.indicators.items.len();
     let show_volume_for_canvas = state.show_volume;
@@ -1744,6 +1821,7 @@ pub fn render_chart_panel<V: 'static>(
                 .cursor_pointer()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
                 .bg(CARD)
                 .border_1()
                 .border_color(ACCENT)
@@ -1792,6 +1870,7 @@ pub fn render_chart_panel<V: 'static>(
                 .rounded_md()
                 .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
                 .bg(badge_bg)
                 .text_color(badge_fg)
                 .child(badge_label),
@@ -1809,6 +1888,42 @@ pub fn render_chart_panel<V: 'static>(
                 .text_color(overlay_style.accent)
                 .child(study_badge_text),
         )
+        .when_some(london_pill, |el, (label, tint, tooltip)| {
+            el.child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .bg(rgb(0x172b3b))
+                    .border_1()
+                    .border_color(rgb(0x315675))
+                    .text_color(tint)
+                    .id("chart-london-ib-pill")
+                    .child(label)
+                    .tooltip(move |_, cx| cx.new(|_| DrawingTooltip(tooltip)).into()),
+            )
+        })
+        .when_some(new_york_pill, |el, (label, tint, tooltip)| {
+            el.child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .bg(rgb(0x352a16))
+                    .border_1()
+                    .border_color(rgb(0x73572a))
+                    .text_color(tint)
+                    .id("chart-new-york-ib-pill")
+                    .child(label)
+                    .tooltip(move |_, cx| cx.new(|_| DrawingTooltip(tooltip)).into()),
+            )
+        })
         .when_some(ib_color_badge, |el, (label, tint)| {
             el.child(
                 div()
@@ -1817,6 +1932,7 @@ pub fn render_chart_panel<V: 'static>(
                     .rounded_md()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
                     .bg(ROW_ALT)
                     .text_color(tint)
                     .child(format!("{label} IB")),
@@ -1830,6 +1946,7 @@ pub fn render_chart_panel<V: 'static>(
                     .rounded_md()
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
                     .bg(bg)
                     .text_color(fg)
                     .child(label),
@@ -1842,6 +1959,7 @@ pub fn render_chart_panel<V: 'static>(
                     .py_0p5()
                     .rounded_md()
                     .text_xs()
+                    .whitespace_nowrap()
                     .bg(ROW_ALT)
                     .border_1()
                     .border_color(BORDER)
@@ -3900,6 +4018,47 @@ pub fn render_chart_panel<V: 'static>(
 mod tests {
     use super::*;
     use bajang_core::studies::august_london_study;
+
+    fn test_overlay(session: &'static str, start: usize, end: usize) -> crate::overlays::IbOverlay {
+        crate::overlays::IbOverlay {
+            date: "2026-01-01".into(),
+            study_label: session,
+            is_fixture: false,
+            ib_start_idx: start,
+            ib_end_idx: start + 1,
+            session_end_idx: end,
+            session_end_ts: 0,
+            ib_high: 2.0,
+            ib_low: 1.0,
+            half_ext_up: 2.5,
+            half_ext_down: 0.5,
+            outcome: Outcome::SingleUp,
+            reached_half_ib_ext: true,
+            first_break_up_idx: None,
+            first_break_down_idx: None,
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn latest_overlays_by_session_selects_enabled_latest_per_session() {
+        let london_old = test_overlay("London", 1, 3);
+        let london_latest = test_overlay("London", 4, 8);
+        let ny_latest = test_overlay("New York", 3, 10);
+        let overlays = vec![london_old, ny_latest, london_latest];
+
+        let (london, ny) = latest_overlays_by_session(&overlays, true, false);
+        assert_eq!(london.map(|overlay| overlay.ib_start_idx), Some(4));
+        assert_eq!(ny, None);
+
+        let (london, ny) = latest_overlays_by_session(&overlays, true, true);
+        assert_eq!(london.map(|overlay| overlay.ib_start_idx), Some(4));
+        assert_eq!(ny.map(|overlay| overlay.ib_start_idx), Some(3));
+
+        let only_london = vec![test_overlay("London", 7, 9)];
+        let (london, ny) = latest_overlays_by_session(&only_london, true, true);
+        assert_eq!(london.map(|overlay| overlay.ib_start_idx), Some(7));
+        assert_eq!(ny, None);
+    }
 
     #[::core::prelude::v1::test]
     fn chart_defaults_to_fortress_symbols() {
