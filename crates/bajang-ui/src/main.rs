@@ -685,6 +685,7 @@ impl BajangApp {
                           _: &ClickEvent,
                           _: &mut Window,
                           cx: &mut Context<Self>| {
+                        this.chart.demarkers_open = false;
                         this.active_study = index;
                         this.status = None;
                         if let Some(study) = &this.defs[index].study {
@@ -1538,6 +1539,7 @@ impl BajangApp {
                     this.ib_dropdown_open = false;
                     this.symbol_dropdown_open = false;
                     this.chart.indicators_open = false;
+                    this.chart.demarkers_open = false;
                     this.status = None;
                     cx.notify();
                 },
@@ -1986,6 +1988,7 @@ impl BajangApp {
                 this.ib_dropdown_open = false;
                 this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
+                this.chart.demarkers_open = false;
                 if this.chart.symbol_index != idx {
                     this.apply_asset_session(idx);
                     let old_key = drawings::DrawingStore::key(
@@ -2010,6 +2013,7 @@ impl BajangApp {
                 this.ib_dropdown_open = false;
                 this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
+                this.chart.demarkers_open = false;
                 if this.chart.timeframe != tf {
                     let old_key = drawings::DrawingStore::key(
                         this.chart.active_symbol(),
@@ -2149,6 +2153,7 @@ impl BajangApp {
                 }
             },
             |this, pos, cx| {
+                this.chart.demarkers_open = false;
                 let key = drawings::DrawingStore::key(
                     this.chart.active_symbol(),
                     timeframe_label(this.chart.timeframe),
@@ -2372,6 +2377,14 @@ impl BajangApp {
             |this, cx| {
                 this.chart.show_session_demarcators = !this.chart.show_session_demarcators;
                 this.save_chart_state();
+                cx.notify();
+            },
+            |this, cx| {
+                this.chart.show_weekly_demarkers = !this.chart.show_weekly_demarkers;
+                cx.notify();
+            },
+            |this, cx| {
+                this.chart.demarkers_open = !this.chart.demarkers_open;
                 cx.notify();
             },
             |this, action, cx| {

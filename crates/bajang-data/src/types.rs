@@ -23,6 +23,7 @@ pub enum Timeframe {
     M5,
     M15,
     H1,
+    H4,
     D1,
 }
 
@@ -33,6 +34,7 @@ impl Timeframe {
             Timeframe::M5 => "5m",
             Timeframe::M15 => "15m",
             Timeframe::H1 => "60m",
+            Timeframe::H4 => "4h",
             Timeframe::D1 => "1d",
         }
     }
@@ -44,6 +46,7 @@ impl Timeframe {
             Timeframe::M5 => "5d",
             Timeframe::M15 => "1mo",
             Timeframe::H1 => "3mo",
+            Timeframe::H4 => "6mo",
             Timeframe::D1 => "1y",
         }
     }
@@ -54,6 +57,7 @@ impl Timeframe {
             Timeframe::M5 => "m5",
             Timeframe::M15 => "m15",
             Timeframe::H1 => "h1",
+            Timeframe::H4 => "h4",
             Timeframe::D1 => "d1",
         }
     }

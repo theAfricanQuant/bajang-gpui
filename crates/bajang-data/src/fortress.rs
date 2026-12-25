@@ -92,6 +92,7 @@ pub fn resample_bars(bars: &[Bar], tf: Timeframe) -> Vec<Bar> {
         }
         Timeframe::M15 => 900,
         Timeframe::H1 => 3600,
+        Timeframe::H4 => 14400,
         Timeframe::D1 => 86400,
     };
     let mut sorted = bars.to_vec();
@@ -347,6 +348,8 @@ mod tests {
             }
         );
         assert_eq!(m15[1].timestamp, 1800);
+        assert_eq!(resample_bars(&bars, Timeframe::H4)[0].timestamp, 0);
+        assert_eq!(resample_bars(&bars, Timeframe::H4)[0].high, 21.);
         assert_eq!(
             resample_bars(&bars, Timeframe::H1)[0],
             Bar {
