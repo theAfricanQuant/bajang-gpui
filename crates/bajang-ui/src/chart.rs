@@ -796,6 +796,136 @@ impl ChartState {
 
 // ----------------------------------------------------------------- render ---
 
+struct DrawingTooltip(&'static str);
+impl Render for DrawingTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .text_xs()
+            .text_color(TEXT)
+            .child(self.0)
+    }
+}
+
+fn drawing_rail_icon(tool: DrawingTool) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+            let x = f32::from(bounds.origin.x);
+            let y = f32::from(bounds.origin.y);
+            let mut path = PathBuilder::stroke(px(1.8));
+            match tool {
+                DrawingTool::None => {
+                    path.move_to(point(px(x + 5.), px(y + 3.)));
+                    path.line_to(point(px(x + 5.), px(y + 17.)));
+                    path.line_to(point(px(x + 8.), px(y + 13.)));
+                    path.line_to(point(px(x + 11.), px(y + 18.)));
+                    path.line_to(point(px(x + 13.), px(y + 17.)));
+                    path.line_to(point(px(x + 10.), px(y + 12.)));
+                    path.line_to(point(px(x + 15.), px(y + 12.)));
+                    path.line_to(point(px(x + 5.), px(y + 3.)));
+                }
+                DrawingTool::Box => {
+                    path.move_to(point(px(x + 3.), px(y + 4.)));
+                    path.line_to(point(px(x + 17.), px(y + 4.)));
+                    path.line_to(point(px(x + 17.), px(y + 16.)));
+                    path.line_to(point(px(x + 3.), px(y + 16.)));
+                    path.close();
+                }
+                DrawingTool::Trendline => {
+                    path.move_to(point(px(x + 3.), px(y + 16.)));
+                    path.line_to(point(px(x + 17.), px(y + 4.)));
+                }
+                DrawingTool::VLine => {
+                    path.move_to(point(px(x + 10.), px(y + 3.)));
+                    path.line_to(point(px(x + 10.), px(y + 17.)));
+                }
+                DrawingTool::HLine => {
+                    path.move_to(point(px(x + 3.), px(y + 10.)));
+                    path.line_to(point(px(x + 17.), px(y + 10.)));
+                }
+                DrawingTool::Measure => {
+                    path.move_to(point(px(x + 10.), px(y + 3.)));
+                    path.line_to(point(px(x + 10.), px(y + 17.)));
+                    path.move_to(point(px(x + 7.), px(y + 6.)));
+                    path.line_to(point(px(x + 10.), px(y + 3.)));
+                    path.line_to(point(px(x + 13.), px(y + 6.)));
+                    path.move_to(point(px(x + 7.), px(y + 14.)));
+                    path.line_to(point(px(x + 10.), px(y + 17.)));
+                    path.line_to(point(px(x + 13.), px(y + 14.)));
+                }
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, TEXT);
+            }
+            if matches!(
+                tool,
+                DrawingTool::Trendline | DrawingTool::VLine | DrawingTool::HLine
+            ) {
+                for (dx, dy) in if tool == DrawingTool::Trendline {
+                    vec![(3., 16.), (17., 4.)]
+                } else if tool == DrawingTool::VLine {
+                    vec![(10., 10.)]
+                } else {
+                    vec![(10., 10.)]
+                } {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(x + dx - 1.5), px(y + dy - 1.5)),
+                            size(px(3.), px(3.)),
+                        ),
+                        ACCENT,
+                    ));
+                }
+            }
+        },
+    )
+    .w(px(20.))
+    .h(px(20.))
+}
+
+fn drawing_action_icon(which: u8, color: Rgba) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
+            let x = f32::from(bounds.origin.x);
+            let y = f32::from(bounds.origin.y);
+            let mut path = PathBuilder::stroke(px(1.8));
+            if which == 0 {
+                path.move_to(point(px(x + 15.), px(y + 6.)));
+                path.line_to(point(px(x + 9.), px(y + 6.)));
+                path.line_to(point(px(x + 6.), px(y + 9.)));
+                path.line_to(point(px(x + 6.), px(y + 13.)));
+                path.line_to(point(px(x + 10.), px(y + 16.)));
+                path.move_to(point(px(x + 5.), px(y + 6.)));
+                path.line_to(point(px(x + 9.), px(y + 3.)));
+                path.line_to(point(px(x + 9.), px(y + 9.)));
+            } else {
+                path.move_to(point(px(x + 5.), px(y + 5.)));
+                path.line_to(point(px(x + 15.), px(y + 15.)));
+                path.move_to(point(px(x + 15.), px(y + 5.)));
+                path.line_to(point(px(x + 5.), px(y + 15.)));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, color);
+            }
+            if which == 2 {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x + 3.), px(y + 3.)), size(px(14.), px(14.))),
+                    with_alpha(ACCENT, 0.12),
+                ));
+            }
+        },
+    )
+    .w(px(20.))
+    .h(px(20.))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_chart_panel<V: 'static>(
     state: &ChartState,
@@ -820,6 +950,7 @@ pub fn render_chart_panel<V: 'static>(
     on_toggle_indicator: impl Fn(&mut V, IndicatorAction, &mut Context<V>) + 'static + Clone,
     on_drawing_tool: impl Fn(&mut V, DrawingTool, &mut Context<V>) + 'static + Clone,
     on_drawing_edit: impl Fn(&mut V, bool, &mut Context<V>) + 'static + Clone,
+    on_delete_selected: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_toggle_volume: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_sessions: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_template_action: impl Fn(&mut V, TemplateAction, &mut Context<V>) + 'static + Clone,
@@ -1231,12 +1362,6 @@ pub fn render_chart_panel<V: 'static>(
         .child(symbol_button)
         .child(
             div()
-                .text_xs()
-                .text_color(MUTED)
-                .child("Fortress M5 · local"),
-        )
-        .child(
-            div()
                 .px_2()
                 .py_0p5()
                 .rounded_md()
@@ -1311,24 +1436,28 @@ pub fn render_chart_panel<V: 'static>(
     let symbol_chips = symbol_dropdown_open.then(|| {
         presets.iter().enumerate().fold(
             div()
+                .absolute()
+                .top(px(38.))
+                .left_0()
+                .w(px(190.))
                 .flex()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap_1()
-                .px_3()
-                .py_1p5()
-                .border_b_1()
-                .border_color(BORDER),
+                .flex_col()
+                .gap_0()
+                .p_1()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .rounded_md()
+                .shadow_lg(),
             |row, (idx, preset)| {
                 let active = idx == state.symbol_index;
                 let cb = on_select_symbol.clone();
                 row.child(
                     div()
                         .id(format!("chart-sym-{idx}"))
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
+                        .px_3()
+                        .py_1p5()
+                        .rounded_md()
                         .cursor_pointer()
                         .text_xs()
                         .when(active, |el| {
@@ -1336,12 +1465,7 @@ pub fn render_chart_panel<V: 'static>(
                                 .text_color(ACCENT_DARK)
                                 .font_weight(FontWeight::SEMIBOLD)
                         })
-                        .when(!active, |el| {
-                            el.bg(ROW_ALT)
-                                .border_1()
-                                .border_color(BORDER)
-                                .text_color(MUTED)
-                        })
+                        .when(!active, |el| el.bg(CARD).text_color(MUTED))
                         .child(format!("{} · {}", preset.ticker, preset.label))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cb(this, idx, cx);
@@ -2049,7 +2173,12 @@ pub fn render_chart_panel<V: 'static>(
                         window.paint_path(path, color);
                     }
                 };
-            for item in &drawings_for_canvas.items {
+            for (drawing_idx, item) in drawings_for_canvas.items.iter().enumerate() {
+                let drawing_color = if drawings_for_canvas.selected == Some(drawing_idx) {
+                    c(0xb8e6ff)
+                } else {
+                    ACCENT
+                };
                 match *item {
                     Drawing::VLine { timestamp } => {
                         if let Some(x) = drawing_x(timestamp) {
@@ -2060,7 +2189,17 @@ pub fn render_chart_panel<V: 'static>(
                                         point(px(x), px(yy as f32)),
                                         size(px(1.5), px(5.0)),
                                     ),
-                                    with_alpha(ACCENT, 0.8),
+                                    with_alpha(drawing_color, 0.9),
+                                ));
+                            }
+                            if drawings_for_canvas.selected == Some(drawing_idx) {
+                                let y = plot_top + price_area_h / 2.;
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(x - 3.), px(y - 3.)),
+                                        size(px(6.), px(6.)),
+                                    ),
+                                    c(0xffffff),
                                 ));
                             }
                         }
@@ -2070,7 +2209,7 @@ pub fn render_chart_panel<V: 'static>(
                         for xx in (plot_left as i32..(plot_left + plot_width) as i32).step_by(9) {
                             window.paint_quad(fill(
                                 Bounds::new(point(px(xx as f32), px(y)), size(px(5.0), px(1.5))),
-                                ACCENT,
+                                drawing_color,
                             ));
                         }
                         crate::extra_studies::paint_axis_tag(
@@ -2080,10 +2219,17 @@ pub fn render_chart_panel<V: 'static>(
                             y,
                             PRICE_AXIS_WIDTH,
                             format_price(price).into(),
-                            ACCENT,
+                            drawing_color,
                             ACCENT_DARK,
                             TEXT,
                         );
+                        if drawings_for_canvas.selected == Some(drawing_idx) {
+                            let x = plot_left + plot_width / 2.;
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(x - 3.), px(y - 3.)), size(px(6.), px(6.))),
+                                c(0xffffff),
+                            ));
+                        }
                     }
                     Drawing::Trendline { p1, p2 } | Drawing::Box { p1, p2 } => {
                         if let (Some(x1), Some(x2)) =
@@ -2100,12 +2246,37 @@ pub fn render_chart_panel<V: 'static>(
                                     Bounds::new(point(px(left), px(top)), size(px(w), px(h))),
                                     with_alpha(ACCENT, 0.10),
                                 ));
-                                paint_segment(window, left, top, left + w, top, ACCENT);
-                                paint_segment(window, left, top + h, left + w, top + h, ACCENT);
-                                paint_segment(window, left, top, left, top + h, ACCENT);
-                                paint_segment(window, left + w, top, left + w, top + h, ACCENT);
+                                paint_segment(window, left, top, left + w, top, drawing_color);
+                                paint_segment(
+                                    window,
+                                    left,
+                                    top + h,
+                                    left + w,
+                                    top + h,
+                                    drawing_color,
+                                );
+                                paint_segment(window, left, top, left, top + h, drawing_color);
+                                paint_segment(
+                                    window,
+                                    left + w,
+                                    top,
+                                    left + w,
+                                    top + h,
+                                    drawing_color,
+                                );
                             } else {
-                                paint_segment(window, x1, y1, x2, y2, ACCENT);
+                                paint_segment(window, x1, y1, x2, y2, drawing_color);
+                            }
+                            if drawings_for_canvas.selected == Some(drawing_idx) {
+                                for (hx, hy) in [(x1, y1), (x2, y2)] {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(hx - 3.), px(hy - 3.)),
+                                            size(px(6.), px(6.)),
+                                        ),
+                                        c(0xffffff),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -3208,10 +3379,10 @@ pub fn render_chart_panel<V: 'static>(
     .into_iter()
     .fold(
         div()
-            .w(px(68.))
+            .w(px(40.))
             .flex()
             .flex_col()
-            .items_stretch()
+            .items_center()
             .gap_1()
             .p_1()
             .bg(ROW_ALT)
@@ -3222,36 +3393,85 @@ pub fn render_chart_panel<V: 'static>(
             col.child(
                 div()
                     .id(format!("drawing-strip-{label}"))
-                    .px_1()
-                    .py_1()
+                    .w(px(30.))
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .rounded_md()
                     .cursor_pointer()
-                    .text_xs()
-                    .text_center()
-                    .whitespace_nowrap()
-                    .when(active_drawing.tool == tool, |e| {
-                        e.bg(ACCENT).text_color(ACCENT_DARK)
+                    .bg(if active_drawing.tool == tool {
+                        ACCENT
+                    } else {
+                        ROW_ALT
                     })
-                    .when(active_drawing.tool != tool, |e| {
-                        e.bg(ROW_ALT).text_color(TEXT)
-                    })
-                    .child(label)
+                    .hover(|e| e.bg(CARD))
+                    .tooltip(move |_, cx| cx.new(|_| DrawingTooltip(label)).into())
+                    .child(drawing_rail_icon(tool))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, tool, cx))),
             )
         },
     );
+    let undo_cb = on_drawing_edit.clone();
     let drawing_strip = drawing_strip
+        .child(div().w(px(24.)).h(px(1.)).my_1().bg(BORDER))
         .child(
-            tool_btn("drawing-undo", "Undo")
-                .whitespace_nowrap()
-                .on_click(cx.listener({
-                    let cb = on_drawing_edit.clone();
-                    move |this, _: &ClickEvent, _, cx| cb(this, false, cx)
-                })),
+            div()
+                .id("drawing-undo")
+                .w(px(30.))
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .bg(ROW_ALT)
+                .hover(|e| e.bg(CARD))
+                .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Undo")).into())
+                .child(drawing_action_icon(0, TEXT))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| undo_cb(this, false, cx))),
         )
+        .child({
+            let enabled = active_drawing.selected.is_some();
+            let del = on_delete_selected.clone();
+            div()
+                .id("drawing-delete")
+                .w(px(30.))
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .text_color(if enabled { TEXT } else { MUTED })
+                .bg(ROW_ALT)
+                .hover(|e| e.bg(CARD))
+                .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Delete selected drawing")).into())
+                .child(drawing_action_icon(
+                    1,
+                    if enabled { TEXT } else { c(0x50596b) },
+                ))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if enabled {
+                        del(this, cx);
+                    }
+                }))
+        })
         .child(
-            tool_btn("drawing-clear", "Clear")
-                .whitespace_nowrap()
+            div()
+                .id("drawing-clear")
+                .w(px(30.))
+                .h(px(30.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .text_color(TEXT)
+                .bg(ROW_ALT)
+                .hover(|e| e.bg(CARD))
+                .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Clear all drawings")).into())
+                .child(drawing_action_icon(2, TEXT))
                 .on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| on_drawing_edit(this, true, cx)),
                 ),
@@ -3285,6 +3505,7 @@ pub fn render_chart_panel<V: 'static>(
         .child(status_text);
 
     div()
+        .relative()
         .flex_1()
         .flex()
         .flex_col()
@@ -3295,7 +3516,7 @@ pub fn render_chart_panel<V: 'static>(
         .overflow_hidden()
         .child(header)
         .when_some(indicators_strip, |el, strip| el.child(strip))
-        .when_some(symbol_chips, |el, menu| el.child(menu))
+        .when_some(symbol_chips, |el, menu| el.child(deferred(menu)))
         .child(hud)
         .child(legend)
         .child(

@@ -182,6 +182,8 @@ struct BajangApp {
     chart_storage_ready: bool,
     chart_state_path: Option<PathBuf>,
     chart: ChartState,
+    drawing_drag: Option<(usize, drawings::DragHandle, drawings::DrawingPoint)>,
+    focus_handle: FocusHandle,
     stats_state: stats_view::StatsState,
     logo: Arc<Image>,
 }
@@ -283,6 +285,8 @@ impl BajangApp {
             chart_storage_ready,
             chart_state_path,
             chart,
+            drawing_drag: None,
+            focus_handle: cx.focus_handle(),
             stats_state,
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
@@ -1155,6 +1159,7 @@ impl BajangApp {
         );
         let current_asset = assets[self.stats_state.asset_idx.min(assets.len() - 1)];
         let symbol_button = div()
+            .relative()
             .id("stats-symbol-dropdown")
             .px_2()
             .py_1()
@@ -1172,7 +1177,21 @@ impl BajangApp {
             }));
         let asset_row = self.symbol_dropdown_open.then(|| {
             assets.iter().enumerate().fold(
-                div().flex().flex_row().flex_wrap().gap_1(),
+                div()
+                    .absolute()
+                    .top_full()
+                    .left_0()
+                    .mt_1()
+                    .w(px(190.))
+                    .flex()
+                    .flex_col()
+                    .gap_0()
+                    .p_1()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .rounded_md()
+                    .shadow_lg(),
                 |row, (idx, asset)| {
                     let selected = self.stats_state.asset_idx == idx;
                     let listener = cx.listener(
@@ -1184,6 +1203,14 @@ impl BajangApp {
                             this.symbol_dropdown_open = false;
                             this.stats_state.ensure_loaded();
                             if this.chart.symbol_index != idx {
+                                let old_key = drawings::DrawingStore::key(
+                                    this.chart.active_symbol(),
+                                    timeframe_label(this.chart.timeframe),
+                                );
+                                if let Some(state) = this.chart.drawings.by_key.get_mut(&old_key) {
+                                    state.selected = None;
+                                }
+                                this.drawing_drag = None;
                                 this.chart.symbol_index = idx;
                                 this.chart.raw_m5 = None;
                                 this.chart.viewport.reset();
@@ -1196,12 +1223,12 @@ impl BajangApp {
                     row.child(
                         div()
                             .id(format!("stats-asset-{idx}"))
-                            .px_2()
-                            .py_1()
+                            .px_3()
+                            .py_1p5()
                             .rounded_md()
                             .cursor_pointer()
                             .text_xs()
-                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .bg(if selected { ACCENT } else { CARD })
                             .text_color(if selected { ACCENT_DARK } else { TEXT })
                             .child(format!("{} · {}", asset.symbol, asset.label))
                             .on_click(listener),
@@ -1329,8 +1356,12 @@ impl BajangApp {
             )
         });
         controls = controls
-            .child(symbol_button)
-            .when_some(asset_row, |el, row| el.child(row))
+            .child(
+                div()
+                    .relative()
+                    .child(symbol_button)
+                    .when_some(asset_row, |el, row| el.child(deferred(row))),
+            )
             .child(
                 div()
                     .flex()
@@ -1432,6 +1463,7 @@ impl BajangApp {
                     if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) {
                         drawings.pending = None;
                         drawings.measured = None;
+                        drawings.selected = None;
                     }
                     this.chart.symbol_index = idx;
                     this.chart.raw_m5 = None;
@@ -1454,6 +1486,7 @@ impl BajangApp {
                     if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) {
                         drawings.pending = None;
                         drawings.measured = None;
+                        drawings.selected = None;
                     }
                     this.chart.timeframe = tf;
                     this.chart.viewport.reset();
@@ -1513,6 +1546,37 @@ impl BajangApp {
                 };
                 let px_x = f32::from(pos.x);
                 let px_y = f32::from(pos.y);
+
+                if let Some((idx, handle, from)) = this.drawing_drag {
+                    let Some(scale) = this.chart.drawing_scale.get() else {
+                        return;
+                    };
+                    let range = this.chart.viewport.visible_range(this.chart.bars.len());
+                    if let Some(vi) = index_from_x(px_x, geo.origin_x, geo.width, range.len()) {
+                        if let Some(bar) = this.chart.bars.get(range.start + vi) {
+                            let to = drawings::DrawingPoint {
+                                timestamp: bar.timestamp,
+                                price: scale.y_to_price(px_y),
+                            };
+                            let key = drawings::DrawingStore::key(
+                                this.chart.active_symbol(),
+                                timeframe_label(this.chart.timeframe),
+                            );
+                            if let Some(item) = this
+                                .chart
+                                .drawings
+                                .by_key
+                                .get_mut(&key)
+                                .and_then(|state| state.items.get_mut(idx))
+                            {
+                                drawings::apply_drag(item, handle, from, to);
+                                this.drawing_drag = Some((idx, handle, to));
+                                cx.notify();
+                            }
+                        }
+                    }
+                    return;
+                }
 
                 // Drag panning when left mouse button is held
                 if let Some(anchor_x) = this.chart.drag_anchor_x {
@@ -1606,11 +1670,63 @@ impl BajangApp {
                     }
                     return;
                 }
+                // Cursor mode selects and edits a drawing before falling back to chart panning.
+                if let (Some(geo), Some(scale)) =
+                    (this.chart.plot_geo.get(), this.chart.drawing_scale.get())
+                {
+                    let range = this.chart.viewport.visible_range(this.chart.bars.len());
+                    let bars = &this.chart.bars[range.clone()];
+                    let anchors: Vec<(i64, f64)> =
+                        bars.iter().map(|b| (b.timestamp, b.close)).collect();
+                    let map = |p: drawings::DrawingPoint| {
+                        let x =
+                            drawings::timestamp_x(p.timestamp, &anchors, geo.origin_x, geo.width)?;
+                        Some((x, scale.price_to_y(p.price)))
+                    };
+                    let key = drawings::DrawingStore::key(
+                        this.chart.active_symbol(),
+                        timeframe_label(this.chart.timeframe),
+                    );
+                    let hit = this.chart.drawings.by_key.get(&key).and_then(|s| {
+                        drawings::hit_test(
+                            &s.items,
+                            (f32::from(pos.x), f32::from(pos.y)),
+                            map,
+                            |price| Some(scale.price_to_y(price)),
+                            (geo.origin_x, geo.origin_x + geo.width),
+                            6.,
+                        )
+                    });
+                    if let Some((idx, handle)) = hit {
+                        let x = f32::from(pos.x);
+                        let y = f32::from(pos.y);
+                        if let Some(vi) = index_from_x(x, geo.origin_x, geo.width, range.len()) {
+                            if let Some(bar) = this.chart.bars.get(range.start + vi) {
+                                let at = drawings::DrawingPoint {
+                                    timestamp: bar.timestamp,
+                                    price: scale.y_to_price(y),
+                                };
+                                let state = this.chart.drawings.by_key.entry(key).or_default();
+                                state.selected = Some(idx);
+                                this.drawing_drag = Some((idx, handle, at));
+                                this.chart.drag_anchor_x = None;
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    } else if let Some(state) = this.chart.drawings.by_key.get_mut(&key) {
+                        state.selected = None;
+                    }
+                }
                 this.chart.drag_anchor_x = Some(f32::from(pos.x));
                 this.chart.drag_start_offset = this.chart.viewport.offset_from_end;
                 cx.notify();
             },
             |this, cx| {
+                if this.drawing_drag.take().is_some() {
+                    this.save_chart_state();
+                    cx.notify();
+                }
                 if this.chart.drag_anchor_x.take().is_some() {
                     cx.notify();
                 }
@@ -1683,6 +1799,10 @@ impl BajangApp {
                 state.tool = tool;
                 state.pending = None;
                 state.measured = None;
+                if tool != DrawingTool::None {
+                    state.selected = None;
+                    this.drawing_drag = None;
+                }
                 cx.notify();
             },
             |this, clear, cx| {
@@ -1696,6 +1816,19 @@ impl BajangApp {
                 } else {
                     state.undo_last();
                 }
+                this.drawing_drag = None;
+                this.save_chart_state();
+                cx.notify();
+            },
+            |this, cx| {
+                let key = drawings::DrawingStore::key(
+                    this.chart.active_symbol(),
+                    timeframe_label(this.chart.timeframe),
+                );
+                if let Some(state) = this.chart.drawings.by_key.get_mut(&key) {
+                    state.delete_selected();
+                }
+                this.drawing_drag = None;
                 this.save_chart_state();
                 cx.notify();
             },
@@ -2029,6 +2162,30 @@ impl Render for BajangApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                let key = event.keystroke.key.to_ascii_lowercase();
+                if key == "delete" || key == "backspace" {
+                    let k = drawings::DrawingStore::key(
+                        this.chart.active_symbol(),
+                        timeframe_label(this.chart.timeframe),
+                    );
+                    if let Some(state) = this.chart.drawings.by_key.get_mut(&k) {
+                        if state.selected.is_some() {
+                            state.delete_selected();
+                            this.drawing_drag = None;
+                            this.save_chart_state();
+                            cx.notify();
+                        }
+                    }
+                }
+            }))
             .flex()
             .flex_col()
             .bg(BG)
