@@ -3852,7 +3852,7 @@ mod tests {
         assert!(fixture.iter().all(|b| b.high >= b.low));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn demarker_timeframe_rules_cover_all_timeframes() {
         assert!(sessions_allowed_for_tf(Timeframe::M5));
         assert!(sessions_allowed_for_tf(Timeframe::M15));
@@ -3866,7 +3866,7 @@ mod tests {
         assert!(!weekly_demarkers_allowed_for_tf(Timeframe::D1));
     }
 
-    #[test]
+    #[::core::prelude::v1::test]
     fn weekly_demarker_indices_find_week_changes() {
         assert!(weekly_demarker_indices(&[]).is_empty());
         assert!(weekly_demarker_indices(&[sample_bar(0, 1., 1., 1., 1., 0.)]).is_empty());
