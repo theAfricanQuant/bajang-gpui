@@ -2438,6 +2438,10 @@ impl BajangApp {
                 cx.notify();
             },
             |this, cx| {
+                this.chart.show_daily_demarkers = !this.chart.show_daily_demarkers;
+                cx.notify();
+            },
+            |this, cx| {
                 this.chart.show_weekly_demarkers = !this.chart.show_weekly_demarkers;
                 cx.notify();
             },

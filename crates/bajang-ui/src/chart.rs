@@ -28,9 +28,10 @@ use crate::extra_studies::{
 };
 use crate::indicator_ui::{IndicatorInstance, IndicatorListState, IndicatorType, MaKind};
 use crate::overlays::{
-    compute_overlays, format_header_badge, map_overlay_indices, paint_overlay_lines_and_markers,
-    paint_selected_overlay_levels, paint_session_boxes, study_style, visible_overlay_levels,
-    with_alpha, OverlayComputation, OverlayToggles, StudyOverlayStyle, DEFAULT_IB_BARS,
+    compute_overlays, format_header_badge, map_overlay_indices, new_york_close_utc,
+    paint_overlay_lines_and_markers, paint_selected_overlay_levels, paint_session_boxes,
+    study_style, visible_overlay_levels, with_alpha, OverlayComputation, OverlayToggles,
+    StudyOverlayStyle, DEFAULT_IB_BARS,
 };
 use crate::persist::ChartTemplate;
 use crate::theme::{
@@ -99,6 +100,31 @@ pub fn studies_allowed_for_tf(tf: Timeframe) -> bool {
 
 pub fn weekly_demarkers_allowed_for_tf(tf: Timeframe) -> bool {
     matches!(tf, Timeframe::H1 | Timeframe::H4)
+}
+
+pub fn daily_demarkers_allowed_for_tf(tf: Timeframe) -> bool {
+    matches!(
+        tf,
+        Timeframe::M5 | Timeframe::M15 | Timeframe::H1 | Timeframe::H4
+    )
+}
+
+/// Return indices where bars cross a New York trading-day boundary (17:00 ET).
+pub fn daily_demarker_indices(bars: &[Bar]) -> Vec<usize> {
+    let trading_day = |ts: i64| {
+        let utc_day = ts.div_euclid(86_400);
+        if ts >= new_york_close_utc(utc_day) {
+            utc_day
+        } else {
+            utc_day - 1
+        }
+    };
+    bars.windows(2)
+        .enumerate()
+        .filter_map(|(idx, pair)| {
+            (trading_day(pair[0].timestamp) != trading_day(pair[1].timestamp)).then_some(idx + 1)
+        })
+        .collect()
 }
 
 /// Return bar indices at Monday-anchored UTC week boundaries.
@@ -633,6 +659,7 @@ pub struct ChartState {
     pub raw_m5: Option<Vec<Bar>>,
     pub show_volume: bool,
     pub show_session_demarcators: bool,
+    pub show_daily_demarkers: bool,
     pub show_weekly_demarkers: bool,
     pub demarkers_open: bool,
     pub symbol_index: usize,
@@ -694,6 +721,7 @@ impl ChartState {
             raw_m5: None,
             show_volume: true,
             show_session_demarcators: false,
+            show_daily_demarkers: false,
             show_weekly_demarkers: false,
             demarkers_open: false,
             symbol_index: default_symbol_idx,
@@ -985,6 +1013,7 @@ pub fn render_chart_panel<V: 'static>(
     on_delete_selected: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_toggle_volume: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_sessions: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_toggle_daily_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_weekly_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_template_action: impl Fn(&mut V, TemplateAction, &mut Context<V>) + 'static + Clone,
@@ -1184,6 +1213,7 @@ pub fn render_chart_panel<V: 'static>(
     let ind_active_count = state.indicators.items.len();
     let show_volume_for_canvas = state.show_volume;
     let show_sessions_for_canvas = state.show_session_demarcators && sessions_allowed_for_tf(tf);
+    let show_daily_for_canvas = state.show_daily_demarkers && daily_demarkers_allowed_for_tf(tf);
     let show_weekly_for_canvas = state.show_weekly_demarkers && weekly_demarkers_allowed_for_tf(tf);
     let ohlcv = to_ohlcv_bars(&state.bars);
     let closes: Vec<f64> = state.bars.iter().map(|b| b.close).collect();
@@ -1521,6 +1551,7 @@ pub fn render_chart_panel<V: 'static>(
                 .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Chart demarkers")).into())
                 .when(
                     (state.show_session_demarcators && sessions_allowed_for_tf(tf))
+                        || (state.show_daily_demarkers && daily_demarkers_allowed_for_tf(tf))
                         || (state.show_weekly_demarkers && weekly_demarkers_allowed_for_tf(tf))
                         || state.demarkers_open,
                     |e| e.text_color(ACCENT),
@@ -1591,6 +1622,38 @@ pub fn render_chart_panel<V: 'static>(
                                 .when(sessions_allowed_for_tf(tf), |el| {
                                     el.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                         on_toggle_sessions(this, cx)
+                                    }))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("demarker-daily")
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .when(daily_demarkers_allowed_for_tf(tf), |el| el.cursor_pointer())
+                                .text_xs()
+                                .text_color(if daily_demarkers_allowed_for_tf(tf) {
+                                    TEXT
+                                } else {
+                                    MUTED
+                                })
+                                .child(format!(
+                                    "{} Daily (NY Close){}",
+                                    if state.show_daily_demarkers {
+                                        "✓"
+                                    } else {
+                                        "□"
+                                    },
+                                    if daily_demarkers_allowed_for_tf(tf) {
+                                        ""
+                                    } else {
+                                        " (intraday / 4h)"
+                                    }
+                                ))
+                                .when(daily_demarkers_allowed_for_tf(tf), |el| {
+                                    el.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        on_toggle_daily_demarkers(this, cx)
                                     }))
                                 }),
                         )
@@ -2378,6 +2441,39 @@ pub fn render_chart_panel<V: 'static>(
                             cx,
                         );
                     }
+                }
+            }
+            if show_daily_for_canvas {
+                for idx in daily_demarker_indices(&visible_bars) {
+                    let x = plot_left + idx as f32 * plot_width / visible_bars.len() as f32;
+                    let mut y = plot_top;
+                    while y < plot_top + price_area_h {
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(x), px(y)), size(px(1.0), px(2.0))),
+                            with_alpha(c(0x7d91b8), 0.38),
+                        ));
+                        y += 8.0;
+                    }
+                    let label = SharedString::from("D");
+                    let run = TextRun {
+                        len: label.len(),
+                        font: font("sans-serif"),
+                        color: with_alpha(MUTED, 0.75).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window
+                        .text_system()
+                        .shape_line(label, px(8.0), &[run], None);
+                    let _ = line.paint(
+                        point(px(x + 2.0), px(plot_top + 2.0)),
+                        px(10.0),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
                 }
             }
             if show_weekly_for_canvas {
@@ -3949,6 +4045,11 @@ mod tests {
         assert!(weekly_demarkers_allowed_for_tf(Timeframe::H1));
         assert!(weekly_demarkers_allowed_for_tf(Timeframe::H4));
         assert!(!weekly_demarkers_allowed_for_tf(Timeframe::D1));
+        assert!(daily_demarkers_allowed_for_tf(Timeframe::M5));
+        assert!(daily_demarkers_allowed_for_tf(Timeframe::M15));
+        assert!(daily_demarkers_allowed_for_tf(Timeframe::H1));
+        assert!(daily_demarkers_allowed_for_tf(Timeframe::H4));
+        assert!(!daily_demarkers_allowed_for_tf(Timeframe::D1));
     }
 
     #[::core::prelude::v1::test]
@@ -3958,6 +4059,15 @@ mod tests {
         assert!(studies_allowed_for_tf(Timeframe::H1));
         assert!(!studies_allowed_for_tf(Timeframe::H4));
         assert!(!studies_allowed_for_tf(Timeframe::D1));
+    }
+
+    #[::core::prelude::v1::test]
+    fn daily_demarkers_allowed_for_tf_covers_all_timeframes() {
+        assert!(daily_demarkers_allowed_for_tf(Timeframe::M5));
+        assert!(daily_demarkers_allowed_for_tf(Timeframe::M15));
+        assert!(daily_demarkers_allowed_for_tf(Timeframe::H1));
+        assert!(daily_demarkers_allowed_for_tf(Timeframe::H4));
+        assert!(!daily_demarkers_allowed_for_tf(Timeframe::D1));
     }
 
     #[::core::prelude::v1::test]
@@ -3976,6 +4086,37 @@ mod tests {
             weekly_demarker_indices(&[
                 sample_bar(friday, 1., 1., 1., 1., 0.),
                 sample_bar(next_monday, 1., 1., 1., 1., 0.),
+            ]),
+            vec![1]
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn daily_demarker_indices_find_new_york_close_changes() {
+        assert!(daily_demarker_indices(&[]).is_empty());
+        assert!(daily_demarker_indices(&[sample_bar(0, 1., 1., 1., 1., 0.)]).is_empty());
+
+        // Both timestamps are before the July 1 21:00 UTC close (17:00 EDT).
+        assert!(daily_demarker_indices(&[
+            sample_bar(1_719_864_000, 1., 1., 1., 1., 0.),
+            sample_bar(1_719_867_000, 1., 1., 1., 1., 0.),
+        ])
+        .is_empty());
+
+        // July 1 close is 21:00 UTC while New York is on EDT.
+        assert_eq!(
+            daily_demarker_indices(&[
+                sample_bar(1_719_867_540, 1., 1., 1., 1., 0.), // 20:59 UTC
+                sample_bar(1_719_867_600, 1., 1., 1., 1., 0.), // 21:00 UTC
+            ]),
+            vec![1]
+        );
+
+        // January 15 close is 22:00 UTC while New York is on EST.
+        assert_eq!(
+            daily_demarker_indices(&[
+                sample_bar(1_705_355_940, 1., 1., 1., 1., 0.), // 21:59 UTC
+                sample_bar(1_705_356_000, 1., 1., 1., 1., 0.), // 22:00 UTC
             ]),
             vec![1]
         );
