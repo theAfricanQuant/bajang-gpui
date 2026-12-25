@@ -846,6 +846,8 @@ impl BajangApp {
             let listener = cx.listener(
                 move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                     this.center_view = view;
+                    this.ib_dropdown_open = false;
+                    this.chart.indicators_open = false;
                     this.status = None;
                     cx.notify();
                 },
@@ -905,6 +907,8 @@ impl BajangApp {
                         }
                         this.stats_state.asset_idx = idx;
                         this.chart.symbol_index = idx;
+                        this.ib_dropdown_open = false;
+                        this.chart.indicators_open = false;
                         this.chart.raw_m5 = None;
                         this.chart.viewport.reset();
                         this.stats_state.ensure_loaded();
@@ -923,6 +927,8 @@ impl BajangApp {
                             return;
                         }
                         this.chart.symbol_index = idx;
+                        this.ib_dropdown_open = false;
+                        this.chart.indicators_open = false;
                         this.chart.raw_m5 = None;
                         this.stats_state.asset_idx = idx;
                         this.chart.viewport.reset();
@@ -1036,6 +1042,8 @@ impl BajangApp {
             let listener = cx.listener(
                 move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                     this.center_view = view;
+                    this.ib_dropdown_open = false;
+                    this.chart.indicators_open = false;
                     this.status = None;
                     cx.notify();
                 },
@@ -1397,6 +1405,8 @@ impl BajangApp {
             def.extra,
             cx,
             |this, idx, cx| {
+                this.ib_dropdown_open = false;
+                this.chart.indicators_open = false;
                 if this.chart.symbol_index != idx {
                     let old_key = drawings::DrawingStore::key(
                         this.chart.active_symbol(),
@@ -1416,6 +1426,8 @@ impl BajangApp {
                 }
             },
             |this, tf: Timeframe, cx| {
+                this.ib_dropdown_open = false;
+                this.chart.indicators_open = false;
                 if this.chart.timeframe != tf {
                     let old_key = drawings::DrawingStore::key(
                         this.chart.active_symbol(),
@@ -1629,6 +1641,19 @@ impl BajangApp {
                 if !matches!(action, IndicatorAction::Edit(_)) {
                     this.save_chart_state();
                 }
+                if matches!(
+                    action,
+                    IndicatorAction::AddMa
+                        | IndicatorAction::AddVwap
+                        | IndicatorAction::AddAtr
+                        | IndicatorAction::AddRsi
+                        | IndicatorAction::AddBb
+                        | IndicatorAction::AddMacd
+                        | IndicatorAction::Clear
+                        | IndicatorAction::MacdVariant(_, _)
+                ) {
+                    this.chart.indicators_open = false;
+                }
                 cx.notify();
             },
             |this, tool, cx| {
@@ -1687,6 +1712,7 @@ impl BajangApp {
                         });
                     }
                     TemplateAction::Apply(index) => {
+                        this.chart.indicators_open = false;
                         if let Some(template) = this.chart.templates.get(index).cloned() {
                             this.chart.ib_bars = template.apply_to(&mut this.chart.indicators);
                             this.chart.show_volume = template.show_volume;
