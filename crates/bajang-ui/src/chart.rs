@@ -721,7 +721,7 @@ impl ChartState {
             raw_m5: None,
             show_volume: true,
             show_session_demarcators: false,
-            show_daily_demarkers: false,
+            show_daily_demarkers: true,
             show_weekly_demarkers: false,
             demarkers_open: false,
             symbol_index: default_symbol_idx,
@@ -2478,14 +2478,13 @@ pub fn render_chart_panel<V: 'static>(
             if show_weekly_for_canvas {
                 for idx in weekly_demarker_indices(&visible_bars) {
                     let x = plot_left + idx as f32 * plot_width / visible_bars.len() as f32;
-                    let mut y = plot_top;
-                    while y < plot_top + price_area_h {
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(x), px(y)), size(px(1.0), px(2.0))),
-                            with_alpha(MUTED, 0.48),
-                        ));
-                        y += 6.0;
-                    }
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(x), px(plot_top)),
+                            size(px(1.5), px(price_area_h)),
+                        ),
+                        with_alpha(c(0x9b7ac4), 0.72),
+                    ));
                     let label = SharedString::from("WK");
                     let run = TextRun {
                         len: label.len(),
@@ -3914,6 +3913,12 @@ mod tests {
         for legacy in ["GC=F", "SPY", "EURUSD=X", "AAPL"] {
             assert!(!presets.iter().any(|preset| preset.ticker == legacy));
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn chart_defaults_to_daily_demarkers_enabled() {
+        let chart = ChartState::new(&august_london_study());
+        assert!(chart.show_daily_demarkers);
     }
 
     #[::core::prelude::v1::test]
