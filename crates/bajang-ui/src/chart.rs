@@ -1199,11 +1199,6 @@ pub fn render_chart_panel<V: 'static>(
         && enabled_studies.iter().any(|study| {
             study.study_key.contains("ny-open") || study.study_key.contains("new-york-open")
         });
-    let study_badge_text = if london_enabled && new_york_enabled {
-        format!("Session IBs · IB{}", state.ib_bars)
-    } else {
-        study_badge_text
-    };
     let (latest_london, latest_new_york) =
         latest_overlays_by_session(&overlay_comp.overlays, london_enabled, new_york_enabled);
     let overlay_status_chip = overlay_comp.status_chip.clone();
@@ -1856,7 +1851,9 @@ pub fn render_chart_panel<V: 'static>(
         .flex()
         .flex_row()
         .items_center()
+        .min_w_0()
         .flex_wrap()
+        .overflow_hidden()
         .gap_2()
         .px_3()
         .py_2()
@@ -1875,19 +1872,22 @@ pub fn render_chart_panel<V: 'static>(
                 .text_color(badge_fg)
                 .child(badge_label),
         )
-        .child(
-            div()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .bg(overlay_style.badge_bg)
-                .border_1()
-                .border_color(overlay_style.box_border)
-                .text_color(overlay_style.accent)
-                .child(study_badge_text),
-        )
+        .when(!(london_enabled || new_york_enabled), |el| {
+            el.child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_md()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .bg(overlay_style.badge_bg)
+                    .border_1()
+                    .border_color(overlay_style.box_border)
+                    .text_color(overlay_style.accent)
+                    .child(study_badge_text),
+            )
+        })
         .when_some(london_pill, |el, (label, tint, tooltip)| {
             el.child(
                 div()
