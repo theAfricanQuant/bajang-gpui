@@ -170,6 +170,7 @@ struct BajangApp {
     center_view: AppView,
     studies_open: bool,
     ib_dropdown_open: bool,
+    symbol_dropdown_open: bool,
     journal_open: bool,
     entries: Vec<JournalEntry>,
     stats: JournalStats,
@@ -270,6 +271,7 @@ impl BajangApp {
             center_view: AppView::Chart,
             studies_open: true,
             ib_dropdown_open: false,
+            symbol_dropdown_open: false,
             journal_open: true,
             entries,
             stats,
@@ -1022,6 +1024,7 @@ impl BajangApp {
                 move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                     this.center_view = view;
                     this.ib_dropdown_open = false;
+                    this.symbol_dropdown_open = false;
                     this.chart.indicators_open = false;
                     this.status = None;
                     cx.notify();
@@ -1150,42 +1153,62 @@ impl BajangApp {
                 .child(div().text_xs().text_color(MUTED).child("Report"))
                 .child(studies),
         );
-        let asset_row = assets.iter().enumerate().fold(
-            div().flex().flex_row().flex_wrap().gap_1(),
-            |row, (idx, asset)| {
-                let selected = self.stats_state.asset_idx == idx;
-                let listener = cx.listener(
-                    move |this: &mut Self,
-                          _: &ClickEvent,
-                          _: &mut Window,
-                          cx: &mut Context<Self>| {
-                        this.stats_state.asset_idx = idx;
-                        this.stats_state.ensure_loaded();
-                        if this.chart.symbol_index != idx {
-                            this.chart.symbol_index = idx;
-                            this.chart.raw_m5 = None;
-                            this.chart.viewport.reset();
-                            this.chart.hovered_bar_idx = None;
-                            this.trigger_chart_fetch(false, cx);
-                        }
-                        cx.notify();
-                    },
-                );
-                row.child(
-                    div()
-                        .id(format!("stats-asset-{idx}"))
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_xs()
-                        .bg(if selected { ACCENT } else { ROW_ALT })
-                        .text_color(if selected { ACCENT_DARK } else { TEXT })
-                        .child(asset.symbol)
-                        .on_click(listener),
-                )
-            },
-        );
+        let current_asset = assets[self.stats_state.asset_idx.min(assets.len() - 1)];
+        let symbol_button = div()
+            .id("stats-symbol-dropdown")
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .text_color(TEXT)
+            .child(format!("{} ▾", current_asset.symbol))
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.symbol_dropdown_open = !this.symbol_dropdown_open;
+                cx.notify();
+            }));
+        let asset_row = self.symbol_dropdown_open.then(|| {
+            assets.iter().enumerate().fold(
+                div().flex().flex_row().flex_wrap().gap_1(),
+                |row, (idx, asset)| {
+                    let selected = self.stats_state.asset_idx == idx;
+                    let listener = cx.listener(
+                        move |this: &mut Self,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Self>| {
+                            this.stats_state.asset_idx = idx;
+                            this.symbol_dropdown_open = false;
+                            this.stats_state.ensure_loaded();
+                            if this.chart.symbol_index != idx {
+                                this.chart.symbol_index = idx;
+                                this.chart.raw_m5 = None;
+                                this.chart.viewport.reset();
+                                this.chart.hovered_bar_idx = None;
+                                this.trigger_chart_fetch(false, cx);
+                            }
+                            cx.notify();
+                        },
+                    );
+                    row.child(
+                        div()
+                            .id(format!("stats-asset-{idx}"))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .text_color(if selected { ACCENT_DARK } else { TEXT })
+                            .child(format!("{} · {}", asset.symbol, asset.label))
+                            .on_click(listener),
+                    )
+                },
+            )
+        });
         let windows = [
             ("6m", StatsWindow::SixMonths),
             ("1y", StatsWindow::OneYear),
@@ -1305,21 +1328,25 @@ impl BajangApp {
                     .on_click(listener),
             )
         });
-        controls = controls.child(asset_row).child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(div().text_xs().text_color(MUTED).child("Window"))
-                .child(windows)
-                .child(div().text_xs().text_color(MUTED).child("Weekday"))
-                .child(weekdays)
-                .child(div().text_xs().text_color(MUTED).child("Session"))
-                .child(sessions)
-                .child(div().text_xs().text_color(MUTED).child("IB"))
-                .child(ib_presets),
-        );
+        controls = controls
+            .child(symbol_button)
+            .when_some(asset_row, |el, row| el.child(row))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_xs().text_color(MUTED).child("Window"))
+                    .child(windows)
+                    .child(div().text_xs().text_color(MUTED).child("Weekday"))
+                    .child(weekdays)
+                    .child(div().text_xs().text_color(MUTED).child("Session"))
+                    .child(sessions)
+                    .child(div().text_xs().text_color(MUTED).child("IB"))
+                    .child(ib_presets),
+            );
         let session = self.stats_state.session;
         let day_by_day_open = self.stats_state.day_by_day_open;
         let study = self.stats_state.study;
@@ -1387,9 +1414,15 @@ impl BajangApp {
             &self.chart,
             active_study,
             def.extra,
+            self.symbol_dropdown_open,
             cx,
+            |this, cx| {
+                this.symbol_dropdown_open = !this.symbol_dropdown_open;
+                cx.notify();
+            },
             |this, idx, cx| {
                 this.ib_dropdown_open = false;
+                this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
                 if this.chart.symbol_index != idx {
                     let old_key = drawings::DrawingStore::key(
@@ -1411,6 +1444,7 @@ impl BajangApp {
             },
             |this, tf: Timeframe, cx| {
                 this.ib_dropdown_open = false;
+                this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
                 if this.chart.timeframe != tf {
                     let old_key = drawings::DrawingStore::key(

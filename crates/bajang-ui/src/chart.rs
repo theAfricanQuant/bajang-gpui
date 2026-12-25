@@ -801,7 +801,9 @@ pub fn render_chart_panel<V: 'static>(
     state: &ChartState,
     active_study: &Study,
     active_extra: Option<ExtraStudy>,
+    symbol_dropdown_open: bool,
     cx: &mut Context<V>,
+    on_toggle_symbol_dropdown: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_select_symbol: impl Fn(&mut V, usize, &mut Context<V>) + 'static + Clone,
     on_select_tf: impl Fn(&mut V, Timeframe, &mut Context<V>) + 'static + Clone,
     on_refresh: impl Fn(&mut V, &mut Context<V>) + 'static,
@@ -1170,45 +1172,6 @@ pub fn render_chart_panel<V: 'static>(
                     on_toggle_indicators_panel(this, cx);
                 })),
         )
-        .child({
-            let active = state.drawings.active(symbol, timeframe_label(tf));
-            [
-                (DrawingTool::None, "Cursor"),
-                (DrawingTool::Box, "Box"),
-                (DrawingTool::Trendline, "Trend"),
-                (DrawingTool::VLine, "VLine"),
-                (DrawingTool::HLine, "HLine"),
-                (DrawingTool::Measure, "Measure"),
-            ]
-            .into_iter()
-            .fold(div().flex().flex_row().gap_0p5(), |row, (tool, label)| {
-                let cb = on_drawing_tool.clone();
-                row.child(
-                    div()
-                        .id(format!("drawing-{label}"))
-                        .px_1p5()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_xs()
-                        .when(active.tool == tool, |e| {
-                            e.bg(ACCENT).text_color(ACCENT_DARK)
-                        })
-                        .when(active.tool != tool, |e| e.bg(ROW_ALT).text_color(TEXT))
-                        .child(label)
-                        .on_click(
-                            cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, tool, cx)),
-                        ),
-                )
-            })
-        })
-        .child(tool_btn("drawing-undo", "Undo").on_click(cx.listener({
-            let cb = on_drawing_edit.clone();
-            move |this, _: &ClickEvent, _, cx| cb(this, false, cx)
-        })))
-        .child(tool_btn("drawing-clear", "Clear").on_click(
-            cx.listener(move |this, _: &ClickEvent, _, cx| on_drawing_edit(this, true, cx)),
-        ))
         .when(
             state
                 .drawings
@@ -1240,6 +1203,21 @@ pub fn render_chart_panel<V: 'static>(
                 })),
         );
 
+    let symbol_toggle = on_toggle_symbol_dropdown.clone();
+    let symbol_button = div()
+        .id("chart-symbol-dropdown")
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .cursor_pointer()
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .bg(ROW_ALT)
+        .border_1()
+        .border_color(BORDER)
+        .text_color(ACCENT)
+        .child(format!("{symbol} ▾"))
+        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| symbol_toggle(this, cx)));
     let header = div()
         .flex()
         .flex_row()
@@ -1250,12 +1228,12 @@ pub fn render_chart_panel<V: 'static>(
         .py_2()
         .border_b_1()
         .border_color(BORDER)
+        .child(symbol_button)
         .child(
             div()
-                .text_sm()
-                .font_weight(FontWeight::BOLD)
-                .text_color(TEXT)
-                .child(format!("{symbol} · {}", timeframe_label(tf))),
+                .text_xs()
+                .text_color(MUTED)
+                .child("Fortress M5 · local"),
         )
         .child(
             div()
@@ -1325,52 +1303,53 @@ pub fn render_chart_panel<V: 'static>(
                     .child(chip),
             )
         })
-        .child(div().flex_1())
         .child(tf_pills)
         .child(controls);
 
     // Symbol selector chips
     let presets = symbol_presets();
-    let symbol_chips = presets.iter().enumerate().fold(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap_1()
-            .px_3()
-            .py_1p5()
-            .border_b_1()
-            .border_color(BORDER),
-        |row, (idx, preset)| {
-            let active = idx == state.symbol_index;
-            let cb = on_select_symbol.clone();
-            row.child(
-                div()
-                    .id(format!("chart-sym-{idx}"))
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .text_xs()
-                    .when(active, |el| {
-                        el.bg(ACCENT)
-                            .text_color(ACCENT_DARK)
-                            .font_weight(FontWeight::SEMIBOLD)
-                    })
-                    .when(!active, |el| {
-                        el.bg(ROW_ALT)
-                            .border_1()
-                            .border_color(BORDER)
-                            .text_color(MUTED)
-                    })
-                    .child(format!("{} · {}", preset.ticker, preset.label))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        cb(this, idx, cx);
-                    })),
-            )
-        },
-    );
+    let symbol_chips = symbol_dropdown_open.then(|| {
+        presets.iter().enumerate().fold(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap_1()
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(BORDER),
+            |row, (idx, preset)| {
+                let active = idx == state.symbol_index;
+                let cb = on_select_symbol.clone();
+                row.child(
+                    div()
+                        .id(format!("chart-sym-{idx}"))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_xs()
+                        .when(active, |el| {
+                            el.bg(ACCENT)
+                                .text_color(ACCENT_DARK)
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!active, |el| {
+                            el.bg(ROW_ALT)
+                                .border_1()
+                                .border_color(BORDER)
+                                .text_color(MUTED)
+                        })
+                        .child(format!("{} · {}", preset.ticker, preset.label))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cb(this, idx, cx);
+                        })),
+                )
+            },
+        )
+    });
 
     // Optional inline Indicators toggle strip right below the chart toolbar
     let indicators_strip = state.indicators_open.then(|| {
@@ -3217,6 +3196,67 @@ pub fn render_chart_panel<V: 'static>(
         }))
         .child(chart_canvas);
 
+    let active_drawing = state.drawings.active(symbol, timeframe_label(tf));
+    let drawing_strip = [
+        (DrawingTool::None, "Cursor"),
+        (DrawingTool::Box, "Box"),
+        (DrawingTool::Trendline, "Trend"),
+        (DrawingTool::VLine, "VLine"),
+        (DrawingTool::HLine, "HLine"),
+        (DrawingTool::Measure, "Measure"),
+    ]
+    .into_iter()
+    .fold(
+        div()
+            .w(px(68.))
+            .flex()
+            .flex_col()
+            .items_stretch()
+            .gap_1()
+            .p_1()
+            .bg(ROW_ALT)
+            .border_r_1()
+            .border_color(BORDER),
+        |col, (tool, label)| {
+            let cb = on_drawing_tool.clone();
+            col.child(
+                div()
+                    .id(format!("drawing-strip-{label}"))
+                    .px_1()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_center()
+                    .whitespace_nowrap()
+                    .when(active_drawing.tool == tool, |e| {
+                        e.bg(ACCENT).text_color(ACCENT_DARK)
+                    })
+                    .when(active_drawing.tool != tool, |e| {
+                        e.bg(ROW_ALT).text_color(TEXT)
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, tool, cx))),
+            )
+        },
+    );
+    let drawing_strip = drawing_strip
+        .child(
+            tool_btn("drawing-undo", "Undo")
+                .whitespace_nowrap()
+                .on_click(cx.listener({
+                    let cb = on_drawing_edit.clone();
+                    move |this, _: &ClickEvent, _, cx| cb(this, false, cx)
+                })),
+        )
+        .child(
+            tool_btn("drawing-clear", "Clear")
+                .whitespace_nowrap()
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| on_drawing_edit(this, true, cx)),
+                ),
+        );
+
     // Bottom status bar
     let status_text = state.status_message.clone().unwrap_or_else(|| {
         format!(
@@ -3255,10 +3295,17 @@ pub fn render_chart_panel<V: 'static>(
         .overflow_hidden()
         .child(header)
         .when_some(indicators_strip, |el, strip| el.child(strip))
-        .child(symbol_chips)
+        .when_some(symbol_chips, |el, menu| el.child(menu))
         .child(hud)
         .child(legend)
-        .child(interactive_canvas)
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .flex_row()
+                .child(drawing_strip)
+                .child(interactive_canvas),
+        )
         .child(status_line)
 }
 
