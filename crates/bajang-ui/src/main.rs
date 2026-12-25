@@ -597,7 +597,7 @@ impl BajangApp {
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .child(
                         div()
                             .id("studies-rail-toggle")
@@ -621,7 +621,7 @@ impl BajangApp {
                             .tooltip(|_window, cx| {
                                 cx.new(|_| SimpleTooltip("Session studies & chart overlays")).into()
                             })
-                            .child("◧ Studies")
+                            .child("Studies ◧")
                             .on_click(studies_listener),
                     )
                     .child(
