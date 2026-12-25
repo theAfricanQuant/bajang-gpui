@@ -36,6 +36,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use theme::*;
 
+fn default_sidebars_for_view(view: AppView) -> (bool, bool) {
+    match view {
+        AppView::Home | AppView::Stats => (false, false),
+        AppView::Chart => (true, false),
+    }
+}
+
 const BAJANG_LOGO_PNG: &[u8] = include_bytes!("../assets/bajang-logo.png");
 
 // ---------------------------------------------------------------- study ---
@@ -328,7 +335,7 @@ impl BajangApp {
             levels_dropdown_open: false,
             draft_overlay_levels: OverlayLevels::default(),
             symbol_dropdown_open: false,
-            journal_open: true,
+            journal_open: false,
             entries,
             stats,
             selected_r: None,
@@ -1381,6 +1388,8 @@ impl BajangApp {
                     this.chart.raw_m5 = None;
                     this.chart.viewport.reset();
                     this.center_view = AppView::Chart;
+                    (this.studies_open, this.journal_open) =
+                        default_sidebars_for_view(this.center_view);
                     this.trigger_chart_fetch(false, cx);
                     cx.notify();
                 });
@@ -1398,6 +1407,8 @@ impl BajangApp {
                     this.chart.raw_m5 = None;
                     this.chart.viewport.reset();
                     this.center_view = AppView::Stats;
+                    (this.studies_open, this.journal_open) =
+                        default_sidebars_for_view(this.center_view);
                     this.scan_market(idx, window, cx);
                     this.trigger_chart_fetch(false, cx);
                     cx.notify();
@@ -1516,6 +1527,7 @@ impl BajangApp {
             let listener = cx.listener(
                 move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                     this.center_view = view;
+                    (this.studies_open, this.journal_open) = default_sidebars_for_view(view);
                     this.ib_dropdown_open = false;
                     this.symbol_dropdown_open = false;
                     this.chart.indicators_open = false;
@@ -2750,8 +2762,10 @@ fn format_scanner_range(value: f64) -> String {
 #[cfg(test)]
 mod scanner_tests {
     use super::{
-        build_study_defs, default_session_for_symbol, format_scanner_range, scanner_likely_outcome,
+        build_study_defs, default_session_for_symbol, default_sidebars_for_view,
+        format_scanner_range, scanner_likely_outcome,
     };
+    use crate::nav_rail::AppView;
     use bajang_core::ib_stats::{IbSession, IbStatsReport};
 
     fn report(
@@ -2810,6 +2824,13 @@ mod scanner_tests {
             .map(|def| def.label)
             .collect();
         assert_eq!(visible, vec!["London Open", "New York Open"]);
+    }
+
+    #[test]
+    fn default_sidebars_match_each_view() {
+        assert_eq!(default_sidebars_for_view(AppView::Home), (false, false));
+        assert_eq!(default_sidebars_for_view(AppView::Chart), (true, false));
+        assert_eq!(default_sidebars_for_view(AppView::Stats), (false, false));
     }
 
     #[test]
