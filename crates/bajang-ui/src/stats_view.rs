@@ -138,6 +138,15 @@ impl StatsState {
         window: StatsWindow,
         result: Result<Vec<OhlcvBar>, String>,
     ) {
+        if asset_idx.min(FORTRESS_ASSETS.len() - 1) == self.asset_idx.min(FORTRESS_ASSETS.len() - 1)
+            && window == self.window
+        {
+            self.error = result
+                .as_ref()
+                .err()
+                .map(|e| format!("Fortress data unavailable: {e}"));
+            self.source_label = format!("Fortress M5 · {}", FORTRESS_ASSETS[self.asset_idx].symbol);
+        }
         let key = CacheKey {
             asset_idx: asset_idx.min(FORTRESS_ASSETS.len() - 1),
             window: window.into(),
