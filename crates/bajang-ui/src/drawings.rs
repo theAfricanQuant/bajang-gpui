@@ -24,6 +24,12 @@ pub enum Drawing {
     VLine { timestamp: i64 },
     HLine { price: f64 },
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragHandle {
+    Body,
+    P1,
+    P2,
+}
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DrawingState {
     #[serde(skip)]
@@ -32,6 +38,8 @@ pub struct DrawingState {
     pub pending: Option<DrawingPoint>,
     #[serde(skip)]
     pub measured: Option<(DrawingPoint, DrawingPoint)>,
+    #[serde(skip)]
+    pub selected: Option<usize>,
     pub items: Vec<Drawing>,
 }
 impl DrawingState {
@@ -76,10 +84,118 @@ impl DrawingState {
         self.items.clear();
         self.pending = None;
         self.measured = None;
+        self.selected = None;
     }
     pub fn undo_last(&mut self) {
         self.items.pop();
         self.pending = None;
+    }
+}
+
+/// Finds the topmost drawing under a pixel point. `map` converts drawing anchors to pixels.
+pub fn hit_test<F>(
+    drawings: &[Drawing],
+    target: (f32, f32),
+    map: F,
+    threshold_px: f32,
+) -> Option<(usize, DragHandle)>
+where
+    F: Fn(DrawingPoint) -> Option<(f32, f32)>,
+{
+    let near = |a: (f32, f32), b: (f32, f32), t: f32| (a.0 - b.0).hypot(a.1 - b.1) <= t;
+    let t = threshold_px.max(0.0);
+    for (i, d) in drawings.iter().enumerate().rev() {
+        match d {
+            Drawing::Box { p1, p2 } | Drawing::Trendline { p1, p2 } => {
+                let (Some(a), Some(b)) = (map(*p1), map(*p2)) else {
+                    continue;
+                };
+                if near(target, a, 8.0) {
+                    return Some((i, DragHandle::P1));
+                }
+                if near(target, b, 8.0) {
+                    return Some((i, DragHandle::P2));
+                }
+                let dx = b.0 - a.0;
+                let dy = b.1 - a.1;
+                let len2 = dx * dx + dy * dy;
+                let u = if len2 == 0.0 {
+                    0.0
+                } else {
+                    (((target.0 - a.0) * dx + (target.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+                };
+                let dist = (target.0 - (a.0 + u * dx)).hypot(target.1 - (a.1 + u * dy));
+                let body = match d {
+                    Drawing::Trendline { .. } => dist <= t,
+                    _ => {
+                        target.0 >= a.0.min(b.0) - t
+                            && target.0 <= a.0.max(b.0) + t
+                            && target.1 >= a.1.min(b.1) - t
+                            && target.1 <= a.1.max(b.1) + t
+                    }
+                };
+                if body {
+                    return Some((i, DragHandle::Body));
+                }
+            }
+            Drawing::HLine { price } => {
+                let p = map(DrawingPoint {
+                    timestamp: 0,
+                    price: *price,
+                })?;
+                if (target.1 - p.1).abs() <= 6.0 {
+                    return Some((i, DragHandle::Body));
+                }
+            }
+            Drawing::VLine { timestamp } => {
+                let p = map(DrawingPoint {
+                    timestamp: *timestamp,
+                    price: 0.0,
+                })?;
+                if (target.0 - p.0).abs() <= 6.0 {
+                    return Some((i, DragHandle::Body));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn apply_drag<F>(
+    drawing: &mut Drawing,
+    handle: DragHandle,
+    from: DrawingPoint,
+    to: DrawingPoint,
+    map: F,
+) where
+    F: Fn(DrawingPoint) -> Option<(f32, f32)>,
+{
+    match drawing {
+        Drawing::HLine { price } => *price = to.price,
+        Drawing::VLine { timestamp } => *timestamp = to.timestamp,
+        Drawing::Box { p1, p2 } | Drawing::Trendline { p1, p2 } => match handle {
+            DragHandle::P1 => *p1 = to,
+            DragHandle::P2 => *p2 = to,
+            DragHandle::Body => {
+                let delta_price = to.price - from.price;
+                let delta_ts = to.timestamp - from.timestamp;
+                p1.timestamp = p1.timestamp.saturating_add(delta_ts);
+                p2.timestamp = p2.timestamp.saturating_add(delta_ts);
+                p1.price += delta_price;
+                p2.price += delta_price;
+            }
+        },
+    }
+    let _ = map;
+}
+
+impl DrawingState {
+    pub fn delete_selected(&mut self) {
+        if let Some(i) = self.selected.take() {
+            if i < self.items.len() {
+                self.items.remove(i);
+            }
+        }
     }
 }
 
@@ -238,6 +354,86 @@ mod tests {
         assert_eq!(tick_size_and_unit("USDJPY=X"), (0.01, "pips"));
         assert_eq!(tick_size_and_unit("SPY"), (0.01, "ticks"));
         assert_eq!(tick_size_and_unit("AAPL"), (0.01, "ticks"));
+    }
+    #[test]
+    fn selection_hit_drag_and_delete() {
+        let a = DrawingPoint {
+            timestamp: 10,
+            price: 2.,
+        };
+        let b = DrawingPoint {
+            timestamp: 20,
+            price: 4.,
+        };
+        let map = |p: DrawingPoint| Some((p.timestamp as f32 * 10., p.price as f32 * 10.));
+        let mut state = DrawingState {
+            items: vec![
+                Drawing::HLine { price: 2. },
+                Drawing::VLine { timestamp: 10 },
+                Drawing::Trendline { p1: a, p2: b },
+                Drawing::Box { p1: a, p2: b },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            hit_test(&state.items, (150., 30.), map, 4.),
+            Some((3, DragHandle::Body))
+        );
+        assert_eq!(
+            hit_test(&state.items, (200., 40.), map, 4.),
+            Some((3, DragHandle::P2))
+        );
+        assert_eq!(
+            hit_test(&state.items, (100., 20.), map, 4.),
+            Some((3, DragHandle::P1))
+        );
+        assert!(hit_test(&state.items, (90., 200.), map, 4.).is_none());
+        apply_drag(
+            &mut state.items[0],
+            DragHandle::Body,
+            a,
+            DrawingPoint {
+                timestamp: 15,
+                price: 7.,
+            },
+            map,
+        );
+        assert_eq!(state.items[0], Drawing::HLine { price: 7. });
+        apply_drag(
+            &mut state.items[1],
+            DragHandle::Body,
+            a,
+            DrawingPoint {
+                timestamp: 15,
+                price: 2.,
+            },
+            map,
+        );
+        assert_eq!(state.items[1], Drawing::VLine { timestamp: 15 });
+        apply_drag(
+            &mut state.items[3],
+            DragHandle::P2,
+            a,
+            DrawingPoint {
+                timestamp: 30,
+                price: 8.,
+            },
+            map,
+        );
+        assert_eq!(
+            state.items[3],
+            Drawing::Box {
+                p1: a,
+                p2: DrawingPoint {
+                    timestamp: 30,
+                    price: 8.
+                }
+            }
+        );
+        state.selected = Some(1);
+        state.delete_selected();
+        assert_eq!(state.items.len(), 3);
+        assert_eq!(state.selected, None);
     }
     #[test]
     fn measure_summary_is_signed_and_zero_safe() {
