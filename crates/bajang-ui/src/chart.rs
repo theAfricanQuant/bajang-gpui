@@ -889,7 +889,7 @@ fn drawing_rail_icon(tool: DrawingTool) -> impl IntoElement {
     .h(px(20.))
 }
 
-fn drawing_action_icon(which: u8) -> impl IntoElement {
+fn drawing_action_icon(which: u8, color: Rgba) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds: Bounds<Pixels>, _, window: &mut Window, _| {
@@ -912,7 +912,7 @@ fn drawing_action_icon(which: u8) -> impl IntoElement {
                 path.line_to(point(px(x + 5.), px(y + 15.)));
             }
             if let Ok(path) = path.build() {
-                window.paint_path(path, TEXT);
+                window.paint_path(path, color);
             }
             if which == 2 {
                 window.paint_quad(fill(
@@ -3428,7 +3428,7 @@ pub fn render_chart_panel<V: 'static>(
                 .bg(ROW_ALT)
                 .hover(|e| e.bg(CARD))
                 .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Undo")).into())
-                .child(drawing_action_icon(0))
+                .child(drawing_action_icon(0, TEXT))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| undo_cb(this, false, cx))),
         )
         .child({
@@ -3447,7 +3447,10 @@ pub fn render_chart_panel<V: 'static>(
                 .bg(ROW_ALT)
                 .hover(|e| e.bg(CARD))
                 .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Delete selected drawing")).into())
-                .child(drawing_action_icon(1))
+                .child(drawing_action_icon(
+                    1,
+                    if enabled { TEXT } else { c(0x50596b) },
+                ))
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if enabled {
                         del(this, cx);
@@ -3468,7 +3471,7 @@ pub fn render_chart_panel<V: 'static>(
                 .bg(ROW_ALT)
                 .hover(|e| e.bg(CARD))
                 .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Clear all drawings")).into())
-                .child(drawing_action_icon(2))
+                .child(drawing_action_icon(2, TEXT))
                 .on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| on_drawing_edit(this, true, cx)),
                 ),
@@ -3513,7 +3516,7 @@ pub fn render_chart_panel<V: 'static>(
         .overflow_hidden()
         .child(header)
         .when_some(indicators_strip, |el, strip| el.child(strip))
-        .when_some(symbol_chips, |el, menu| el.child(menu))
+        .when_some(symbol_chips, |el, menu| el.child(deferred(menu)))
         .child(hud)
         .child(legend)
         .child(

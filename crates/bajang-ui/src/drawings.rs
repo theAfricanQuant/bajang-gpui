@@ -89,18 +89,24 @@ impl DrawingState {
     pub fn undo_last(&mut self) {
         self.items.pop();
         self.pending = None;
+        if self.selected.is_some_and(|idx| idx >= self.items.len()) {
+            self.selected = None;
+        }
     }
 }
 
 /// Finds the topmost drawing under a pixel point. `map` converts drawing anchors to pixels.
-pub fn hit_test<F>(
+pub fn hit_test<F, P>(
     drawings: &[Drawing],
     target: (f32, f32),
     map: F,
+    price_y: P,
+    x_bounds: (f32, f32),
     threshold_px: f32,
 ) -> Option<(usize, DragHandle)>
 where
     F: Fn(DrawingPoint) -> Option<(f32, f32)>,
+    P: Fn(f64) -> Option<f32>,
 {
     let near = |a: (f32, f32), b: (f32, f32), t: f32| (a.0 - b.0).hypot(a.1 - b.1) <= t;
     let t = threshold_px.max(0.0);
@@ -139,11 +145,8 @@ where
                 }
             }
             Drawing::HLine { price } => {
-                let p = map(DrawingPoint {
-                    timestamp: 0,
-                    price: *price,
-                })?;
-                if (target.1 - p.1).abs() <= 6.0 {
+                let Some(y) = price_y(*price) else { continue };
+                if target.0 >= x_bounds.0 && target.0 <= x_bounds.1 && (target.1 - y).abs() <= 6.0 {
                     return Some((i, DragHandle::Body));
                 }
             }
@@ -161,15 +164,7 @@ where
     None
 }
 
-pub fn apply_drag<F>(
-    drawing: &mut Drawing,
-    handle: DragHandle,
-    from: DrawingPoint,
-    to: DrawingPoint,
-    map: F,
-) where
-    F: Fn(DrawingPoint) -> Option<(f32, f32)>,
-{
+pub fn apply_drag(drawing: &mut Drawing, handle: DragHandle, from: DrawingPoint, to: DrawingPoint) {
     match drawing {
         Drawing::HLine { price } => *price = to.price,
         Drawing::VLine { timestamp } => *timestamp = to.timestamp,
@@ -186,7 +181,6 @@ pub fn apply_drag<F>(
             }
         },
     }
-    let _ = map;
 }
 
 impl DrawingState {
@@ -329,6 +323,10 @@ mod tests {
     #[test]
     fn undo_clears_pending_point() {
         let mut state = DrawingState::default();
+        state.items.push(Drawing::HLine { price: 1. });
+        state.selected = Some(0);
+        state.undo_last();
+        assert_eq!(state.selected, None);
         state.start_or_commit_click(DrawingTool::Trendline, P);
         assert_eq!(state.pending, Some(P));
         state.undo_last();
@@ -376,18 +374,58 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            hit_test(&state.items, (150., 30.), map, 4.),
+            hit_test(
+                &state.items,
+                (150., 30.),
+                map,
+                |p| Some(p as f32 * 10.),
+                (0., 300.),
+                4.
+            ),
             Some((3, DragHandle::Body))
         );
         assert_eq!(
-            hit_test(&state.items, (200., 40.), map, 4.),
+            hit_test(
+                &state.items,
+                (200., 40.),
+                map,
+                |p| Some(p as f32 * 10.),
+                (0., 300.),
+                4.
+            ),
             Some((3, DragHandle::P2))
         );
         assert_eq!(
-            hit_test(&state.items, (100., 20.), map, 4.),
+            hit_test(
+                &state.items,
+                (100., 20.),
+                map,
+                |p| Some(p as f32 * 10.),
+                (0., 300.),
+                4.
+            ),
             Some((3, DragHandle::P1))
         );
-        assert!(hit_test(&state.items, (90., 200.), map, 4.).is_none());
+        assert!(hit_test(
+            &state.items,
+            (90., 200.),
+            map,
+            |p| Some(p as f32 * 10.),
+            (0., 300.),
+            4.
+        )
+        .is_none());
+        assert_eq!(
+            hit_test(
+                &[Drawing::HLine { price: 2. }],
+                (140., 20.),
+                |_| None,
+                |p| Some(p as f32 * 10.),
+                (0., 300.),
+                4.
+            ),
+            Some((0, DragHandle::Body))
+        );
         apply_drag(
             &mut state.items[0],
             DragHandle::Body,
@@ -396,7 +434,6 @@ mod tests {
                 timestamp: 15,
                 price: 7.,
             },
-            map,
         );
         assert_eq!(state.items[0], Drawing::HLine { price: 7. });
         apply_drag(
@@ -407,7 +444,6 @@ mod tests {
                 timestamp: 15,
                 price: 2.,
             },
-            map,
         );
         assert_eq!(state.items[1], Drawing::VLine { timestamp: 15 });
         apply_drag(
@@ -418,7 +454,6 @@ mod tests {
                 timestamp: 30,
                 price: 8.,
             },
-            map,
         );
         assert_eq!(
             state.items[3],

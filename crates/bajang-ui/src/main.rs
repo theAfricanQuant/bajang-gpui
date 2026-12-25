@@ -183,6 +183,7 @@ struct BajangApp {
     chart_state_path: Option<PathBuf>,
     chart: ChartState,
     drawing_drag: Option<(usize, drawings::DragHandle, drawings::DrawingPoint)>,
+    focus_handle: FocusHandle,
     stats_state: stats_view::StatsState,
     logo: Arc<Image>,
 }
@@ -285,6 +286,7 @@ impl BajangApp {
             chart_state_path,
             chart,
             drawing_drag: None,
+            focus_handle: cx.focus_handle(),
             stats_state,
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
@@ -1201,6 +1203,14 @@ impl BajangApp {
                             this.symbol_dropdown_open = false;
                             this.stats_state.ensure_loaded();
                             if this.chart.symbol_index != idx {
+                                let old_key = drawings::DrawingStore::key(
+                                    this.chart.active_symbol(),
+                                    timeframe_label(this.chart.timeframe),
+                                );
+                                if let Some(state) = this.chart.drawings.by_key.get_mut(&old_key) {
+                                    state.selected = None;
+                                }
+                                this.drawing_drag = None;
                                 this.chart.symbol_index = idx;
                                 this.chart.raw_m5 = None;
                                 this.chart.viewport.reset();
@@ -1346,8 +1356,12 @@ impl BajangApp {
             )
         });
         controls = controls
-            .child(symbol_button)
-            .when_some(asset_row, |el, row| el.child(row))
+            .child(
+                div()
+                    .relative()
+                    .child(symbol_button)
+                    .when_some(asset_row, |el, row| el.child(deferred(row))),
+            )
             .child(
                 div()
                     .flex()
@@ -1555,7 +1569,7 @@ impl BajangApp {
                                 .get_mut(&key)
                                 .and_then(|state| state.items.get_mut(idx))
                             {
-                                drawings::apply_drag(item, handle, from, to, |_| None);
+                                drawings::apply_drag(item, handle, from, to);
                                 this.drawing_drag = Some((idx, handle, to));
                                 cx.notify();
                             }
@@ -1674,7 +1688,14 @@ impl BajangApp {
                         timeframe_label(this.chart.timeframe),
                     );
                     let hit = this.chart.drawings.by_key.get(&key).and_then(|s| {
-                        drawings::hit_test(&s.items, (f32::from(pos.x), f32::from(pos.y)), map, 6.)
+                        drawings::hit_test(
+                            &s.items,
+                            (f32::from(pos.x), f32::from(pos.y)),
+                            map,
+                            |price| Some(scale.price_to_y(price)),
+                            (geo.origin_x, geo.origin_x + geo.width),
+                            6.,
+                        )
                     });
                     if let Some((idx, handle)) = hit {
                         let x = f32::from(pos.x);
@@ -1795,6 +1816,7 @@ impl BajangApp {
                 } else {
                     state.undo_last();
                 }
+                this.drawing_drag = None;
                 this.save_chart_state();
                 cx.notify();
             },
@@ -2140,6 +2162,13 @@ impl Render for BajangApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus_handle, cx);
+                }),
+            )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let key = event.keystroke.key.to_ascii_lowercase();
                 if key == "delete" || key == "backspace" {
