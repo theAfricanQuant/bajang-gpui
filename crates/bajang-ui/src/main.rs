@@ -671,12 +671,16 @@ impl BajangApp {
             .enumerate()
             .filter(|(_, def)| def.study.is_some())
             .fold(div().flex().flex_col().gap_1(), |col, (index, def)| {
-                let active = index == self.active_study;
                 let title = def.label;
                 let session_enabled = match def.label {
                     "London Open" => self.london_open_enabled,
                     "New York Open" => self.ny_open_enabled,
-                    _ => active,
+                    _ => index == self.active_study,
+                };
+                let active = if matches!(def.label, "London Open" | "New York Open") {
+                    session_enabled
+                } else {
+                    index == self.active_study
                 };
                 let (instrument, accent) = match &def.study {
                     Some(study) => (

@@ -559,15 +559,23 @@ pub fn timestamp_bar_index(source_ts: i64, displayed: &[Bar]) -> Option<usize> {
 /// Reindexes 5m study markers and boundaries onto displayed candles by timestamp.
 pub fn map_overlay_indices(overlays: &mut [IbOverlay], source: &[Bar], displayed: &[Bar]) {
     for ov in overlays {
+        let source_ib_start_idx = ov.ib_start_idx;
+        let source_ib_end_idx = ov.ib_end_idx;
         let map = |idx: usize| {
             source
                 .get(idx)
                 .and_then(|bar| timestamp_bar_index(bar.timestamp, displayed))
         };
-        if let Some(idx) = map(ov.ib_start_idx) {
+        if let Some(idx) = map(source_ib_start_idx) {
             ov.ib_start_idx = idx;
         }
-        if let Some(idx) = map(ov.ib_end_idx.min(source.len().saturating_sub(1))) {
+        // `ib_end_idx` is exclusive. Map the last included 5m candle, then
+        // restore exclusive semantics in displayed-bar coordinates.
+        if source_ib_end_idx > source_ib_start_idx {
+            if let Some(idx) = map(source_ib_end_idx - 1) {
+                ov.ib_end_idx = idx.saturating_add(1);
+            }
+        } else if let Some(idx) = map(source_ib_end_idx) {
             ov.ib_end_idx = idx.saturating_add(1);
         }
         ov.session_end_idx = displayed.partition_point(|bar| bar.timestamp < ov.session_end_ts);
@@ -1176,6 +1184,50 @@ mod tests {
         ];
         assert_eq!(timestamp_bar_index(1_200, &displayed), Some(1));
         assert_eq!(timestamp_bar_index(1_800, &displayed), Some(2));
+    }
+
+    #[::core::prelude::v1::test]
+    fn overlay_mapping_keeps_exclusive_ib_end_and_maps_break_bucket() {
+        let day_start = 1_785_715_200;
+        let session_start = day_start + 7 * 3_600;
+        let source: Vec<Bar> = (0..36)
+            .map(|i| make_bar(session_start + i * 300, 1., 2., 0., 1.))
+            .collect();
+        let m15: Vec<Bar> = (0..12)
+            .map(|i| make_bar(session_start + i * 900, 1., 2., 0., 1.))
+            .collect();
+        let h1: Vec<Bar> = (0..3)
+            .map(|i| make_bar(session_start + i * 3_600, 1., 2., 0., 1.))
+            .collect();
+        let base_overlay = || IbOverlay {
+            date: "2026-08-03".into(),
+            study_label: "London",
+            is_fixture: false,
+            ib_start_idx: 0,
+            ib_end_idx: 12,
+            session_end_idx: 36,
+            session_end_ts: session_start + 3_600,
+            ib_high: 2.,
+            ib_low: 0.,
+            half_ext_up: 3.,
+            half_ext_down: -1.,
+            outcome: Outcome::SingleUp,
+            reached_half_ib_ext: true,
+            first_break_up_idx: Some(12),
+            first_break_down_idx: None,
+        };
+
+        let mut m15_overlay = vec![base_overlay()];
+        map_overlay_indices(&mut m15_overlay, &source, &m15);
+        assert_eq!(m15_overlay[0].ib_start_idx, 0);
+        assert_eq!(m15_overlay[0].ib_end_idx, 4);
+        assert_eq!(m15_overlay[0].first_break_up_idx, Some(4));
+
+        let mut h1_overlay = vec![base_overlay()];
+        map_overlay_indices(&mut h1_overlay, &source, &h1);
+        assert_eq!(h1_overlay[0].ib_start_idx, 0);
+        assert_eq!(h1_overlay[0].ib_end_idx, 1);
+        assert_eq!(h1_overlay[0].first_break_up_idx, Some(1));
     }
 
     #[::core::prelude::v1::test]

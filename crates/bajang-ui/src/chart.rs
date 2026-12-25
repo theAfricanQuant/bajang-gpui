@@ -1004,8 +1004,9 @@ pub fn render_chart_panel<V: 'static>(
             is_illustrative: false,
         },
         None => {
-            let source = if state.raw_m5.is_some() && studies_allowed_for_tf(tf) {
-                state.raw_m5.as_deref().unwrap_or(&state.bars)
+            let raw_m5 = state.raw_m5.as_deref().filter(|bars| !bars.is_empty());
+            let source = if studies_allowed_for_tf(tf) {
+                raw_m5.unwrap_or(&state.bars)
             } else {
                 &state.bars
             };
@@ -1021,12 +1022,19 @@ pub fn render_chart_panel<V: 'static>(
             };
             for study in studies {
                 let mut part = compute_overlays(study, tf, source, is_offline, state.ib_bars);
-                if state.raw_m5.is_some() && studies_allowed_for_tf(tf) {
+                if raw_m5.is_some() && studies_allowed_for_tf(tf) {
                     map_overlay_indices(&mut part.overlays, source, &state.bars);
                 }
                 combined.overlays.extend(part.overlays);
                 combined.status_chip = combined.status_chip.or(part.status_chip);
             }
+            combined.overlays.sort_by(|a, b| {
+                (a.ib_start_idx, a.session_end_idx, a.study_label).cmp(&(
+                    b.ib_start_idx,
+                    b.session_end_idx,
+                    b.study_label,
+                ))
+            });
             combined
         }
     };
