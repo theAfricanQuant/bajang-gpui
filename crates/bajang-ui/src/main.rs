@@ -591,35 +591,39 @@ impl BajangApp {
                             .child("Bàjāng"),
                     ),
             )
-            .child(
-                div()
-                    .id("studies-rail-toggle")
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(self.studies_open, |el| {
-                        el.bg(ACCENT).text_color(ACCENT_DARK)
-                    })
-                    .when(!self.studies_open, |el| {
-                        el.bg(ROW_ALT)
-                            .border_1()
-                            .border_color(BORDER)
-                            .text_color(MUTED)
-                    })
-                    .tooltip(|_window, cx| cx.new(|_| SimpleTooltip("Studies rail")).into())
-                    .child("◧")
-                    .on_click(studies_listener),
-            )
-            .child(div().flex_1())
+            .child(div().w(px(1.0)).h(px(24.0)).bg(BORDER))
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_1()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("studies-rail-toggle")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(self.studies_open, |el| {
+                                el.bg(ACCENT).text_color(ACCENT_DARK)
+                            })
+                            .when(!self.studies_open, |el| {
+                                el.bg(ROW_ALT)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .text_color(MUTED)
+                            })
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .tooltip(|_window, cx| {
+                                cx.new(|_| SimpleTooltip("Session studies & chart overlays")).into()
+                            })
+                            .child("◧ Studies")
+                            .on_click(studies_listener),
+                    )
                     .child(
                         div()
                             .id("journal-drawer-toggle")
@@ -638,14 +642,17 @@ impl BajangApp {
                                     .border_color(BORDER)
                                     .text_color(MUTED)
                             })
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .tooltip(|_window, cx| {
-                                cx.new(|_| SimpleTooltip("Practice Journal")).into()
+                                cx.new(|_| SimpleTooltip("Practice Journal — log trade outcomes in R & track rule adherence")).into()
                             })
-                            .child("◨")
+                            .child("◨ Journal")
                             .on_click(journal_listener),
-                    )
-                    .child(badge),
+                    ),
             )
+            .child(div().flex_1())
+            .child(badge)
     }
 
     /// Left study rail: clickable study list + active overlays.
@@ -2446,10 +2453,23 @@ impl BajangApp {
             .overflow_hidden()
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(MUTED)
-                    .child("Practice Journal"),
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(MUTED)
+                            .child("Practice Journal"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(MUTED)
+                            .whitespace_nowrap()
+                            .child("Log practice trades in R to track your rule adherence."),
+                    ),
             )
             .child(stats)
             .child(self.render_log_form(cx))
