@@ -647,6 +647,7 @@ impl BajangApp {
                         .child(
                             div()
                                 .size(px(6.))
+                                .flex_shrink_0()
                                 .rounded_full()
                                 .when(active, |el| el.bg(accent))
                                 .when(!active, |el| el.bg(BORDER)),
@@ -887,6 +888,9 @@ impl BajangApp {
                     .id("studies-sidebar-scroll")
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
                     .overflow_y_scroll()
                     .child(items)
                     .child(
@@ -1057,7 +1061,9 @@ impl BajangApp {
                     }
                 });
                 let loading = self.scanner_loading.contains(&(idx, window));
-                let needs_load = cell_data.is_none() && !loading;
+                let needs_load = cell_data.is_none()
+                    && !loading
+                    && !self.stats_state.has_cached_result(idx, window);
                 let mut row = div()
                     .id(format!("scanner-row-{}", asset.symbol))
                     .flex()
