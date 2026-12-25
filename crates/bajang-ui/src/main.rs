@@ -2159,6 +2159,8 @@ impl BajangApp {
             },
             |this, pos, cx| {
                 this.chart.demarkers_open = false;
+                this.chart.indicators_open = false;
+                this.symbol_dropdown_open = false;
                 let key = drawings::DrawingStore::key(
                     this.chart.active_symbol(),
                     timeframe_label(this.chart.timeframe),
