@@ -102,7 +102,7 @@ impl Default for StatsState {
         Self {
             study: StatsStudy::Ib,
             asset_idx: 0,
-            window: StatsWindow::SixMonths,
+            window: StatsWindow::OneYear,
             weekday: None,
             session: IbSession::NewYork,
             day_by_day_open: false,
@@ -113,6 +113,47 @@ impl Default for StatsState {
     }
 }
 impl StatsState {
+    pub fn cached_bars(&self, asset_idx: usize, window: StatsWindow) -> Option<&[OhlcvBar]> {
+        let key = CacheKey {
+            asset_idx: asset_idx.min(FORTRESS_ASSETS.len() - 1),
+            window: window.into(),
+        };
+        self.cache
+            .get(&key)
+            .and_then(|r| r.as_ref().ok())
+            .map(Vec::as_slice)
+    }
+
+    pub fn has_cached_result(&self, asset_idx: usize, window: StatsWindow) -> bool {
+        let key = CacheKey {
+            asset_idx: asset_idx.min(FORTRESS_ASSETS.len() - 1),
+            window: window.into(),
+        };
+        self.cache.contains_key(&key)
+    }
+
+    pub fn cache_result(
+        &mut self,
+        asset_idx: usize,
+        window: StatsWindow,
+        result: Result<Vec<OhlcvBar>, String>,
+    ) {
+        if asset_idx.min(FORTRESS_ASSETS.len() - 1) == self.asset_idx.min(FORTRESS_ASSETS.len() - 1)
+            && window == self.window
+        {
+            self.error = result
+                .as_ref()
+                .err()
+                .map(|e| format!("Fortress data unavailable: {e}"));
+            self.source_label = format!("Fortress M5 · {}", FORTRESS_ASSETS[self.asset_idx].symbol);
+        }
+        let key = CacheKey {
+            asset_idx: asset_idx.min(FORTRESS_ASSETS.len() - 1),
+            window: window.into(),
+        };
+        self.cache.insert(key, result);
+    }
+
     pub fn ensure_loaded(&mut self) {
         let asset_idx = self.asset_idx.min(FORTRESS_ASSETS.len() - 1);
         let key = CacheKey {
