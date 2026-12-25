@@ -1054,57 +1054,38 @@ impl BajangApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .gap_2()
-                    .children([(2., 9., 3.), (3., 13., 2.)].into_iter().map(
-                        |(top, body, bottom)| {
+                    .gap_0p5()
+                    .children([(2., 9., 3., false), (3., 13., 2., true)].into_iter().map(
+                        |(top, body, bottom, rising)| {
                             div()
                                 .w(px(7.))
                                 .h(px(20.))
                                 .flex()
                                 .flex_col()
                                 .items_center()
-                                .justify_center()
+                                .when(rising, |el| el.justify_start())
+                                .when(!rising, |el| el.justify_end())
                                 .child(div().w(px(1.5)).h(px(top)).bg(icon_color))
                                 .child(div().w(px(6.)).h(px(body)).rounded_sm().bg(icon_color))
                                 .child(div().w(px(1.5)).h(px(bottom)).bg(icon_color))
                         },
                     ))
                     .into_any_element(),
-                AppView::Stats => canvas(
-                    |_bounds, _window, _cx| (),
-                    move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx: &mut App| {
-                        let x = f32::from(bounds.origin.x);
-                        let y = f32::from(bounds.origin.y);
-                        let w = f32::from(bounds.size.width);
-                        let h = f32::from(bounds.size.height);
-                        let mut curve = PathBuilder::stroke(px(1.8));
-                        curve.move_to(point(px(x + 2.), px(y + h - 4.)));
-                        for (dx, dy) in [
-                            (4., 13.),
-                            (6., 9.),
-                            (8., 6.),
-                            (10., 4.5),
-                            (12., 6.),
-                            (14., 9.),
-                            (16., 13.),
-                            (18., h - 4.),
-                        ] {
-                            curve.line_to(point(px(x + dx), px(y + dy)));
-                        }
-                        if let Ok(path) = curve.build() {
-                            window.paint_path(path, icon_color);
-                        }
-                        let mut axis = PathBuilder::stroke(px(1.2));
-                        axis.move_to(point(px(x + 1.), px(y + h - 2.5)));
-                        axis.line_to(point(px(x + w - 1.), px(y + h - 2.5)));
-                        if let Ok(path) = axis.build() {
-                            window.paint_path(path, icon_color);
-                        }
-                    },
-                )
-                .w(px(20.))
-                .h(px(20.))
-                .into_any_element(),
+                AppView::Stats => div()
+                    .w(px(20.))
+                    .h(px(20.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_end()
+                    .gap_0p5()
+                    .child(div().flex().items_end().gap_0p5().children(
+                        [5., 10., 16., 10., 5.].into_iter().map(|height| {
+                            div().w(px(3.)).h(px(height)).rounded_sm().bg(icon_color)
+                        }),
+                    ))
+                    .child(div().w(px(20.)).h(px(1.)).bg(icon_color))
+                    .into_any_element(),
             };
             rail = rail.child(
                 div()
