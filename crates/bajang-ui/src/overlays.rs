@@ -165,6 +165,22 @@ pub fn with_alpha(color: Rgba, a: f32) -> Rgba {
     }
 }
 
+fn style_for_overlay(base: &StudyOverlayStyle, label: &str) -> StudyOverlayStyle {
+    let accent = match label {
+        "London" => c(0x38bdf8),
+        "New York" => c(0xeab308),
+        _ => return *base,
+    };
+    StudyOverlayStyle {
+        short_name: base.short_name,
+        accent,
+        box_fill: with_alpha(accent, 0.10),
+        box_border: with_alpha(accent, 0.38),
+        badge_bg: with_alpha(accent, 0.18),
+        ext_color: with_alpha(accent, 0.65),
+    }
+}
+
 pub fn study_style(study: &Study) -> StudyOverlayStyle {
     if study.provenance_kind == "illustrative" {
         let accent = c(0xa78bfa); // Purple for June (Illustrative)
@@ -296,6 +312,8 @@ pub struct IbOverlay {
     pub ib_end_idx: usize,
     /// Exclusive bar index of the end of the session (where horizontal lines stop).
     pub session_end_idx: usize,
+    /// UTC timestamp at which this session's horizontal levels stop.
+    pub session_end_ts: i64,
     pub ib_high: f64,
     pub ib_low: f64,
     pub half_ext_up: f64,
@@ -436,6 +454,7 @@ fn fixture_session_overlay(
         ib_start_idx,
         ib_end_idx: ib_start_idx + 1,
         session_end_idx,
+        session_end_ts: 0,
         ib_high: ib_high_u as f64 / scale,
         ib_low: ib_low_u as f64 / scale,
         half_ext_up,
@@ -516,12 +535,68 @@ fn compute_fixture_overlays(
     }
 }
 
-/// Computes IB overlays for `study` over `bars` at `timeframe` using the first
+/// NY Close (17:00 America/New_York) as a UTC timestamp for a UTC date.
+pub fn new_york_close_utc(day: i64) -> i64 {
+    let approximate = day * 86_400 + 17 * 3_600;
+    let (year, _, _) = civil_from_days(day);
+    let offset = if is_us_dst(year, approximate) { 4 } else { 5 };
+    day * 86_400 + (17 + offset) * 3_600
+}
+
+/// Maps an absolute source bar index to the displayed candle containing its timestamp.
+pub fn timestamp_bar_index(source_ts: i64, displayed: &[Bar]) -> Option<usize> {
+    if displayed.is_empty() {
+        return None;
+    }
+    match displayed.binary_search_by_key(&source_ts, |bar| bar.timestamp) {
+        Ok(i) => Some(i),
+        Err(0) => Some(0),
+        Err(i) if i >= displayed.len() => Some(displayed.len() - 1),
+        Err(i) => Some(i - 1),
+    }
+}
+
+/// Reindexes 5m study markers and boundaries onto displayed candles by timestamp.
+pub fn map_overlay_indices(overlays: &mut [IbOverlay], source: &[Bar], displayed: &[Bar]) {
+    for ov in overlays {
+        let source_ib_start_idx = ov.ib_start_idx;
+        let source_ib_end_idx = ov.ib_end_idx;
+        let map = |idx: usize| {
+            source
+                .get(idx)
+                .and_then(|bar| timestamp_bar_index(bar.timestamp, displayed))
+        };
+        if let Some(idx) = map(source_ib_start_idx) {
+            ov.ib_start_idx = idx;
+        }
+        // `ib_end_idx` is exclusive. Map the last included 5m candle, then
+        // restore exclusive semantics in displayed-bar coordinates.
+        if source_ib_end_idx > source_ib_start_idx {
+            if let Some(idx) = map(source_ib_end_idx - 1) {
+                ov.ib_end_idx = idx.saturating_add(1);
+            }
+        } else if let Some(idx) = map(source_ib_end_idx) {
+            ov.ib_end_idx = idx.saturating_add(1);
+        }
+        ov.session_end_idx = displayed.partition_point(|bar| bar.timestamp < ov.session_end_ts);
+        if ov.session_end_idx == 0 && !displayed.is_empty() {
+            ov.session_end_idx = 1;
+        }
+        if let Some(idx) = ov.first_break_up_idx.and_then(map) {
+            ov.first_break_up_idx = Some(idx);
+        }
+        if let Some(idx) = ov.first_break_down_idx.and_then(map) {
+            ov.first_break_down_idx = Some(idx);
+        }
+    }
+}
+
+/// Computes IB overlays for `study` over 5m `bars` using the first
 /// `ib_bars` bars (clamped to `1..=25`) of each session.
 ///
 /// - When `is_offline_fixture` is true or `study` is illustrative (June), builds
 ///   overlays cleanly from the study's `SessionRow` fixture data.
-/// - On non-5m live timeframes, returns no overlays with an explanatory chip.
+/// - Live computations always use 5m bars, regardless of display timeframe.
 /// - On live 5m bars, locates each DST-aware UTC session window, delegates to
 ///   `bajang_core::studies::measure_ib12` when `ib_bars == 12` with post-IB bars,
 ///   and uses the same integer-unit rules for all other `ib_bars` values.
@@ -539,7 +614,7 @@ pub fn compute_overlays(
         return compute_fixture_overlays(study, bars, is_illustrative);
     }
 
-    if timeframe != Timeframe::M5 {
+    if !matches!(timeframe, Timeframe::M5 | Timeframe::M15 | Timeframe::H1) {
         return OverlayComputation {
             overlays: Vec::new(),
             status_chip: Some(format!("IB{ib_bars} overlays use 5m bars")),
@@ -604,7 +679,16 @@ pub fn compute_overlays(
             continue;
         };
 
-        let session_len = run_end - ib_start_idx;
+        let close_ts = new_york_close_utc(day);
+        let close_idx = (ib_start_idx..run_end)
+            .find(|idx| bars[*idx].timestamp >= close_ts)
+            .unwrap_or(run_end);
+        let bounded_close_ts = bars
+            .get(close_idx)
+            .map(|bar| bar.timestamp)
+            .unwrap_or_else(|| bars[run_end - 1].timestamp + 300)
+            .min(close_ts);
+        let session_len = close_idx - ib_start_idx;
         if session_len < ib_bars {
             saw_partial_session = true;
             continue;
@@ -614,7 +698,7 @@ pub fn compute_overlays(
         let digits = effective_price_digits(study.price_digits, sample_price);
         let scale = 10f64.powi(digits as i32);
 
-        let session_bars = &bars[ib_start_idx..run_end];
+        let session_bars = &bars[ib_start_idx..close_idx];
         let pairs: Vec<(i64, i64)> = session_bars
             .iter()
             .map(|b| (to_price_units(b.high, scale), to_price_units(b.low, scale)))
@@ -664,7 +748,8 @@ pub fn compute_overlays(
             is_fixture: false,
             ib_start_idx,
             ib_end_idx: ib_start_idx + ib_bars,
-            session_end_idx: run_end,
+            session_end_idx: close_idx,
+            session_end_ts: bounded_close_ts,
             ib_high,
             ib_low,
             half_ext_up,
@@ -844,6 +929,7 @@ pub fn paint_session_boxes(
         if x2 <= x1 {
             continue;
         }
+        let ov_style = style_for_overlay(style, ov.study_label);
         let y_top = price_to_y(ov.ib_high).clamp(plot_top, plot_bottom);
         let y_bot = price_to_y(ov.ib_low).clamp(plot_top, plot_bottom);
         let box_h = (y_bot - y_top).abs().max(2.0);
@@ -852,27 +938,27 @@ pub fn paint_session_boxes(
         // Filled region
         window.paint_quad(fill(
             Bounds::new(point(px(x1), px(box_y)), size(px(x2 - x1), px(box_h))),
-            style.box_fill,
+            ov_style.box_fill,
         ));
         // Subtle top/bottom/side edges
         window.paint_quad(fill(
             Bounds::new(point(px(x1), px(box_y)), size(px(x2 - x1), px(1.0))),
-            style.box_border,
+            ov_style.box_border,
         ));
         window.paint_quad(fill(
             Bounds::new(
                 point(px(x1), px(box_y + box_h - 1.0)),
                 size(px(x2 - x1), px(1.0)),
             ),
-            style.box_border,
+            ov_style.box_border,
         ));
         window.paint_quad(fill(
             Bounds::new(point(px(x1), px(box_y)), size(px(1.0), px(box_h))),
-            style.box_border,
+            ov_style.box_border,
         ));
         window.paint_quad(fill(
             Bounds::new(point(px(x2 - 1.0), px(box_y)), size(px(1.0), px(box_h))),
-            style.box_border,
+            ov_style.box_border,
         ));
     }
 }
@@ -907,6 +993,7 @@ pub fn paint_overlay_lines_and_markers(
             continue;
         }
         latest_visible = Some(ov);
+        let ov_style = style_for_overlay(style, ov.study_label);
 
         let vis_start = ov.ib_start_idx.saturating_sub(visible_range.start);
         let vis_end = ov
@@ -926,7 +1013,7 @@ pub fn paint_overlay_lines_and_markers(
                 if y >= plot_top && y <= plot_bottom {
                     window.paint_quad(fill(
                         Bounds::new(point(px(x1), px(y - 0.5)), size(px(x2 - x1), px(1.5))),
-                        style.accent,
+                        ov_style.accent,
                     ));
                 }
             }
@@ -972,6 +1059,7 @@ pub fn paint_overlay_lines_and_markers(
     // Subtle right-axis price tags for the active (latest visible) overlay
     if toggles.ib_levels {
         if let Some(ov) = latest_visible {
+            let ov_style = style_for_overlay(style, ov.study_label);
             for (tag, price) in [("H", ov.ib_high), ("L", ov.ib_low)] {
                 let y = price_to_y(price);
                 if y < plot_top || y > plot_bottom {
@@ -982,20 +1070,20 @@ pub fn paint_overlay_lines_and_markers(
                         point(px(plot_right + 1.0), px(y - 7.0)),
                         size(px(price_axis_width - 2.0), px(14.0)),
                     ),
-                    style.badge_bg,
+                    ov_style.badge_bg,
                 ));
                 window.paint_quad(fill(
                     Bounds::new(
                         point(px(plot_right + 1.0), px(y - 7.0)),
                         size(px(2.0), px(14.0)),
                     ),
-                    style.accent,
+                    ov_style.accent,
                 ));
                 let text = SharedString::from(format!("{tag} {}", format_price_fn(price)));
                 let run = TextRun {
                     len: text.len(),
                     font: font("sans-serif"),
-                    color: style.accent.into(),
+                    color: ov_style.accent.into(),
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -1048,6 +1136,7 @@ pub fn paint_selected_overlay_levels(
         if x2 <= x1 {
             continue;
         }
+        let ov_style = style_for_overlay(style, ov.study_label);
         let prices = selected_overlay_prices(ov, levels);
         for (index, price) in prices.into_iter().enumerate() {
             let y = price_to_y(price);
@@ -1064,7 +1153,7 @@ pub fn paint_selected_overlay_levels(
                     1.0,
                     if extension { 6.0 } else { 3.0 },
                     4.0,
-                    with_alpha(style.ext_color, if extension { 0.60 } else { 0.35 }),
+                    with_alpha(ov_style.ext_color, if extension { 0.60 } else { 0.35 }),
                 );
             }
         }
@@ -1077,6 +1166,113 @@ pub fn paint_selected_overlay_levels(
 mod tests {
     use super::*;
     use bajang_core::studies::{august_london_study, august_new_york_study, june_study};
+
+    #[::core::prelude::v1::test]
+    fn new_york_close_is_dst_aware() {
+        let summer = days_from_civil(2026, 7, 15);
+        let winter = days_from_civil(2026, 1, 15);
+        assert_eq!(new_york_close_utc(summer), summer * 86_400 + 21 * 3_600);
+        assert_eq!(new_york_close_utc(winter), winter * 86_400 + 22 * 3_600);
+    }
+
+    #[::core::prelude::v1::test]
+    fn timestamp_maps_source_bar_into_containing_resampled_bar() {
+        let displayed = vec![
+            make_bar(0, 1., 1., 1., 1.),
+            make_bar(900, 1., 1., 1., 1.),
+            make_bar(1_800, 1., 1., 1., 1.),
+        ];
+        assert_eq!(timestamp_bar_index(1_200, &displayed), Some(1));
+        assert_eq!(timestamp_bar_index(1_800, &displayed), Some(2));
+    }
+
+    #[::core::prelude::v1::test]
+    fn overlay_mapping_keeps_exclusive_ib_end_and_maps_break_bucket() {
+        let day_start = 1_785_715_200;
+        let session_start = day_start + 7 * 3_600;
+        let source: Vec<Bar> = (0..36)
+            .map(|i| make_bar(session_start + i * 300, 1., 2., 0., 1.))
+            .collect();
+        let m15: Vec<Bar> = (0..12)
+            .map(|i| make_bar(session_start + i * 900, 1., 2., 0., 1.))
+            .collect();
+        let h1: Vec<Bar> = (0..3)
+            .map(|i| make_bar(session_start + i * 3_600, 1., 2., 0., 1.))
+            .collect();
+        let base_overlay = || IbOverlay {
+            date: "2026-08-03".into(),
+            study_label: "London",
+            is_fixture: false,
+            ib_start_idx: 0,
+            ib_end_idx: 12,
+            session_end_idx: 36,
+            session_end_ts: session_start + 3_600,
+            ib_high: 2.,
+            ib_low: 0.,
+            half_ext_up: 3.,
+            half_ext_down: -1.,
+            outcome: Outcome::SingleUp,
+            reached_half_ib_ext: true,
+            first_break_up_idx: Some(12),
+            first_break_down_idx: None,
+        };
+
+        let mut m15_overlay = vec![base_overlay()];
+        map_overlay_indices(&mut m15_overlay, &source, &m15);
+        assert_eq!(m15_overlay[0].ib_start_idx, 0);
+        assert_eq!(m15_overlay[0].ib_end_idx, 4);
+        assert_eq!(m15_overlay[0].first_break_up_idx, Some(4));
+
+        let mut h1_overlay = vec![base_overlay()];
+        map_overlay_indices(&mut h1_overlay, &source, &h1);
+        assert_eq!(h1_overlay[0].ib_start_idx, 0);
+        assert_eq!(h1_overlay[0].ib_end_idx, 1);
+        assert_eq!(h1_overlay[0].first_break_up_idx, Some(1));
+    }
+
+    #[::core::prelude::v1::test]
+    fn london_and_new_york_overlays_can_coexist_and_end_at_ny_close() {
+        let day = days_from_civil(2026, 8, 3);
+        let mut bars = Vec::new();
+        let start = day * 86_400 + 7 * 3_600;
+        let end = day * 86_400 + 21 * 3_600;
+        for ts in (start..=end).step_by(300) {
+            bars.push(make_bar(ts, 100., 110., 90., 100.));
+        }
+        let london = compute_overlays(&august_london_study(), Timeframe::M5, &bars, false, 12);
+        let ny = compute_overlays(&august_new_york_study(), Timeframe::M5, &bars, false, 12);
+        assert_eq!(london.overlays.len(), 1);
+        assert_eq!(ny.overlays.len(), 1);
+        assert_eq!(london.overlays[0].study_label, "London");
+        assert_eq!(ny.overlays[0].study_label, "New York");
+        assert_ne!(
+            style_for_overlay(&study_style(&august_london_study()), "London").accent,
+            style_for_overlay(&study_style(&august_new_york_study()), "New York").accent
+        );
+        assert_eq!(london.overlays[0].session_end_ts, end);
+        assert!(london.overlays[0].session_end_idx < bars.len());
+
+        let missing_ny = compute_overlays(
+            &august_new_york_study(),
+            Timeframe::M5,
+            &bars[..60],
+            false,
+            12,
+        );
+        assert!(missing_ny.overlays.is_empty());
+        assert_eq!(
+            compute_overlays(
+                &august_london_study(),
+                Timeframe::M5,
+                &bars[..60],
+                false,
+                12
+            )
+            .overlays
+            .len(),
+            1
+        );
+    }
 
     #[::core::prelude::v1::test]
     fn overlay_level_defaults_and_draft_apply_semantics() {
@@ -1138,6 +1334,7 @@ mod tests {
             ib_start_idx: 0,
             ib_end_idx: 1,
             session_end_idx: 2,
+            session_end_ts: 0,
             ib_high: 110.0,
             ib_low: 100.0,
             half_ext_up: 115.0,
@@ -1449,11 +1646,11 @@ mod tests {
         assert_eq!(ex_comp.overlays.len(), 1);
         assert_eq!(ex_comp.overlays[0].outcome, Outcome::NoBreak);
 
-        // Non-5m timeframe
+        // Higher timeframe study overlays are hidden.
         let full = build_session_bars(0, 7, 0, 100.0, 90.0, &[(105.0, 95.0)]);
-        let h1 = compute_overlays(&london, Timeframe::H1, &full, false, DEFAULT_IB_BARS);
-        assert!(h1.overlays.is_empty());
-        assert_eq!(h1.status_chip.as_deref(), Some("IB12 overlays use 5m bars"));
+        let h4 = compute_overlays(&london, Timeframe::H4, &full, false, DEFAULT_IB_BARS);
+        assert!(h4.overlays.is_empty());
+        assert_eq!(h4.status_chip.as_deref(), Some("IB12 overlays use 5m bars"));
 
         // June (Illustrative) always produces labeled illustrative overlay
         let june_comp = compute_overlays(&june, Timeframe::M5, &full, false, DEFAULT_IB_BARS);

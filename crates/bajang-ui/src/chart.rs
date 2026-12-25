@@ -28,7 +28,7 @@ use crate::extra_studies::{
 };
 use crate::indicator_ui::{IndicatorInstance, IndicatorListState, IndicatorType, MaKind};
 use crate::overlays::{
-    compute_overlays, format_header_badge, paint_overlay_lines_and_markers,
+    compute_overlays, format_header_badge, map_overlay_indices, paint_overlay_lines_and_markers,
     paint_selected_overlay_levels, paint_session_boxes, study_style, visible_overlay_levels,
     with_alpha, OverlayComputation, OverlayToggles, StudyOverlayStyle, DEFAULT_IB_BARS,
 };
@@ -89,6 +89,11 @@ pub const TIMEFRAME_PRESETS: &[(&str, Timeframe)] = &[
 ];
 
 pub fn sessions_allowed_for_tf(tf: Timeframe) -> bool {
+    matches!(tf, Timeframe::M5 | Timeframe::M15 | Timeframe::H1)
+}
+
+/// Intraday IB studies are visible through 1h and hidden on 4h/1d.
+pub fn studies_allowed_for_tf(tf: Timeframe) -> bool {
     matches!(tf, Timeframe::M5 | Timeframe::M15 | Timeframe::H1)
 }
 
@@ -956,6 +961,7 @@ fn drawing_action_icon(which: u8, color: Rgba) -> impl IntoElement {
 pub fn render_chart_panel<V: 'static>(
     state: &ChartState,
     active_study: &Study,
+    enabled_studies: &[&Study],
     active_extra: Option<ExtraStudy>,
     symbol_dropdown_open: bool,
     cx: &mut Context<V>,
@@ -991,17 +997,53 @@ pub fn render_chart_panel<V: 'static>(
     let is_offline = state.source == DataSource::OfflineFixture;
     // Extra studies (Slice 8b) draw only their own overlays; session studies
     // keep the IB machinery.
-    let overlay_comp = match active_extra {
+    let mut overlay_comp = match active_extra {
         Some(_) => OverlayComputation {
             overlays: Vec::new(),
             status_chip: None,
             is_illustrative: false,
         },
-        None => compute_overlays(active_study, tf, &state.bars, is_offline, state.ib_bars),
+        None => {
+            let raw_m5 = state.raw_m5.as_deref().filter(|bars| !bars.is_empty());
+            let source = if studies_allowed_for_tf(tf) {
+                raw_m5.unwrap_or(&state.bars)
+            } else {
+                &state.bars
+            };
+            let studies: Vec<&Study> = if enabled_studies.is_empty() {
+                Vec::new()
+            } else {
+                enabled_studies.to_vec()
+            };
+            let mut combined = OverlayComputation {
+                overlays: Vec::new(),
+                status_chip: None,
+                is_illustrative: false,
+            };
+            for study in studies {
+                let mut part = compute_overlays(study, tf, source, is_offline, state.ib_bars);
+                if raw_m5.is_some() && studies_allowed_for_tf(tf) {
+                    map_overlay_indices(&mut part.overlays, source, &state.bars);
+                }
+                combined.overlays.extend(part.overlays);
+                combined.status_chip = combined.status_chip.or(part.status_chip);
+            }
+            combined.overlays.sort_by(|a, b| {
+                (a.ib_start_idx, a.session_end_idx, a.study_label).cmp(&(
+                    b.ib_start_idx,
+                    b.session_end_idx,
+                    b.study_label,
+                ))
+            });
+            combined
+        }
     };
+    if !studies_allowed_for_tf(tf) {
+        overlay_comp.overlays.clear();
+    }
     let extra_data: Option<ExtraStudyData> =
         active_extra.map(|_| ExtraStudyData::compute_with_ib_bars(&state.bars, state.ib_bars));
-    let (overlay_style, study_badge_text) = match active_extra {
+    let (overlay_style, mut study_badge_text) = match active_extra {
         Some(es) => {
             let accent = es.accent();
             (
@@ -1096,6 +1138,9 @@ pub fn render_chart_panel<V: 'static>(
             format_header_badge(active_study, &overlay_comp, state.ib_bars, format_price),
         ),
     };
+    if active_extra.is_none() && enabled_studies.len() > 1 {
+        study_badge_text.push_str(" · LDN + NY");
+    }
     let overlay_status_chip = overlay_comp.status_chip.clone();
     let ib_color_badge = overlay_comp.latest().and_then(|ov| {
         let first = state.bars.get(ov.ib_start_idx)?;
@@ -3904,6 +3949,15 @@ mod tests {
         assert!(weekly_demarkers_allowed_for_tf(Timeframe::H1));
         assert!(weekly_demarkers_allowed_for_tf(Timeframe::H4));
         assert!(!weekly_demarkers_allowed_for_tf(Timeframe::D1));
+    }
+
+    #[::core::prelude::v1::test]
+    fn studies_timeframe_rules_cover_all_timeframes() {
+        assert!(studies_allowed_for_tf(Timeframe::M5));
+        assert!(studies_allowed_for_tf(Timeframe::M15));
+        assert!(studies_allowed_for_tf(Timeframe::H1));
+        assert!(!studies_allowed_for_tf(Timeframe::H4));
+        assert!(!studies_allowed_for_tf(Timeframe::D1));
     }
 
     #[::core::prelude::v1::test]
