@@ -1350,7 +1350,7 @@ pub fn render_chart_panel<V: 'static>(
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
-                                .cursor_pointer()
+                                .when(sessions_allowed_for_tf(tf), |el| el.cursor_pointer())
                                 .text_xs()
                                 .text_color(if sessions_allowed_for_tf(tf) {
                                     TEXT
@@ -1382,7 +1382,9 @@ pub fn render_chart_panel<V: 'static>(
                                 .px_2()
                                 .py_1()
                                 .rounded_sm()
-                                .cursor_pointer()
+                                .when(weekly_demarkers_allowed_for_tf(tf), |el| {
+                                    el.cursor_pointer()
+                                })
                                 .text_xs()
                                 .text_color(if weekly_demarkers_allowed_for_tf(tf) {
                                     TEXT
@@ -3850,7 +3852,7 @@ mod tests {
         assert!(fixture.iter().all(|b| b.high >= b.low));
     }
 
-    #[::core::prelude::v1::test]
+    #[test]
     fn demarker_timeframe_rules_cover_all_timeframes() {
         assert!(sessions_allowed_for_tf(Timeframe::M5));
         assert!(sessions_allowed_for_tf(Timeframe::M15));
@@ -3864,7 +3866,7 @@ mod tests {
         assert!(!weekly_demarkers_allowed_for_tf(Timeframe::D1));
     }
 
-    #[::core::prelude::v1::test]
+    #[test]
     fn weekly_demarker_indices_find_week_changes() {
         assert!(weekly_demarker_indices(&[]).is_empty());
         assert!(weekly_demarker_indices(&[sample_bar(0, 1., 1., 1., 1., 0.)]).is_empty());

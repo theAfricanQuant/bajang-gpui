@@ -1539,6 +1539,7 @@ impl BajangApp {
                     this.ib_dropdown_open = false;
                     this.symbol_dropdown_open = false;
                     this.chart.indicators_open = false;
+                    this.chart.demarkers_open = false;
                     this.status = None;
                     cx.notify();
                 },
