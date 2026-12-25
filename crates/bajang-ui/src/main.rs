@@ -10,7 +10,7 @@ mod stats_view;
 mod theme;
 
 use bajang_core::extra_stats::{compute_gap_fill_stats, compute_opening_candle_stats};
-use bajang_core::ib_stats::{compute_ib_stats, IbSession, Weekday};
+use bajang_core::ib_stats::{compute_ib_by_color, compute_ib_stats, IbSession, Weekday};
 use bajang_core::storage::{
     merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
 };
@@ -18,7 +18,7 @@ use bajang_core::studies::{august_london_study, august_new_york_study, june_stud
 use bajang_core::validation::{
     compute_journal_stats, format_r, validate_practice_draft, JournalStats,
 };
-use bajang_data::fortress::{StatsWindow, FORTRESS_ASSETS};
+use bajang_data::fortress::{load_fortress_bars, StatsWindow, FORTRESS_ASSETS};
 use bajang_data::Timeframe;
 use chart::{
     fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState,
@@ -185,6 +185,7 @@ struct BajangApp {
     drawing_drag: Option<(usize, drawings::DragHandle, drawings::DrawingPoint)>,
     focus_handle: FocusHandle,
     stats_state: stats_view::StatsState,
+    scanner_loading: Vec<(usize, StatsWindow)>,
     logo: Arc<Image>,
 }
 
@@ -288,6 +289,7 @@ impl BajangApp {
             drawing_drag: None,
             focus_handle: cx.focus_handle(),
             stats_state,
+            scanner_loading: Vec::new(),
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 BAJANG_LOGO_PNG.to_vec(),
@@ -329,6 +331,46 @@ impl BajangApp {
                     .or_else(|| app.defs.iter().find_map(|d| d.study.as_ref()))
                     .expect("at least one session study is always defined");
                 app.chart.apply_fetch_outcome(gen, outcome, study);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn scan_market(&mut self, asset_idx: usize, window: StatsWindow, cx: &mut Context<Self>) {
+        if asset_idx >= FORTRESS_ASSETS.len()
+            || self.stats_state.has_cached_result(asset_idx, window)
+            || self.scanner_loading.contains(&(asset_idx, window))
+        {
+            return;
+        }
+        self.scanner_loading.push((asset_idx, window));
+        let symbol = FORTRESS_ASSETS[asset_idx].symbol;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    load_fortress_bars(symbol, window, None)
+                        .map(|bars| {
+                            bars.into_iter()
+                                .map(|b| bajang_core::indicators::OhlcvBar {
+                                    timestamp: b.timestamp,
+                                    open: b.open,
+                                    high: b.high,
+                                    low: b.low,
+                                    close: b.close,
+                                    volume: b.volume,
+                                })
+                                .collect()
+                        })
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.stats_state.cache_result(asset_idx, window, result);
+                app.scanner_loading
+                    .retain(|entry| *entry != (asset_idx, window));
                 cx.notify();
             });
         })
@@ -878,93 +920,288 @@ impl BajangApp {
     }
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> Div {
-        let assets = FORTRESS_ASSETS;
-        let cards = assets.iter().enumerate().fold(
-            div().flex().flex_wrap().gap_3(),
-            |grid, (idx, asset)| {
-                let select = cx.listener(
-                    move |this: &mut Self,
-                          _: &ClickEvent,
-                          _: &mut Window,
-                          cx: &mut Context<Self>| {
-                        if nav_rail::safe_asset(idx).is_none() {
-                            return;
-                        }
-                        this.stats_state.asset_idx = idx;
-                        this.chart.symbol_index = idx;
-                        this.ib_dropdown_open = false;
-                        this.chart.indicators_open = false;
-                        this.chart.raw_m5 = None;
-                        this.chart.viewport.reset();
-                        this.stats_state.ensure_loaded();
-                        this.center_view = AppView::Stats;
-                        this.trigger_chart_fetch(false, cx);
-                        cx.notify();
-                    },
-                );
-                let chart_select = cx.listener(
-                    move |this: &mut Self,
-                          _: &ClickEvent,
-                          _: &mut Window,
-                          cx: &mut Context<Self>| {
-                        cx.stop_propagation();
-                        if nav_rail::safe_asset(idx).is_none() {
-                            return;
-                        }
-                        this.chart.symbol_index = idx;
-                        this.ib_dropdown_open = false;
-                        this.chart.indicators_open = false;
-                        this.chart.raw_m5 = None;
-                        this.stats_state.asset_idx = idx;
-                        this.chart.viewport.reset();
-                        this.center_view = AppView::Chart;
-                        this.trigger_chart_fetch(false, cx);
-                        cx.notify();
-                    },
-                );
-                grid.child(
+        let session = self.stats_state.session;
+        let window = self.stats_state.window;
+        let sessions = [IbSession::Asian, IbSession::London, IbSession::NewYork]
+            .into_iter()
+            .fold(div().flex().flex_row().gap_1(), |row, choice| {
+                let selected = session == choice;
+                let listener = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.stats_state.session = choice;
+                    cx.notify();
+                });
+                row.child(
                     div()
-                        .id(format!("home-market-{}", asset.symbol))
-                        .w(px(160.))
-                        .p_3()
-                        .rounded_lg()
+                        .id(format!("scanner-session-{}", choice.label()))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .whitespace_nowrap()
                         .cursor_pointer()
-                        .bg(CARD)
-                        .border_1()
-                        .border_color(BORDER)
-                        .tooltip(move |_window, cx| {
-                            cx.new(|_| SimpleTooltip("Open Fortress IB stats")).into()
-                        })
+                        .text_xs()
+                        .bg(if selected { ACCENT } else { ROW_ALT })
+                        .text_color(if selected { ACCENT_DARK } else { TEXT })
+                        .child(choice.label())
+                        .on_click(listener),
+                )
+            });
+        let windows = [
+            ("6m", StatsWindow::SixMonths),
+            ("1y", StatsWindow::OneYear),
+            ("3y", StatsWindow::ThreeYears),
+        ]
+        .into_iter()
+        .fold(div().flex().flex_row().gap_1(), |row, (label, choice)| {
+            let selected = window == choice;
+            let listener = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.stats_state.window = choice;
+                cx.notify();
+            });
+            row.child(
+                div()
+                    .id(format!("scanner-window-{label}"))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(if selected { ACCENT } else { ROW_ALT })
+                    .text_color(if selected { ACCENT_DARK } else { TEXT })
+                    .child(label)
+                    .on_click(listener),
+            )
+        });
+        let scan_all = cx.listener(|this, _: &ClickEvent, _, cx| {
+            let window = this.stats_state.window;
+            for idx in 0..FORTRESS_ASSETS.len() {
+                this.scan_market(idx, window, cx);
+            }
+        });
+        let header = [
+            ("Market", 138.),
+            ("Sample", 58.),
+            ("Avg IB", 78.),
+            ("Most Likely Outcome", 142.),
+            ("Double Break", 88.),
+            ("Bullish / Bearish IB", 136.),
+            ("Actions", 116.),
+        ]
+        .into_iter()
+        .fold(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .px_3()
+                .py_2()
+                .bg(ROW_ALT)
+                .rounded_md(),
+            |row, (label, width)| {
+                row.child(
+                    div()
+                        .w(px(width))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(MUTED)
+                        .child(label),
+                )
+            },
+        );
+        let rows = FORTRESS_ASSETS.iter().enumerate().fold(
+            div().flex().flex_col().gap_1(),
+            |list, (idx, asset)| {
+                let cell_data = self.stats_state.cached_bars(idx, window).map(|bars| {
+                    if bars.is_empty() {
+                        None
+                    } else {
+                        let report = compute_ib_stats(bars, session, self.chart.ib_bars, None);
+                        let color = compute_ib_by_color(&report);
+                        Some((report, color))
+                    }
+                });
+                let loading = self.scanner_loading.contains(&(idx, window));
+                let mut row = div()
+                    .id(format!("scanner-row-{}", asset.symbol))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .px_3()
+                    .py_2()
+                    .rounded_md()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER);
+                row = row.child(
+                    div()
+                        .w(px(138.))
+                        .flex_shrink_0()
                         .child(
                             div()
-                                .text_sm()
+                                .text_xs()
                                 .font_weight(FontWeight::BOLD)
+                                .text_color(TEXT)
                                 .child(asset.symbol),
                         )
-                        .child(div().mt_1().text_xs().text_color(MUTED).child(asset.label))
-                        .child(
-                            div()
-                                .mt_3()
-                                .text_xs()
-                                .text_color(ACCENT)
-                                .child("Open stats →"),
+                        .child(div().text_xs().text_color(MUTED).child(asset.label)),
+                );
+                let (sample, avg, outcome, double, split) = match cell_data {
+                    Some(Some((report, color))) => {
+                        let likely = scanner_likely_outcome(&report);
+                        let likely_color = match likely {
+                            "Single Up" => UP_FG,
+                            "Single Down" => DOWN_FG,
+                            "Double Break" => WARN_FG,
+                            _ => NEUTRAL_FG,
+                        };
+                        (
+                            format!("{} days", report.total_days),
+                            format_scanner_range(report.avg_ib_range),
+                            (likely.to_string(), likely_color),
+                            stats_view::pct_str(report.double_break, report.total_days),
+                            format!("{} / {}", color.green.total, color.red.total),
                         )
-                        .child(
-                            div()
-                                .id(format!("home-chart-{}", asset.symbol))
-                                .mt_2()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .bg(ROW_ALT)
-                                .text_xs()
-                                .text_color(TEXT)
-                                .child("Chart")
-                                .on_click(chart_select),
-                        )
-                        .on_click(select),
-                )
+                    }
+                    Some(None) => (
+                        "0".into(),
+                        "—".into(),
+                        ("No data".into(), MUTED),
+                        "—".into(),
+                        "—".into(),
+                    ),
+                    None if loading => (
+                        "Loading".into(),
+                        "—".into(),
+                        ("—".into(), MUTED),
+                        "—".into(),
+                        "—".into(),
+                    ),
+                    None if self.stats_state.has_cached_result(idx, window) => (
+                        "—".into(),
+                        "—".into(),
+                        ("No data".into(), MUTED),
+                        "—".into(),
+                        "—".into(),
+                    ),
+                    None => (
+                        "—".into(),
+                        "—".into(),
+                        ("Load".into(), MUTED),
+                        "—".into(),
+                        "—".into(),
+                    ),
+                };
+                row = row.child(
+                    div()
+                        .w(px(72.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(TEXT)
+                        .child(sample),
+                );
+                row = row.child(
+                    div()
+                        .w(px(78.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(TEXT)
+                        .child(avg),
+                );
+                row = row.child(
+                    div().w(px(142.)).flex_shrink_0().child(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .bg(ROW_ALT)
+                            .text_color(outcome.1)
+                            .child(outcome.0),
+                    ),
+                );
+                row = row.child(
+                    div()
+                        .w(px(88.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(TEXT)
+                        .child(double),
+                );
+                row = row.child(
+                    div()
+                        .w(px(136.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(TEXT)
+                        .child(split),
+                );
+                let chart_listener = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if nav_rail::safe_asset(idx).is_none() {
+                        return;
+                    }
+                    this.chart.symbol_index = idx;
+                    this.stats_state.asset_idx = idx;
+                    this.stats_state.window = window;
+                    this.chart.raw_m5 = None;
+                    this.chart.viewport.reset();
+                    this.center_view = AppView::Chart;
+                    this.trigger_chart_fetch(false, cx);
+                    cx.notify();
+                });
+                let stats_listener = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if nav_rail::safe_asset(idx).is_none() {
+                        return;
+                    }
+                    this.chart.symbol_index = idx;
+                    this.stats_state.asset_idx = idx;
+                    this.stats_state.window = window;
+                    this.chart.raw_m5 = None;
+                    this.chart.viewport.reset();
+                    this.center_view = AppView::Stats;
+                    if !this.stats_state.has_cached_result(idx, window) {
+                        this.stats_state.ensure_loaded();
+                    }
+                    this.trigger_chart_fetch(false, cx);
+                    cx.notify();
+                });
+                let actions = div()
+                    .w(px(116.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(format!("scanner-chart-{}", asset.symbol))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(ROW_ALT)
+                            .text_xs()
+                            .text_color(TEXT)
+                            .child("Chart")
+                            .on_click(chart_listener),
+                    )
+                    .child(
+                        div()
+                            .id(format!("scanner-stats-{}", asset.symbol))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(ROW_ALT)
+                            .text_xs()
+                            .text_color(TEXT)
+                            .child("Stats")
+                            .on_click(stats_listener),
+                    );
+                row = row.child(actions);
+                list.child(row)
             },
         );
         let heading = div()
@@ -975,35 +1212,38 @@ impl BajangApp {
                 "{} Fortress markets · local Parquet · rule: by close",
                 nav_rail::market_count()
             )));
-        let session = div()
+        let scan_button = div()
+            .id("scanner-scan-all")
             .px_3()
             .py_2()
-            .rounded_full()
-            .bg(ROW_ALT)
-            .border_1()
-            .border_color(BORDER)
-            .text_sm()
-            .child(format!(
-                "{} IB{} ({}m)",
-                self.stats_state.session.label(),
-                self.chart.ib_bars,
-                self.chart.ib_bars * 5
-            ));
+            .rounded_md()
+            .cursor_pointer()
+            .bg(ACCENT)
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(ACCENT_DARK)
+            .child("Scan all")
+            .on_click(scan_all);
         div()
             .flex_1()
             .flex()
             .flex_col()
             .gap_4()
             .overflow_hidden()
+            .child(heading)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .child(heading)
-                    .child(session),
+                    .gap_3()
+                    .child(div().text_xs().text_color(MUTED).child("Session"))
+                    .child(sessions)
+                    .child(div().ml_2().text_xs().text_color(MUTED).child("Window"))
+                    .child(windows)
+                    .child(scan_button),
             )
-            .child(cards)
+            .child(header)
+            .child(rows)
     }
 
     fn render_nav_rail(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1142,6 +1382,7 @@ impl BajangApp {
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
+                    .whitespace_nowrap()
                     .text_xs()
                     .bg(if selected { ACCENT } else { ROW_ALT })
                     .text_color(if selected { ACCENT_DARK } else { TEXT })
@@ -2217,6 +2458,74 @@ impl Render for BajangApp {
                         el.child(self.render_journal_drawer(cx))
                     }),
             )
+    }
+}
+
+fn scanner_likely_outcome(report: &bajang_core::ib_stats::IbStatsReport) -> &'static str {
+    if report.total_days == 0 {
+        return "No data";
+    }
+    let outcomes = [
+        ("Single Up", report.single_up),
+        ("Single Down", report.single_down),
+        ("Double Break", report.double_break),
+        ("No Break", report.no_break),
+    ];
+    outcomes
+        .into_iter()
+        .max_by_key(|(_, count)| *count)
+        .map(|(label, _)| label)
+        .unwrap_or("No data")
+}
+
+fn format_scanner_range(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:.2}")
+    } else {
+        "—".into()
+    }
+}
+
+#[cfg(test)]
+mod scanner_tests {
+    use super::{format_scanner_range, scanner_likely_outcome};
+    use bajang_core::ib_stats::IbStatsReport;
+
+    fn report(
+        total_days: usize,
+        single_up: usize,
+        single_down: usize,
+        double_break: usize,
+        no_break: usize,
+    ) -> IbStatsReport {
+        IbStatsReport {
+            total_days,
+            single_up,
+            single_down,
+            double_break,
+            no_break,
+            ext_05x_hits: 0,
+            ext_10x_hits: 0,
+            ext_15x_hits: 0,
+            ext_20x_hits: 0,
+            avg_ib_range: 1.25,
+            days: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn scanner_outcome_handles_empty_and_finds_mode() {
+        assert_eq!(scanner_likely_outcome(&report(0, 0, 0, 0, 0)), "No data");
+        assert_eq!(
+            scanner_likely_outcome(&report(10, 2, 1, 5, 2)),
+            "Double Break"
+        );
+    }
+
+    #[test]
+    fn scanner_range_formats_finite_values_and_guards_invalid_values() {
+        assert_eq!(format_scanner_range(1.256), "1.26");
+        assert_eq!(format_scanner_range(f64::NAN), "—");
     }
 }
 
