@@ -9,7 +9,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use bajang_core::gap_fill::StudyStatus;
-use bajang_core::indicators::{atr, bollinger, ema, macd, rsi, sma, vwap, MacdVariant};
+use bajang_core::indicators::{
+    atr, bollinger, ema, macd, rsi, sma, vwap, BollingerBands, MacdResult, MacdVariant,
+};
 use bajang_core::patterns::CandleDirection;
 use bajang_core::power_hour::PowerHourOutcome;
 use bajang_core::studies::{Outcome, Study};
@@ -978,6 +980,48 @@ pub fn render_chart_panel<V: 'static>(
     let show_sessions_for_canvas = state.show_session_demarcators;
     let ohlcv = to_ohlcv_bars(&state.bars);
     let closes: Vec<f64> = state.bars.iter().map(|b| b.close).collect();
+    let indicator_bands: Vec<(u64, BollingerBands)> = state
+        .indicators
+        .items
+        .iter()
+        .filter_map(|inst| match inst.kind {
+            IndicatorType::Bollinger {
+                period,
+                std_mult_tenths,
+            } => Some((
+                inst.id,
+                bollinger(
+                    &closes,
+                    period.clamp(1, 200),
+                    std_mult_tenths.clamp(5, 50) as f64 / 10.0,
+                ),
+            )),
+            _ => None,
+        })
+        .collect();
+    let indicator_macd: Vec<(u64, MacdResult)> = state
+        .indicators
+        .items
+        .iter()
+        .filter_map(|inst| match inst.kind {
+            IndicatorType::Macd {
+                fast,
+                slow,
+                signal,
+                variant,
+            } => Some((
+                inst.id,
+                macd(
+                    &closes,
+                    fast.clamp(1, 100),
+                    slow.clamp(1, 100),
+                    signal.clamp(1, 100),
+                    variant,
+                ),
+            )),
+            _ => None,
+        })
+        .collect();
     let indicator_series: Vec<(IndicatorInstance, Vec<Option<f64>>)> = state
         .indicators
         .items
@@ -996,24 +1040,16 @@ pub fn render_chart_panel<V: 'static>(
                 IndicatorType::Vwap => vwap(&ohlcv),
                 IndicatorType::Atr { period } => atr(&ohlcv, period.clamp(1, 100)),
                 IndicatorType::Rsi { period } => rsi(&closes, period.clamp(1, 100)),
-                IndicatorType::Bollinger { period, .. } => {
-                    bollinger(&closes, period.clamp(1, 200), 2.0).middle
-                }
-                IndicatorType::Macd {
-                    fast,
-                    slow,
-                    signal,
-                    variant,
-                } => {
-                    macd(
-                        &closes,
-                        fast.clamp(1, 100),
-                        slow.clamp(1, 100),
-                        signal.clamp(1, 100),
-                        variant,
-                    )
-                    .macd
-                }
+                IndicatorType::Bollinger { .. } => indicator_bands
+                    .iter()
+                    .find(|(id, _)| *id == inst.id)
+                    .map(|(_, bands)| bands.middle.clone())
+                    .unwrap_or_default(),
+                IndicatorType::Macd { .. } => indicator_macd
+                    .iter()
+                    .find(|(id, _)| *id == inst.id)
+                    .map(|(_, result)| result.macd.clone())
+                    .unwrap_or_default(),
             };
             (inst, values)
         })
@@ -2729,19 +2765,27 @@ pub fn render_chart_panel<V: 'static>(
                 match inst.kind {
                     IndicatorType::Atr { .. } => {}
                     IndicatorType::Macd { .. } => {}
-                    IndicatorType::Bollinger {
-                        period,
-                        std_mult_tenths,
-                    } => {
-                        let closes: Vec<f64> = visible_bars.iter().map(|b| b.close).collect();
-                        let bands = bollinger(
-                            &closes,
-                            period.clamp(1, 200),
-                            std_mult_tenths.clamp(5, 50) as f64 / 10.0,
-                        );
+                    IndicatorType::Bollinger { .. } => {
+                        let Some((_, bands)) =
+                            indicator_bands.iter().find(|(id, _)| *id == inst.id)
+                        else {
+                            continue;
+                        };
+                        let upper = bands
+                            .upper
+                            .get(visible_range_for_canvas.clone())
+                            .unwrap_or(&[]);
+                        let lower = bands
+                            .lower
+                            .get(visible_range_for_canvas.clone())
+                            .unwrap_or(&[]);
+                        let middle = bands
+                            .middle
+                            .get(visible_range_for_canvas.clone())
+                            .unwrap_or(&[]);
                         paint_series_line(
                             window,
-                            &bands.upper,
+                            upper,
                             plot_left,
                             slot_w,
                             plot_top,
@@ -2752,7 +2796,7 @@ pub fn render_chart_panel<V: 'static>(
                         );
                         paint_series_line(
                             window,
-                            &bands.lower,
+                            lower,
                             plot_left,
                             slot_w,
                             plot_top,
@@ -2763,7 +2807,7 @@ pub fn render_chart_panel<V: 'static>(
                         );
                         paint_series_line(
                             window,
-                            &bands.middle,
+                            middle,
                             plot_left,
                             slot_w,
                             plot_top,
@@ -2905,6 +2949,17 @@ pub fn render_chart_panel<V: 'static>(
                     AXIS_LINE_COLOR,
                 ));
                 let mut label_x = plot_left + 4.0;
+                let mid = (top + bottom) * 0.5;
+                crate::overlays::paint_dashed_hline(
+                    window,
+                    plot_left,
+                    plot_left + plot_width,
+                    mid,
+                    1.0,
+                    4.0,
+                    4.0,
+                    with_alpha(MUTED, 0.65),
+                );
                 for (inst, _) in visible_indicator_series
                     .iter()
                     .filter(|(i, _)| matches!(i.kind, IndicatorType::Macd { .. }))
@@ -2918,36 +2973,33 @@ pub fn render_chart_panel<V: 'static>(
                     else {
                         continue;
                     };
-                    let result = macd(
-                        &visible_bars.iter().map(|b| b.close).collect::<Vec<_>>(),
-                        fast,
-                        slow,
-                        signal,
-                        variant,
-                    );
-                    let maxv = result
+                    let Some((_, result)) = indicator_macd.iter().find(|(id, _)| *id == inst.id)
+                    else {
+                        continue;
+                    };
+                    let macd_line = result
                         .macd
+                        .get(visible_range_for_canvas.clone())
+                        .unwrap_or(&[]);
+                    let signal_line = result
+                        .signal
+                        .get(visible_range_for_canvas.clone())
+                        .unwrap_or(&[]);
+                    let histogram = result
+                        .histogram
+                        .get(visible_range_for_canvas.clone())
+                        .unwrap_or(&[]);
+                    let maxv = macd_line
                         .iter()
-                        .chain(result.signal.iter())
-                        .chain(result.histogram.iter())
+                        .chain(signal_line.iter())
+                        .chain(histogram.iter())
                         .flatten()
                         .filter(|v| v.is_finite())
                         .map(|v| v.abs())
                         .fold(0.0_f64, f64::max)
                         .max(1e-9);
-                    let mid = (top + bottom) * 0.5;
                     let y = |v: f64| mid - (v / maxv) as f32 * (macd_area_h * 0.42);
-                    crate::overlays::paint_dashed_hline(
-                        window,
-                        plot_left,
-                        plot_left + plot_width,
-                        mid,
-                        1.0,
-                        4.0,
-                        4.0,
-                        with_alpha(MUTED, 0.65),
-                    );
-                    for (idx, h) in result.histogram.iter().enumerate() {
+                    for (idx, h) in histogram.iter().enumerate() {
                         if let Some(h) = h.filter(|x| x.is_finite()) {
                             let x = plot_left + (idx as f32 + 0.18) * slot_w;
                             let yy = y(h);
@@ -2963,7 +3015,7 @@ pub fn render_chart_panel<V: 'static>(
                     }
                     paint_series_line(
                         window,
-                        &result.macd,
+                        macd_line,
                         plot_left,
                         slot_w,
                         top,
@@ -2974,7 +3026,7 @@ pub fn render_chart_panel<V: 'static>(
                     );
                     paint_series_line(
                         window,
-                        &result.signal,
+                        signal_line,
                         plot_left,
                         slot_w,
                         top,
@@ -2983,8 +3035,7 @@ pub fn render_chart_panel<V: 'static>(
                         c(0xfbbf24),
                         y,
                     );
-                    let latest = result
-                        .macd
+                    let latest = macd_line
                         .iter()
                         .rev()
                         .find_map(|v| *v)
@@ -3008,6 +3059,7 @@ pub fn render_chart_panel<V: 'static>(
                         strikethrough: None,
                     };
                     let line = window.text_system().shape_line(msg, px(9.5), &[run], None);
+                    let label_width = f32::from(line.width());
                     let _ = line.paint(
                         point(px(label_x), px(top + 1.0)),
                         px(12.0),
@@ -3016,7 +3068,7 @@ pub fn render_chart_panel<V: 'static>(
                         window,
                         cx,
                     );
-                    label_x += 120.0;
+                    label_x += label_width + 12.0;
                 }
             }
 
