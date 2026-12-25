@@ -10,10 +10,13 @@ mod stats_view;
 mod theme;
 
 use bajang_core::extra_stats::{compute_gap_fill_stats, compute_opening_candle_stats};
-use bajang_core::ib_stats::{compute_ib_by_color, compute_ib_stats, IbSession, Weekday};
+use bajang_core::ib_stats::{
+    compute_ib_by_color, compute_ib_stats, compute_ib_stats_with_stretch, IbSession, Weekday,
+};
 use bajang_core::storage::{
     merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
 };
+use bajang_core::stretch::{aggregate_ny_days, compute_stretch_series, StretchSpec};
 use bajang_core::studies::{august_london_study, august_new_york_study, Study};
 use bajang_core::validation::{
     compute_journal_stats, format_r, validate_practice_draft, JournalStats,
@@ -104,6 +107,26 @@ fn study_index_for_session(defs: &[StudyDef], session: IbSession) -> usize {
         .position(|def| def.label == label && def.study.is_some())
         .or_else(|| defs.iter().position(|def| def.study.is_some()))
         .unwrap_or(0)
+}
+
+fn stretch_name(spec: StretchSpec) -> String {
+    match spec {
+        StretchSpec::None => "None".into(),
+        StretchSpec::WilliamsPriorDayRange { multiple } => {
+            format!("Williams Range × {multiple:.2}")
+        }
+        StretchSpec::WilderAtr { period, multiple } => format!("ATR({period}) × {multiple:.2}"),
+        StretchSpec::SheldonKnightThreeDayRange { multiple } => {
+            format!("Sheldon Knight 3D × {multiple:.1}")
+        }
+        StretchSpec::TobyCrabelTenDayOpenExtreme { multiple } => {
+            format!("Crabel 10D × {multiple:.1}")
+        }
+    }
+}
+
+fn study_is_ib(study: stats_view::StatsStudy) -> bool {
+    study == stats_view::StatsStudy::Ib
 }
 
 // ----------------------------------------------------------- persistence ---
@@ -212,6 +235,8 @@ struct BajangApp {
     center_view: AppView,
     studies_open: bool,
     ib_dropdown_open: bool,
+    stretch_dropdown_open: bool,
+    active_stretch: StretchSpec,
     levels_dropdown_open: bool,
     draft_overlay_levels: OverlayLevels,
     symbol_dropdown_open: bool,
@@ -338,6 +363,8 @@ impl BajangApp {
             center_view: AppView::Chart,
             studies_open: true,
             ib_dropdown_open: false,
+            stretch_dropdown_open: false,
+            active_stretch: StretchSpec::None,
             levels_dropdown_open: false,
             draft_overlay_levels: OverlayLevels::default(),
             symbol_dropdown_open: false,
@@ -1084,6 +1111,71 @@ impl BajangApp {
                 },
             )
         });
+        let stretch_toggle = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.stretch_dropdown_open = !this.stretch_dropdown_open;
+                cx.notify();
+            },
+        );
+        let stretch_button = div()
+            .id("stretch-dropdown-toggle")
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_xs()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .text_color(TEXT)
+            .child(format!("Stretch ▾ · {}", stretch_name(self.active_stretch)))
+            .on_click(stretch_toggle);
+        let stretch_menu = self.stretch_dropdown_open.then(|| {
+            StretchSpec::default_presets().into_iter().enumerate().fold(
+                div()
+                    .id("stretch-dropdown")
+                    .flex()
+                    .flex_col()
+                    .gap_0()
+                    .p_1()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .rounded_md()
+                    .shadow_lg(),
+                |menu, (idx, spec)| {
+                    let selected = self.active_stretch == spec;
+                    let label = stretch_name(spec);
+                    let listener = cx.listener(
+                        move |this: &mut Self,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Self>| {
+                            this.active_stretch = spec;
+                            this.stretch_dropdown_open = false;
+                            cx.notify();
+                        },
+                    );
+                    menu.child(
+                        div()
+                            .id(format!("stretch-option-{idx}"))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                            .when(!selected, |el| {
+                                el.text_color(TEXT).hover(|el| el.bg(ROW_ALT))
+                            })
+                            .child(label)
+                            .on_click(listener),
+                    )
+                },
+            )
+        });
         div()
             .w(px(210.))
             .flex()
@@ -1131,6 +1223,12 @@ impl BajangApp {
                             .child("Active overlays"),
                     )
                     .child(overlays)
+                    .child(
+                        div()
+                            .relative()
+                            .child(stretch_button)
+                            .when_some(stretch_menu, |el, menu| el.child(deferred(menu))),
+                    )
                     .when_some(levels_button, |el, button| el.child(button))
                     .when_some(levels_menu, |el, menu| el.child(menu)),
             )
@@ -1910,6 +2008,77 @@ impl BajangApp {
                     .on_click(listener),
             )
         });
+        let stretch_stats = (study_is_ib(self.stats_state.study)).then(|| {
+            let button = div()
+                .id("stats-stretch-toggle")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text_xs()
+                .bg(ROW_ALT)
+                .border_1()
+                .border_color(BORDER)
+                .text_color(TEXT)
+                .child(format!("Stretch ▾ · {}", stretch_name(self.active_stretch)))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.stretch_dropdown_open = !this.stretch_dropdown_open;
+                    cx.notify();
+                }));
+            let menu = self.stretch_dropdown_open.then(|| {
+                StretchSpec::default_presets().into_iter().enumerate().fold(
+                    div()
+                        .id("stats-stretch-dropdown")
+                        .absolute()
+                        .top_full()
+                        .left_0()
+                        .mt_1()
+                        .flex()
+                        .flex_col()
+                        .p_1()
+                        .bg(CARD)
+                        .border_1()
+                        .border_color(BORDER)
+                        .rounded_md()
+                        .shadow_lg(),
+                    |menu, (idx, spec)| {
+                        let label = stretch_name(spec);
+                        let selected = self.active_stretch == spec;
+                        let listener = cx.listener(
+                            move |this: &mut Self,
+                                  _: &ClickEvent,
+                                  _: &mut Window,
+                                  cx: &mut Context<Self>| {
+                                this.active_stretch = spec;
+                                this.stretch_dropdown_open = false;
+                                cx.notify();
+                            },
+                        );
+                        menu.child(
+                            div()
+                                .id(format!("stats-stretch-{idx}"))
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                                .when(!selected, |el| {
+                                    el.text_color(TEXT).hover(|el| el.bg(ROW_ALT))
+                                })
+                                .child(label)
+                                .on_click(listener),
+                        )
+                    },
+                )
+            });
+            div()
+                .relative()
+                .child(button)
+                .when_some(menu, |el, menu| el.child(menu))
+        });
         controls = controls
             .child(
                 div()
@@ -1931,7 +2100,18 @@ impl BajangApp {
                     .child(div().text_xs().text_color(MUTED).child("Session"))
                     .child(sessions)
                     .child(div().text_xs().text_color(MUTED).child("IB"))
-                    .child(ib_presets),
+                    .child(ib_presets)
+                    .when_some(stretch_stats, |el, picker| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(div().text_xs().text_color(MUTED).child("Stretch"))
+                                .child(picker),
+                        )
+                    }),
             );
         let session = self.stats_state.session;
         let day_by_day_open = self.stats_state.day_by_day_open;
@@ -1939,12 +2119,50 @@ impl BajangApp {
         let (report, all_report, gap_report, opening_report, power_hour_report) = match study {
             stats_view::StatsStudy::Ib => {
                 let report = self.stats_state.bars().map(|bars| {
-                    compute_ib_stats(bars, session, self.chart.ib_bars, self.stats_state.weekday)
+                    if self.active_stretch == StretchSpec::None {
+                        compute_ib_stats(
+                            bars,
+                            session,
+                            self.chart.ib_bars,
+                            self.stats_state.weekday,
+                        )
+                    } else {
+                        let days = aggregate_ny_days(bars);
+                        let values = compute_stretch_series(&days, self.active_stretch);
+                        let stretches = days
+                            .iter()
+                            .zip(values)
+                            .filter_map(|(day, value)| value.map(|v| (day.day_key, v)))
+                            .collect::<Vec<_>>();
+                        compute_ib_stats_with_stretch(
+                            bars,
+                            session,
+                            self.chart.ib_bars,
+                            self.stats_state.weekday,
+                            &stretches,
+                        )
+                    }
                 });
-                let all_report = self
-                    .stats_state
-                    .bars()
-                    .map(|bars| compute_ib_stats(bars, session, self.chart.ib_bars, None));
+                let all_report = self.stats_state.bars().map(|bars| {
+                    if self.active_stretch == StretchSpec::None {
+                        compute_ib_stats(bars, session, self.chart.ib_bars, None)
+                    } else {
+                        let days = aggregate_ny_days(bars);
+                        let values = compute_stretch_series(&days, self.active_stretch);
+                        let stretches = days
+                            .iter()
+                            .zip(values)
+                            .filter_map(|(day, value)| value.map(|v| (day.day_key, v)))
+                            .collect::<Vec<_>>();
+                        compute_ib_stats_with_stretch(
+                            bars,
+                            session,
+                            self.chart.ib_bars,
+                            None,
+                            &stretches,
+                        )
+                    }
+                });
                 (report, all_report, None, None, None)
             }
             stats_view::StatsStudy::GapFill => (
@@ -1973,12 +2191,21 @@ impl BajangApp {
                 }),
             ),
         };
+        let stats_source = if study_is_ib(study) {
+            format!(
+                "{} · Stretch: {}",
+                self.stats_state.source_label,
+                stretch_name(self.active_stretch)
+            )
+        } else {
+            self.stats_state.source_label.clone()
+        };
         let body = stats_view::render_body(
             report.as_ref(),
             all_report.as_ref(),
             self.chart.ib_bars,
             self.stats_state.error.as_deref(),
-            &self.stats_state.source_label,
+            &stats_source,
             session,
             day_by_day_open,
             study,
@@ -2027,6 +2254,7 @@ impl BajangApp {
             &enabled_studies,
             def.extra,
             self.symbol_dropdown_open,
+            self.active_stretch,
             cx,
             |this, cx| {
                 this.symbol_dropdown_open = !this.symbol_dropdown_open;

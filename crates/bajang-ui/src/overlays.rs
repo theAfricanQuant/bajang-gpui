@@ -5,6 +5,7 @@
 //! candle **close** strictly beyond IB High (`close > ib_high`) or IB Low
 //! (`close < ib_low`). Wick-only pokes never trigger a break or marker.
 
+use bajang_core::stretch::apply_stretch_to_ib;
 use bajang_core::studies::{measure_ib12, Outcome, SessionRow, Study, IB_BARS};
 use bajang_data::{Bar, Timeframe};
 use gpui::*;
@@ -322,6 +323,12 @@ pub struct IbOverlay {
     pub reached_half_ib_ext: bool,
     pub first_break_up_idx: Option<usize>,
     pub first_break_down_idx: Option<usize>,
+}
+
+/// Trigger thresholds for an IB overlay, preserving the plain levels when the
+/// selected stretch is zero.
+pub fn stretch_trigger_levels(ib_high: f64, ib_low: f64, stretch: f64) -> (f64, f64) {
+    apply_stretch_to_ib(ib_high, ib_low, stretch)
 }
 
 /// Full result of computing overlays for the active study against loaded bars.
@@ -1864,5 +1871,11 @@ mod tests {
             short25.status_chip.as_deref(),
             Some("Need 25+ 5m bars for IB25")
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn stretch_trigger_levels_preserve_plain_ib_and_expand_symmetrically() {
+        assert_eq!(stretch_trigger_levels(110.0, 100.0, 0.0), (110.0, 100.0));
+        assert_eq!(stretch_trigger_levels(110.0, 100.0, 2.5), (112.5, 97.5));
     }
 }
