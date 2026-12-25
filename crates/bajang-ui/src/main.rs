@@ -835,47 +835,39 @@ impl BajangApp {
             .when_some(ib_extras, |el, chips| el.child(chips))
     }
 
-    /// Center workspace: view toggle plus either Study Data or Chart Preview.
+    /// Center workspace: active strategy bar plus the selected view.
     fn render_center(&mut self, cx: &mut Context<Self>) -> Div {
-        let toggle = |app: &mut Self,
-                      id: &'static str,
-                      label: &'static str,
-                      view: AppView,
-                      cx: &mut Context<Self>| {
-            let active = app.center_view == view;
-            let listener = cx.listener(
-                move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                    this.center_view = view;
-                    this.ib_dropdown_open = false;
-                    this.chart.indicators_open = false;
-                    this.status = None;
-                    cx.notify();
-                },
-            );
-            div()
-                .id(id)
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .text_sm()
-                .font_weight(FontWeight::SEMIBOLD)
-                .when(active, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
-                .when(!active, |el| el.text_color(MUTED))
-                .child(label)
-                .on_click(listener)
-        };
-        let toggle_bar = div()
+        let strategy_bar = div()
             .flex()
             .flex_row()
-            .gap_2()
-            .p_1()
+            .flex_shrink_0()
+            .whitespace_nowrap()
+            .items_center()
+            .gap_3()
+            .px_1()
+            .py_1()
             .rounded_lg()
             .bg(CARD)
             .border_1()
             .border_color(BORDER)
-            .child(toggle(self, "view-chart", "Chart", AppView::Chart, cx))
-            .child(toggle(self, "view-study-data", "Stats", AppView::Stats, cx));
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(MUTED)
+                    .child("STRATEGIES"),
+            )
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .bg(ACCENT)
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ACCENT_DARK)
+                    .child("Initial Balance (IB)"),
+            );
         let body = match self.center_view {
             AppView::Home => self.render_home(cx),
             AppView::Chart => self.render_chart(cx),
@@ -888,7 +880,9 @@ impl BajangApp {
             .gap_3()
             .p_4()
             .overflow_hidden()
-            .when(self.center_view != AppView::Home, |el| el.child(toggle_bar))
+            .when(self.center_view != AppView::Home, |el| {
+                el.child(strategy_bar)
+            })
             .child(body)
     }
 
@@ -1049,45 +1043,69 @@ impl BajangApp {
                 },
             );
             let icon_color = if active { c(0xffffff) } else { MUTED };
-            let icon =
-                match view {
-                    AppView::Home => div()
-                        .text_size(px(22.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child("⌂")
-                        .into_any_element(),
-                    AppView::Chart => div()
-                        .h(px(20.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap_1()
-                        .children([(2., 7., 3.), (3., 9., 2.), (2., 6., 4.)].into_iter().map(
-                            |(top, body, bottom)| {
-                                div()
-                                    .w(px(6.))
-                                    .h(px(20.))
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(div().w(px(1.)).h(px(top)).bg(icon_color))
-                                    .child(div().w(px(6.)).h(px(body)).rounded_sm().bg(icon_color))
-                                    .child(div().w(px(1.)).h(px(bottom)).bg(icon_color))
-                            },
-                        ))
-                        .into_any_element(),
-                    AppView::Stats => div()
-                        .h(px(20.))
-                        .flex()
-                        .items_end()
-                        .justify_center()
-                        .gap_1()
-                        .children([7., 12., 17.].into_iter().map(|height| {
-                            div().w(px(4.)).h(px(height)).rounded_sm().bg(icon_color)
-                        }))
-                        .into_any_element(),
-                };
+            let icon = match view {
+                AppView::Home => div()
+                    .text_size(px(22.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("⌂")
+                    .into_any_element(),
+                AppView::Chart => div()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .children([(2., 9., 3.), (3., 13., 2.)].into_iter().map(
+                        |(top, body, bottom)| {
+                            div()
+                                .w(px(7.))
+                                .h(px(20.))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .child(div().w(px(1.5)).h(px(top)).bg(icon_color))
+                                .child(div().w(px(6.)).h(px(body)).rounded_sm().bg(icon_color))
+                                .child(div().w(px(1.5)).h(px(bottom)).bg(icon_color))
+                        },
+                    ))
+                    .into_any_element(),
+                AppView::Stats => canvas(
+                    |_bounds, _window, _cx| (),
+                    move |bounds: Bounds<Pixels>, _, window: &mut Window, _cx: &mut App| {
+                        let x = f32::from(bounds.origin.x);
+                        let y = f32::from(bounds.origin.y);
+                        let w = f32::from(bounds.size.width);
+                        let h = f32::from(bounds.size.height);
+                        let mut curve = PathBuilder::stroke(px(1.8));
+                        curve.move_to(point(px(x + 2.), px(y + h - 4.)));
+                        for (dx, dy) in [
+                            (4., 13.),
+                            (6., 9.),
+                            (8., 6.),
+                            (10., 4.5),
+                            (12., 6.),
+                            (14., 9.),
+                            (16., 13.),
+                            (18., h - 4.),
+                        ] {
+                            curve.line_to(point(px(x + dx), px(y + dy)));
+                        }
+                        if let Ok(path) = curve.build() {
+                            window.paint_path(path, icon_color);
+                        }
+                        let mut axis = PathBuilder::stroke(px(1.2));
+                        axis.move_to(point(px(x + 1.), px(y + h - 2.5)));
+                        axis.line_to(point(px(x + w - 1.), px(y + h - 2.5)));
+                        if let Ok(path) = axis.build() {
+                            window.paint_path(path, icon_color);
+                        }
+                    },
+                )
+                .w(px(20.))
+                .h(px(20.))
+                .into_any_element(),
+            };
             rail = rail.child(
                 div()
                     .id(id)
