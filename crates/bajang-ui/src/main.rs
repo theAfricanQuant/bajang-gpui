@@ -839,12 +839,49 @@ impl BajangApp {
                 .border_1()
                 .border_color(BORDER);
             for (group, range) in [("Quadrants", 0..3), ("Extensions", 3..7)] {
+                let quadrants = group == "Quadrants";
+                let all_selected = if quadrants {
+                    self.draft_overlay_levels.all_quadrants_selected()
+                } else {
+                    self.draft_overlay_levels.all_extensions_selected()
+                };
+                let toggle_all = cx.listener(
+                    move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                        if quadrants {
+                            this.draft_overlay_levels.toggle_all_quadrants();
+                        } else {
+                            this.draft_overlay_levels.toggle_all_extensions();
+                        }
+                        cx.notify();
+                    },
+                );
                 menu = menu.child(
                     div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .w_full()
                         .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(MUTED)
-                        .child(group),
+                        .child(group)
+                        .child(
+                            div()
+                                .id(if quadrants {
+                                    "overlay-quadrants-all"
+                                } else {
+                                    "overlay-extensions-all"
+                                })
+                                .px_1()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .text_color(TEXT)
+                                .child(if all_selected { "Clear" } else { "Select all" })
+                                .on_click(toggle_all),
+                        ),
                 );
                 for (label, index) in specs[range].iter().copied() {
                     let selected = match index {

@@ -47,6 +47,29 @@ pub struct OverlayLevels {
 }
 
 impl OverlayLevels {
+    pub fn all_quadrants_selected(&self) -> bool {
+        self.quad_25 && self.quad_50 && self.quad_75
+    }
+
+    pub fn toggle_all_quadrants(&mut self) {
+        let selected = !self.all_quadrants_selected();
+        self.quad_25 = selected;
+        self.quad_50 = selected;
+        self.quad_75 = selected;
+    }
+
+    pub fn all_extensions_selected(&self) -> bool {
+        self.ext_05 && self.ext_10 && self.ext_15 && self.ext_20
+    }
+
+    pub fn toggle_all_extensions(&mut self) {
+        let selected = !self.all_extensions_selected();
+        self.ext_05 = selected;
+        self.ext_10 = selected;
+        self.ext_15 = selected;
+        self.ext_20 = selected;
+    }
+
     pub fn active_count(&self) -> usize {
         [
             self.quad_25,
@@ -1071,6 +1094,39 @@ mod tests {
         let applied = draft; // OK commits the draft.
         assert!(applied.quad_50);
         assert_eq!(applied.active_count(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn bulk_overlay_level_toggles_select_partial_and_clear_all() {
+        let mut levels = OverlayLevels {
+            quad_50: true,
+            ext_10: true,
+            ..OverlayLevels::default()
+        };
+        levels.toggle_all_quadrants();
+        assert!(levels.all_quadrants_selected());
+        assert_eq!(
+            (levels.ext_05, levels.ext_10, levels.ext_15, levels.ext_20),
+            (false, true, false, false)
+        );
+        levels.toggle_all_quadrants();
+        assert!(!levels.quad_25 && !levels.quad_50 && !levels.quad_75);
+
+        levels.toggle_all_extensions();
+        assert!(levels.all_extensions_selected());
+        levels.toggle_all_extensions();
+        assert!(!levels.ext_05 && !levels.ext_10 && !levels.ext_15 && !levels.ext_20);
+    }
+
+    #[::core::prelude::v1::test]
+    fn bulk_overlay_level_toggles_are_independent() {
+        let mut levels = OverlayLevels::default();
+        levels.toggle_all_quadrants();
+        assert!(levels.all_quadrants_selected());
+        assert!(!levels.all_extensions_selected());
+        levels.toggle_all_extensions();
+        assert!(levels.all_quadrants_selected());
+        assert!(levels.all_extensions_selected());
     }
 
     #[::core::prelude::v1::test]
