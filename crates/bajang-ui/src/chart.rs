@@ -1321,6 +1321,10 @@ pub fn render_chart_panel<V: 'static>(
             if state.demarkers_open {
                 wrapper.child(deferred(
                     div()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+                        )
                         .absolute()
                         .top_full()
                         .left_0()
@@ -1432,9 +1436,9 @@ pub fn render_chart_panel<V: 'static>(
                     el.bg(ROW_ALT).border_color(BORDER).text_color(TEXT)
                 })
                 .child(if ind_active_count > 0 {
-                    format!("Indicators · {ind_active_count}")
+                    format!("Indicators · {ind_active_count} ▾")
                 } else {
-                    "Indicators".to_string()
+                    "Indicators ▾".to_string()
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     on_toggle_indicators_panel(this, cx);
@@ -1486,7 +1490,163 @@ pub fn render_chart_panel<V: 'static>(
         .text_color(ACCENT)
         .child(format!("{symbol} ▾"))
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| symbol_toggle(this, cx)));
+    // Floating Indicators menu anchored to its toolbar button.
+    let indicators_menu = state.indicators_open.then(|| {
+        let picker = |label: &'static str, action: IndicatorAction, id: &'static str| {
+            let cb = on_toggle_indicator.clone();
+            div()
+                .id(id)
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .whitespace_nowrap()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .text_color(TEXT)
+                .hover(|el| el.bg(ROW_ALT))
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, action, cx)))
+        };
+        let mut row = div()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
+            .absolute()
+            .top_full()
+            .right_0()
+            .mt_1()
+            .min_w(px(220.))
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .rounded_md()
+            .shadow_lg()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("Moving Averages / Trend"),
+            )
+            .child(picker("+ MA", IndicatorAction::AddMa, "indicator-add-ma"))
+            .child(picker(
+                "+ VWAP",
+                IndicatorAction::AddVwap,
+                "indicator-add-vwap",
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("Volatility"),
+            )
+            .child(picker(
+                "+ Bollinger Bands (BB)",
+                IndicatorAction::AddBb,
+                "indicator-add-bb",
+            ))
+            .child(picker(
+                "+ ATR",
+                IndicatorAction::AddAtr,
+                "indicator-add-atr",
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("Momentum / Oscillators"),
+            )
+            .child(picker(
+                "+ RSI",
+                IndicatorAction::AddRsi,
+                "indicator-add-rsi",
+            ))
+            .child(picker(
+                "+ MACD (EMA / DEMA / SMA)",
+                IndicatorAction::AddMacd,
+                "indicator-add-macd",
+            ));
+        if !state.indicators.items.is_empty() {
+            row = row.child(picker(
+                "Clear All",
+                IndicatorAction::Clear,
+                "indicator-clear-all",
+            ));
+        }
+        let save_cb = on_template_action.clone();
+        row = row.child(
+            div()
+                .id("template-save")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .text_color(ACCENT)
+                .child("+ Save template")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    save_cb(this, TemplateAction::Save, cx)
+                })),
+        );
+        for (index, template) in state.templates.iter().enumerate() {
+            let apply_cb = on_template_action.clone();
+            let delete_cb = on_template_action.clone();
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .id(format!("template-apply-{index}"))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(TEXT)
+                            .child(template.name.clone())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                apply_cb(this, TemplateAction::Apply(index), cx)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(format!("template-delete-{index}"))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(MUTED)
+                            .child("×")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                delete_cb(this, TemplateAction::Delete(index), cx)
+                            })),
+                    ),
+            );
+        }
+        row
+    });
+
+
     let header = div()
+        .relative()
         .flex()
         .flex_row()
         .items_center()
@@ -1566,7 +1726,8 @@ pub fn render_chart_panel<V: 'static>(
             )
         })
         .child(tf_pills)
-        .child(controls);
+        .child(controls)
+        .when_some(indicators_menu, |el, menu| el.child(deferred(menu)));
 
     // Symbol selector chips
     let presets = symbol_presets();
@@ -1612,148 +1773,6 @@ pub fn render_chart_panel<V: 'static>(
         )
     });
 
-    // Optional inline Indicators toggle strip right below the chart toolbar
-    let indicators_strip = state.indicators_open.then(|| {
-        let picker = |label: &'static str, action: IndicatorAction, id: &'static str| {
-            let cb = on_toggle_indicator.clone();
-            div()
-                .id(id)
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .text_xs()
-                .bg(CARD)
-                .border_1()
-                .border_color(BORDER)
-                .text_color(TEXT)
-                .child(label)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, action, cx)))
-        };
-        let mut row = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .flex_wrap()
-            .gap_1p5()
-            .px_3()
-            .py_1p5()
-            .bg(ROW_ALT)
-            .border_b_1()
-            .border_color(BORDER)
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(MUTED)
-                    .child("Moving Averages / Trend"),
-            )
-            .child(picker("+ MA", IndicatorAction::AddMa, "indicator-add-ma"))
-            .child(picker(
-                "+ VWAP",
-                IndicatorAction::AddVwap,
-                "indicator-add-vwap",
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(MUTED)
-                    .child("Volatility"),
-            )
-            .child(picker(
-                "+ Bollinger Bands (BB)",
-                IndicatorAction::AddBb,
-                "indicator-add-bb",
-            ))
-            .child(picker(
-                "+ ATR",
-                IndicatorAction::AddAtr,
-                "indicator-add-atr",
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .text_xs()
-                    .text_color(MUTED)
-                    .child("Momentum / Oscillators"),
-            )
-            .child(picker(
-                "+ RSI",
-                IndicatorAction::AddRsi,
-                "indicator-add-rsi",
-            ))
-            .child(picker(
-                "+ MACD (EMA / DEMA / SMA)",
-                IndicatorAction::AddMacd,
-                "indicator-add-macd",
-            ));
-        if !state.indicators.items.is_empty() {
-            row = row.child(picker(
-                "Clear All",
-                IndicatorAction::Clear,
-                "indicator-clear-all",
-            ));
-        }
-        let save_cb = on_template_action.clone();
-        row = row.child(
-            div()
-                .id("template-save")
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .cursor_pointer()
-                .text_xs()
-                .bg(CARD)
-                .border_1()
-                .border_color(BORDER)
-                .text_color(ACCENT)
-                .child("+ Save")
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    save_cb(this, TemplateAction::Save, cx)
-                })),
-        );
-        for (index, template) in state.templates.iter().enumerate() {
-            let apply_cb = on_template_action.clone();
-            let delete_cb = on_template_action.clone();
-            row = row.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(CARD)
-                    .border_1()
-                    .border_color(BORDER)
-                    .child(
-                        div()
-                            .id(format!("template-apply-{index}"))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(TEXT)
-                            .child(template.name.clone())
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                apply_cb(this, TemplateAction::Apply(index), cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(format!("template-delete-{index}"))
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(MUTED)
-                            .child("×")
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                delete_cb(this, TemplateAction::Delete(index), cx)
-                            })),
-                    ),
-            );
-        }
-        row
-    });
 
     // Compact OHLCV + enabled indicators HUD bar (hovered bar or latest bar)
     let hud_idx = state
@@ -1816,7 +1835,7 @@ pub fn render_chart_panel<V: 'static>(
                 .child(div().text_color(c_color).child(format!("{pct:+.2}%")))
                 .when(state.hovered_bar_idx.is_some(), |el| {
                     el.child(div().flex_1())
-                        .child(div().text_color(ACCENT).child("crosshair"))
+                        .child(div().pr_2().text_color(ACCENT).child("crosshair"))
                 })
         }
         _ => div()
@@ -3700,7 +3719,6 @@ pub fn render_chart_panel<V: 'static>(
         .border_color(BORDER)
         .overflow_hidden()
         .child(header)
-        .when_some(indicators_strip, |el, strip| el.child(strip))
         .when_some(symbol_chips, |el, menu| el.child(deferred(menu)))
         .child(hud)
         .child(legend)

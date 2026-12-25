@@ -569,6 +569,7 @@ impl BajangApp {
             .items_center()
             .gap_3()
             .px_4()
+            .pr_5()
             .py_3()
             .bg(CARD)
             .border_b_1()
@@ -1982,6 +1983,10 @@ impl BajangApp {
             cx,
             |this, cx| {
                 this.symbol_dropdown_open = !this.symbol_dropdown_open;
+                if this.symbol_dropdown_open {
+                    this.chart.indicators_open = false;
+                    this.chart.demarkers_open = false;
+                }
                 cx.notify();
             },
             |this, idx, cx| {
@@ -2270,6 +2275,10 @@ impl BajangApp {
             },
             |this, cx| {
                 this.chart.indicators_open = !this.chart.indicators_open;
+                if this.chart.indicators_open {
+                    this.chart.demarkers_open = false;
+                    this.symbol_dropdown_open = false;
+                }
                 cx.notify();
             },
             |this, action, cx| {
@@ -2385,6 +2394,10 @@ impl BajangApp {
             },
             |this, cx| {
                 this.chart.demarkers_open = !this.chart.demarkers_open;
+                if this.chart.demarkers_open {
+                    this.chart.indicators_open = false;
+                    this.symbol_dropdown_open = false;
+                }
                 cx.notify();
             },
             |this, action, cx| {
