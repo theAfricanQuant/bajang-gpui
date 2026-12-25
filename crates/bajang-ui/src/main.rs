@@ -482,6 +482,28 @@ impl BajangApp {
                             .child("Bàjāng"),
                     ),
             )
+            .child(
+                div()
+                    .id("studies-rail-toggle")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(self.studies_open, |el| {
+                        el.bg(ACCENT).text_color(ACCENT_DARK)
+                    })
+                    .when(!self.studies_open, |el| {
+                        el.bg(ROW_ALT)
+                            .border_1()
+                            .border_color(BORDER)
+                            .text_color(MUTED)
+                    })
+                    .tooltip(|_window, cx| cx.new(|_| SimpleTooltip("Studies rail")).into())
+                    .child("◧")
+                    .on_click(studies_listener),
+            )
             .child(div().flex_1())
             .child(
                 div()
@@ -489,28 +511,6 @@ impl BajangApp {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(
-                        div()
-                            .id("studies-rail-toggle")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .when(self.studies_open, |el| {
-                                el.bg(ACCENT).text_color(ACCENT_DARK)
-                            })
-                            .when(!self.studies_open, |el| {
-                                el.bg(ROW_ALT)
-                                    .border_1()
-                                    .border_color(BORDER)
-                                    .text_color(MUTED)
-                            })
-                            .tooltip(|_window, cx| cx.new(|_| SimpleTooltip("Studies rail")).into())
-                            .child("◧")
-                            .on_click(studies_listener),
-                    )
                     .child(
                         div()
                             .id("journal-drawer-toggle")
@@ -534,9 +534,9 @@ impl BajangApp {
                             })
                             .child("◨")
                             .on_click(journal_listener),
-                    ),
+                    )
+                    .child(badge),
             )
-            .child(badge)
     }
 
     /// Left study rail: clickable study list + active overlays.
@@ -805,22 +805,7 @@ impl BajangApp {
                             .text_color(MUTED)
                             .child("Studies"),
                     )
-                    .child(ib_stepper)
-                    .when(
-                        self.defs[self.active_study].study.is_some()
-                            || self.defs[self.active_study].extra == Some(ExtraStudy::OpeningCandle),
-                        |el| {
-                        [("15m", 3usize), ("30m", 6usize), ("60m", 12usize)].into_iter().fold(el.flex().flex_row().items_center().gap_1(), |row, (label, value)| {
-                            let selected = ib_bars == value;
-                            let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                                this.chart.ib_bars = value;
-                                this.ib_dropdown_open = false;
-                                cx.notify();
-                            });
-                            row.child(div().id(format!("orb-{value}")).px_1().py_0p5().rounded_sm().text_xs().cursor_pointer().bg(if selected { CARD } else { ROW_ALT }).text_color(if selected { rail_accent } else { MUTED }).child(label).on_click(listener))
-                        })
-                        },
-                    ),
+                    .child(ib_stepper),
             )
             .when_some(ib_menu, |el, menu| el.child(menu))
             .child(items)
