@@ -41,8 +41,7 @@ pub fn sma(values: &[f64], period: usize) -> Vec<Option<f64>> {
         return out;
     }
     for i in (period - 1)..values.len() {
-        out[i] = finite_window(values, i + 1 - period, i + 1)
-            .map(|sum| sum / period as f64);
+        out[i] = finite_window(values, i + 1 - period, i + 1).map(|sum| sum / period as f64);
     }
     out
 }
@@ -77,6 +76,156 @@ pub fn ema(values: &[f64], period: usize) -> Vec<Option<f64>> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct BollingerBands {
+    pub middle: Vec<Option<f64>>,
+    pub upper: Vec<Option<f64>>,
+    pub lower: Vec<Option<f64>>,
+}
+
+/// Simple moving average with population standard deviation bands.
+pub fn bollinger(closes: &[f64], period: usize, std_mult: f64) -> BollingerBands {
+    let mut result = BollingerBands {
+        middle: vec![None; closes.len()],
+        upper: vec![None; closes.len()],
+        lower: vec![None; closes.len()],
+    };
+    if period == 0 || period > closes.len() || !std_mult.is_finite() {
+        return result;
+    }
+    for i in period - 1..closes.len() {
+        let start = i + 1 - period;
+        if let Some(sum) = finite_window(closes, start, i + 1) {
+            let mean = sum / period as f64;
+            let variance = closes[start..=i]
+                .iter()
+                .map(|v| {
+                    let d = *v - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / period as f64;
+            let deviation = variance.sqrt();
+            let upper = mean + std_mult * deviation;
+            let lower = mean - std_mult * deviation;
+            if mean.is_finite() && deviation.is_finite() && upper.is_finite() && lower.is_finite() {
+                result.middle[i] = Some(mean);
+                result.upper[i] = Some(upper);
+                result.lower[i] = Some(lower);
+            }
+        }
+    }
+    result
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MacdVariant {
+    #[default]
+    ClassicEma,
+    ZeroLagDema,
+    Sma,
+}
+impl MacdVariant {
+    pub const ALL: &'static [MacdVariant] = &[
+        MacdVariant::ClassicEma,
+        MacdVariant::ZeroLagDema,
+        MacdVariant::Sma,
+    ];
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::ClassicEma => "Classic (EMA)",
+            Self::ZeroLagDema => "Zero-Lag (DEMA)",
+            Self::Sma => "SMA",
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct MacdResult {
+    pub macd: Vec<Option<f64>>,
+    pub signal: Vec<Option<f64>>,
+    pub histogram: Vec<Option<f64>>,
+}
+
+pub fn macd(
+    closes: &[f64],
+    fast: usize,
+    slow: usize,
+    signal: usize,
+    variant: MacdVariant,
+) -> MacdResult {
+    let none = || MacdResult {
+        macd: vec![None; closes.len()],
+        signal: vec![None; closes.len()],
+        histogram: vec![None; closes.len()],
+    };
+    if fast == 0 || slow == 0 || signal == 0 || closes.is_empty() {
+        return none();
+    }
+    let (a, b) = match variant {
+        MacdVariant::ClassicEma => (ema(closes, fast), ema(closes, slow)),
+        MacdVariant::Sma => (sma(closes, fast), sma(closes, slow)),
+        MacdVariant::ZeroLagDema => {
+            let dema = |n| {
+                let first = ema(closes, n);
+                let mut values = Vec::new();
+                let mut indexes = Vec::new();
+                for (i, value) in first.iter().enumerate() {
+                    if let Some(value) = value {
+                        values.push(*value);
+                        indexes.push(i);
+                    }
+                }
+                let second = ema(&values, n);
+                let mut result = vec![None; closes.len()];
+                for (j, &i) in indexes.iter().enumerate() {
+                    if let (Some(first), Some(second)) = (first[i], second[j]) {
+                        let value = 2.0 * first - second;
+                        if value.is_finite() {
+                            result[i] = Some(value);
+                        }
+                    }
+                }
+                result
+            };
+            (dema(fast), dema(slow))
+        }
+    };
+    let line: Vec<Option<f64>> = a
+        .into_iter()
+        .zip(b)
+        .map(|(x, y)| x.zip(y).map(|(x, y)| x - y).filter(|v| v.is_finite()))
+        .collect();
+    // Signal averages only defined MACD values while retaining their original alignment.
+    let mut dense = Vec::new();
+    let mut indexes = Vec::new();
+    for (i, value) in line.iter().enumerate() {
+        if let Some(v) = value {
+            dense.push(*v);
+            indexes.push(i);
+        }
+    }
+    let averaged = match variant {
+        MacdVariant::Sma => sma(&dense, signal),
+        _ => ema(&dense, signal),
+    };
+    let mut sig = vec![None; closes.len()];
+    let mut hist = vec![None; closes.len()];
+    for (j, &i) in indexes.iter().enumerate() {
+        if let (Some(m), Some(s)) = (line[i], averaged[j]) {
+            let h = m - s;
+            if h.is_finite() {
+                sig[i] = Some(s);
+                hist[i] = Some(h);
+            }
+        }
+    }
+    MacdResult {
+        macd: line,
+        signal: sig,
+        histogram: hist,
+    }
+}
+
 /// Cumulative session VWAP using typical price `(h + l + c) / 3.0`, reset on
 /// UTC day boundaries (`timestamp.div_euclid(86400)`).
 ///
@@ -109,17 +258,27 @@ pub fn vwap(bars: &[OhlcvBar]) -> Vec<Option<f64>> {
 
 fn true_range(bars: &[OhlcvBar], i: usize) -> Option<f64> {
     let b = &bars[i];
-    let prev_close = if i == 0 { None } else { Some(bars[i - 1].close) };
+    let prev_close = if i == 0 {
+        None
+    } else {
+        Some(bars[i - 1].close)
+    };
     let tr = match prev_close {
         None => b.high - b.low,
         Some(pc) => {
             if !(b.high.is_finite() && b.low.is_finite() && pc.is_finite()) {
                 return None;
             }
-            (b.high - b.low).max((b.high - pc).abs()).max((pc - b.low).abs())
+            (b.high - b.low)
+                .max((b.high - pc).abs())
+                .max((pc - b.low).abs())
         }
     };
-    if tr.is_finite() { tr.into() } else { None }
+    if tr.is_finite() {
+        tr.into()
+    } else {
+        None
+    }
 }
 
 /// Wilder's Average True Range: seeded with the simple average of the first
@@ -197,8 +356,82 @@ fn rsi_from(avg_gain: &f64, avg_loss: &f64) -> f64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn bollinger_values_and_guards() {
+        let b = bollinger(&[1.0, 2.0, 3.0], 2, 2.0);
+        assert_eq!(b.middle, vec![None, Some(1.5), Some(2.5)]);
+        assert_eq!(b.upper[1], Some(2.5));
+        assert_eq!(b.lower[1], Some(0.5));
+        assert!(bollinger(&[1.0], 0, 2.0).middle.iter().all(Option::is_none));
+        assert!(bollinger(&[1.0], 2, 2.0).middle.iter().all(Option::is_none));
+        assert!(bollinger(&[1.0], usize::MAX, 2.0)
+            .middle
+            .iter()
+            .all(Option::is_none));
+        assert!(bollinger(&[], 2, 2.0).middle.is_empty());
+        assert!(bollinger(&[1.0, 2.0], 2, f64::NAN)
+            .middle
+            .iter()
+            .all(Option::is_none));
+    }
+
+    #[test]
+    fn macd_variants_are_aligned_and_guarded() {
+        let values: Vec<f64> = (0..80)
+            .map(|i| (i as f64 * 0.2).sin() + i as f64 * 0.1)
+            .collect();
+        let classic = macd(&values, 3, 8, 4, MacdVariant::ClassicEma);
+        let zero_lag = macd(&values, 3, 8, 4, MacdVariant::ZeroLagDema);
+        let simple = macd(&values, 3, 8, 4, MacdVariant::Sma);
+        assert!(classic.macd.iter().any(Option::is_some));
+        assert!(zero_lag.macd.iter().any(Option::is_some));
+        assert!(simple.macd.iter().any(Option::is_some));
+        assert_ne!(classic.macd, zero_lag.macd);
+        assert_ne!(classic.macd, simple.macd);
+        for variant in MacdVariant::ALL {
+            let result = macd(&values, 3, 8, 4, *variant);
+            assert_eq!(result.macd.len(), values.len());
+            assert_eq!(result.signal.len(), values.len());
+            assert_eq!(result.histogram.len(), values.len());
+            assert!(
+                result.macd.iter().any(Option::is_some),
+                "{} MACD is all None",
+                variant.label()
+            );
+            assert!(
+                result.signal.iter().any(Option::is_some),
+                "{} signal is all None",
+                variant.label()
+            );
+            assert!(
+                result.histogram.iter().any(Option::is_some),
+                "{} histogram is all None",
+                variant.label()
+            );
+            for i in 0..values.len() {
+                if let (Some(m), Some(s), Some(h)) =
+                    (result.macd[i], result.signal[i], result.histogram[i])
+                {
+                    assert!(m.is_finite() && s.is_finite() && h.is_finite());
+                    assert!((h - (m - s)).abs() < 1e-12);
+                }
+            }
+        }
+        for (f, sl, si) in [(0, 3, 2), (2, 0, 2), (2, 3, 0), (usize::MAX, 3, 2)] {
+            let r = macd(&values, f, sl, si, MacdVariant::ClassicEma);
+            assert!(r.macd.iter().all(Option::is_none));
+        }
+    }
+
     fn bar(ts: i64, o: f64, h: f64, l: f64, c: f64, v: f64) -> OhlcvBar {
-        OhlcvBar { timestamp: ts, open: o, high: h, low: l, close: c, volume: v }
+        OhlcvBar {
+            timestamp: ts,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: v,
+        }
     }
 
     // ---- SMA ----
@@ -209,7 +442,10 @@ mod tests {
         let r = sma(&v, 3);
         assert_eq!(r, vec![None, None, Some(2.0), Some(3.0), Some(4.0)]);
         let r1 = sma(&v, 1);
-        assert_eq!(r1, vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(5.0)]);
+        assert_eq!(
+            r1,
+            vec![Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(5.0)]
+        );
         let r5 = sma(&v, 5);
         assert_eq!(r5[4], Some(3.0));
     }
@@ -265,7 +501,7 @@ mod tests {
     fn vwap_typical_price_weighted_average() {
         // day 0: ts 0 and ts 3600 (same UTC day)
         let bars = vec![
-            bar(0, 10.0, 12.0, 9.0, 11.0, 100.0),   // tp = 32/3
+            bar(0, 10.0, 12.0, 9.0, 11.0, 100.0),     // tp = 32/3
             bar(3600, 11.0, 13.0, 10.0, 12.0, 200.0), // tp = 35/3
         ];
         let r = vwap(&bars);
@@ -278,7 +514,7 @@ mod tests {
     #[test]
     fn vwap_resets_on_utc_day_boundary() {
         let bars = vec![
-            bar(0, 10.0, 12.0, 9.0, 11.0, 100.0),  // day 0
+            bar(0, 10.0, 12.0, 9.0, 11.0, 100.0),      // day 0
             bar(86400, 20.0, 22.0, 19.0, 21.0, 100.0), // day 1
         ];
         let r = vwap(&bars);

@@ -29,9 +29,7 @@ use extra_studies::ExtraStudy;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_platform::application;
-use overlays::{
-    clamp_ib_bars, study_style, OverlayLayer, DEFAULT_IB_BARS, MAX_IB_BARS, MIN_IB_BARS,
-};
+use overlays::{clamp_ib_bars, study_style, OverlayLayer, MAX_IB_BARS, MIN_IB_BARS};
 use persist::ChartPersistState;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -171,6 +169,7 @@ struct BajangApp {
     active_study: usize,
     center_view: AppView,
     studies_open: bool,
+    ib_dropdown_open: bool,
     journal_open: bool,
     entries: Vec<JournalEntry>,
     stats: JournalStats,
@@ -270,6 +269,7 @@ impl BajangApp {
             active_study: default_study,
             center_view: AppView::Chart,
             studies_open: true,
+            ib_dropdown_open: false,
             journal_open: true,
             entries,
             stats,
@@ -414,14 +414,9 @@ impl BajangApp {
 
     // ------------------------------------------------------------- render ---
 
-    /// Top bar: brand, active symbol/timeframe pill, left/right sidebar
+    /// Top bar: brand, left/right sidebar
     /// toggle pills, and a status badge (saved count or storage error).
     fn render_top_bar(&mut self, cx: &mut Context<Self>) -> Div {
-        let pill = format!(
-            "{} · {}",
-            self.chart.active_symbol(),
-            timeframe_label(self.chart.timeframe)
-        );
         let studies_listener = cx.listener(
             |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.studies_open = !this.studies_open;
@@ -486,19 +481,6 @@ impl BajangApp {
                             .font_weight(FontWeight::BOLD)
                             .child("Bàjāng"),
                     ),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .rounded_full()
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .bg(ROW_ALT)
-                    .border_1()
-                    .border_color(BORDER)
-                    .text_color(TEXT)
-                    .child(pill),
             )
             .child(div().flex_1())
             .child(
@@ -740,83 +722,64 @@ impl BajangApp {
             )
         });
         let ib_bars = clamp_ib_bars(self.chart.ib_bars);
-        let at_min = ib_bars <= MIN_IB_BARS;
-        let at_max = ib_bars >= MAX_IB_BARS;
-        let ib_dec = cx.listener(
+        let ib_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                let next = clamp_ib_bars(this.chart.ib_bars.saturating_sub(1));
-                if next != this.chart.ib_bars {
-                    this.chart.ib_bars = next;
-                    cx.notify();
-                }
-            },
-        );
-        let ib_reset = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                if this.chart.ib_bars != DEFAULT_IB_BARS {
-                    this.chart.ib_bars = DEFAULT_IB_BARS;
-                    cx.notify();
-                }
-            },
-        );
-        let ib_inc = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                let next = clamp_ib_bars(this.chart.ib_bars.saturating_add(1));
-                if next != this.chart.ib_bars {
-                    this.chart.ib_bars = next;
-                    cx.notify();
-                }
+                this.ib_dropdown_open = !this.ib_dropdown_open;
+                cx.notify();
             },
         );
         let ib_stepper = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_0p5()
+            .id("ib-bars-dropdown-toggle")
+            .px_2()
+            .py_1()
             .rounded_md()
+            .cursor_pointer()
+            .text_xs()
             .bg(ROW_ALT)
             .border_1()
             .border_color(BORDER)
-            .child(
+            .text_color(TEXT)
+            .child(format!("IB{ib_bars} ({}m) ▾", ib_bars * 5))
+            .on_click(ib_toggle);
+        let ib_menu = self.ib_dropdown_open.then(|| {
+            (MIN_IB_BARS..=MAX_IB_BARS).fold(
                 div()
-                    .id("ib-bars-dec")
-                    .px_1p5()
-                    .py_0p5()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .when(at_min, |el| el.text_color(MUTED).opacity(0.35))
-                    .when(!at_min, |el| el.text_color(TEXT).cursor_pointer())
-                    .child("−")
-                    .on_click(ib_dec),
+                    .id("ib-bars-dropdown")
+                    .flex()
+                    .flex_col()
+                    .max_h(px(240.))
+                    .overflow_y_scroll()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .rounded_md(),
+                |menu, value| {
+                    let selected = ib_bars == value;
+                    let listener = cx.listener(
+                        move |this: &mut Self,
+                              _: &ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Self>| {
+                            this.chart.ib_bars = value;
+                            this.ib_dropdown_open = false;
+                            cx.notify();
+                        },
+                    );
+                    menu.child(
+                        div()
+                            .id(format!("ib-bars-{value}"))
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .text_xs()
+                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                            .when(!selected, |el| el.text_color(TEXT))
+                            .child(format!("IB{value} ({}m)", value * 5))
+                            .on_click(listener),
+                    )
+                },
             )
-            .child(
-                div()
-                    .id("ib-bars-reset")
-                    .px_1p5()
-                    .py_0p5()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if ib_bars == DEFAULT_IB_BARS {
-                        MUTED
-                    } else {
-                        rail_accent
-                    })
-                    .child(format!("IB{ib_bars} ({}m)", ib_bars * 5))
-                    .on_click(ib_reset),
-            )
-            .child(
-                div()
-                    .id("ib-bars-inc")
-                    .px_1p5()
-                    .py_0p5()
-                    .text_xs()
-                    .font_weight(FontWeight::BOLD)
-                    .when(at_max, |el| el.text_color(MUTED).opacity(0.35))
-                    .when(!at_max, |el| el.text_color(TEXT).cursor_pointer())
-                    .child("+")
-                    .on_click(ib_inc),
-            );
+        });
         div()
             .w(px(210.))
             .flex()
@@ -850,6 +813,7 @@ impl BajangApp {
                             let selected = ib_bars == value;
                             let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                                 this.chart.ib_bars = value;
+                                this.ib_dropdown_open = false;
                                 cx.notify();
                             });
                             row.child(div().id(format!("orb-{value}")).px_1().py_0p5().rounded_sm().text_xs().cursor_pointer().bg(if selected { CARD } else { ROW_ALT }).text_color(if selected { rail_accent } else { MUTED }).child(label).on_click(listener))
@@ -857,6 +821,7 @@ impl BajangApp {
                         },
                     ),
             )
+            .when_some(ib_menu, |el, menu| el.child(menu))
             .child(items)
             .child(
                 div()
