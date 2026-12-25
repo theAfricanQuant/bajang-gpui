@@ -6,6 +6,7 @@ use bajang_core::ib_stats::{
     IbStatsReport, Weekday,
 };
 use bajang_core::indicators::OhlcvBar;
+use bajang_core::power_hour::{compute_power_hour, PowerHourOutcome, PowerHourSummary};
 use bajang_data::fortress::{load_fortress_bars, StatsWindow, FORTRESS_ASSETS};
 use gpui::prelude::*;
 use gpui::*;
@@ -51,6 +52,50 @@ pub enum StatsStudy {
     Ib,
     GapFill,
     OpeningCandle,
+    PowerHour,
+}
+
+#[derive(Debug, Clone)]
+pub struct PowerHourStatsReport {
+    pub summary: PowerHourSummary,
+    pub weekday: Option<Weekday>,
+}
+
+pub fn compute_power_hour_report(
+    bars: &[OhlcvBar],
+    weekday: Option<Weekday>,
+) -> PowerHourStatsReport {
+    let (mut days, _) = compute_power_hour(bars);
+    if let Some(weekday) = weekday {
+        days.retain(|day| {
+            let weekday_index = (day.date_key + 4).rem_euclid(7);
+            matches!(
+                (weekday, weekday_index),
+                (Weekday::Mon, 1)
+                    | (Weekday::Tue, 2)
+                    | (Weekday::Wed, 3)
+                    | (Weekday::Thu, 4)
+                    | (Weekday::Fri, 5)
+            )
+        });
+    }
+    let mut summary = PowerHourSummary {
+        total_days: 0,
+        broke_high: 0,
+        broke_low: 0,
+        broke_both: 0,
+        no_break: 0,
+    };
+    for day in &days {
+        summary.total_days += 1;
+        match day.outcome {
+            PowerHourOutcome::NoBreak => summary.no_break += 1,
+            PowerHourOutcome::BrokeHigh => summary.broke_high += 1,
+            PowerHourOutcome::BrokeLow => summary.broke_low += 1,
+            PowerHourOutcome::BrokeBoth => summary.broke_both += 1,
+        }
+    }
+    PowerHourStatsReport { summary, weekday }
 }
 impl Default for StatsState {
     fn default() -> Self {
@@ -224,6 +269,7 @@ pub fn render_body(
     study: StatsStudy,
     gap_report: Option<&GapFillStatsReport>,
     opening_report: Option<&OpeningCandleStatsReport>,
+    power_hour_report: Option<&PowerHourStatsReport>,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     if study == StatsStudy::GapFill {
@@ -231,6 +277,9 @@ pub fn render_body(
     }
     if study == StatsStudy::OpeningCandle {
         return render_extra(source, error, ExtraReport::Opening(opening_report, ib_bars));
+    }
+    if study == StatsStudy::PowerHour {
+        return render_extra(source, error, ExtraReport::PowerHour(power_hour_report));
     }
     let metadata = source
         .split_once(" → ")
@@ -1016,6 +1065,7 @@ pub fn render_body(
 enum ExtraReport<'a> {
     Gap(Option<&'a GapFillStatsReport>),
     Opening(Option<&'a OpeningCandleStatsReport>, usize),
+    PowerHour(Option<&'a PowerHourStatsReport>),
 }
 
 fn render_extra(source: &str, error: Option<&str>, report: ExtraReport<'_>) -> Stateful<Div> {
@@ -1149,6 +1199,90 @@ fn render_extra(source: &str, error: Option<&str>, report: ExtraReport<'_>) -> S
                 "Opening Candle uses the DST-aware New York 09:30–16:00 ET session.",
             )
         }
+        ExtraReport::PowerHour(r) => {
+            let weekday = r.and_then(|report| report.weekday).map(|day| match day {
+                Weekday::Mon => "Mon",
+                Weekday::Tue => "Tue",
+                Weekday::Wed => "Wed",
+                Weekday::Thu => "Thu",
+                Weekday::Fri => "Fri",
+            });
+            let metadata = weekday.map_or_else(
+                || format!("{source} · Power Hour · all weekdays"),
+                |day| format!("{source} · Power Hour · {day}"),
+            );
+            let Some(r) = r else {
+                return extra_empty(metadata, error);
+            };
+            let s = r.summary;
+            let broke_any = s.broke_high + s.broke_low + s.broke_both;
+            let cards = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .child(card(
+                    "Sample Days",
+                    s.total_days.to_string(),
+                    "Trading dates with reference range".into(),
+                ))
+                .child(card(
+                    "Any Breakout",
+                    pct_str(broke_any, s.total_days),
+                    format!("{} / {} days", broke_any, s.total_days),
+                ))
+                .child(card(
+                    "Broke Both Sides",
+                    pct_str(s.broke_both, s.total_days),
+                    format!("{} / {} days", s.broke_both, s.total_days),
+                ))
+                .child(card(
+                    "No Break",
+                    pct_str(s.no_break, s.total_days),
+                    format!("{} / {} days", s.no_break, s.total_days),
+                ));
+            let bars = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child("Power Hour Breakout Outcomes"),
+                )
+                .child(bar_row(
+                    "Broke High Only",
+                    s.broke_high,
+                    s.total_days,
+                    UP_FG,
+                ))
+                .child(bar_row(
+                    "Broke Low Only",
+                    s.broke_low,
+                    s.total_days,
+                    DOWN_FG,
+                ))
+                .child(bar_row(
+                    "Broke Both Sides",
+                    s.broke_both,
+                    s.total_days,
+                    ACCENT,
+                ))
+                .child(bar_row("No Break", s.no_break, s.total_days, MUTED));
+            (
+                metadata,
+                cards,
+                bars,
+                "Reference range 09:30–15:00 ET; Power Hour 15:00–16:00 ET. UTC-derived US DST: EDT UTC−4, EST UTC−5; closes beyond the range count, wick-only pokes do not.",
+            )
+        }
     };
     div()
         .id("stats-scroll")
@@ -1201,5 +1335,18 @@ mod tests {
     fn pct_formatting() {
         assert_eq!(pct_str(0, 0), "0.0%");
         assert_eq!(pct_str(3, 4), "75.0%");
+    }
+
+    #[test]
+    fn power_hour_report_handles_empty_bars_and_weekday_filter() {
+        let report = crate::stats_view::compute_power_hour_report(
+            &[],
+            Some(crate::stats_view::Weekday::Mon),
+        );
+        assert_eq!(report.summary.total_days, 0);
+        assert_eq!(
+            pct_str(report.summary.broke_both, report.summary.total_days),
+            "0.0%"
+        );
     }
 }
