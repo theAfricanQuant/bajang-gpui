@@ -1124,6 +1124,7 @@ impl BajangApp {
             ("IB", stats_view::StatsStudy::Ib),
             ("Gap Fill", stats_view::StatsStudy::GapFill),
             ("Opening Candle", stats_view::StatsStudy::OpeningCandle),
+            ("Power Hour", stats_view::StatsStudy::PowerHour),
         ]
         .into_iter()
         .fold(div().flex().flex_row().gap_1(), |row, (label, study)| {
@@ -1381,7 +1382,7 @@ impl BajangApp {
         let session = self.stats_state.session;
         let day_by_day_open = self.stats_state.day_by_day_open;
         let study = self.stats_state.study;
-        let (report, all_report, gap_report, opening_report) = match study {
+        let (report, all_report, gap_report, opening_report, power_hour_report) = match study {
             stats_view::StatsStudy::Ib => {
                 let report = self.stats_state.bars().map(|bars| {
                     compute_ib_stats(bars, session, self.chart.ib_bars, self.stats_state.weekday)
@@ -1390,12 +1391,13 @@ impl BajangApp {
                     .stats_state
                     .bars()
                     .map(|bars| compute_ib_stats(bars, session, self.chart.ib_bars, None));
-                (report, all_report, None, None)
+                (report, all_report, None, None, None)
             }
             stats_view::StatsStudy::GapFill => (
                 None,
                 None,
                 self.stats_state.bars().map(compute_gap_fill_stats),
+                None,
                 None,
             ),
             stats_view::StatsStudy::OpeningCandle => (
@@ -1405,6 +1407,16 @@ impl BajangApp {
                 self.stats_state
                     .bars()
                     .map(|bars| compute_opening_candle_stats(bars, self.chart.ib_bars)),
+                None,
+            ),
+            stats_view::StatsStudy::PowerHour => (
+                None,
+                None,
+                None,
+                None,
+                self.stats_state.bars().map(|bars| {
+                    stats_view::compute_power_hour_report(bars, self.stats_state.weekday)
+                }),
             ),
         };
         let body = stats_view::render_body(
@@ -1418,6 +1430,7 @@ impl BajangApp {
             study,
             gap_report.as_ref(),
             opening_report.as_ref(),
+            power_hour_report.as_ref(),
             cx.listener(|this, _, _, cx| {
                 this.stats_state.day_by_day_open = !this.stats_state.day_by_day_open;
                 cx.notify();
