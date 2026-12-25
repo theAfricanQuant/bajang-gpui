@@ -376,6 +376,28 @@ pub fn compute_ib_stats(
     ib_bars: usize,
     weekday: Option<Weekday>,
 ) -> IbStatsReport {
+    compute_ib_stats_inner(bars, session, ib_bars, weekday, None)
+}
+
+/// Computes IB outcomes against optional NY-day keyed symmetric stretch values.
+/// Days without a value are omitted, which lets callers cleanly skip preset warmup.
+pub fn compute_ib_stats_with_stretch(
+    bars: &[OhlcvBar],
+    session: IbSession,
+    ib_bars: usize,
+    weekday: Option<Weekday>,
+    stretches: &[(i64, f64)],
+) -> IbStatsReport {
+    compute_ib_stats_inner(bars, session, ib_bars, weekday, Some(stretches))
+}
+
+fn compute_ib_stats_inner(
+    bars: &[OhlcvBar],
+    session: IbSession,
+    ib_bars: usize,
+    weekday: Option<Weekday>,
+    stretches: Option<&[(i64, f64)]>,
+) -> IbStatsReport {
     let mut rows = bars
         .iter()
         .copied()
@@ -417,6 +439,18 @@ pub fn compute_ib_stats(
             let lo = ib.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
             let range = hi - lo;
             if range.is_finite() && range > 0.0 {
+                let stretch = match stretches {
+                    Some(values) => match values.iter().find(|(key, _)| *key == d) {
+                        Some((_, value)) if value.is_finite() && *value >= 0.0 => *value,
+                        _ => {
+                            i = j;
+                            continue;
+                        }
+                    },
+                    None => 0.0,
+                };
+                let trigger_high = hi + stretch;
+                let trigger_low = lo - stretch;
                 let post = selected
                     .iter()
                     .filter(|b| {
@@ -424,8 +458,8 @@ pub fn compute_ib_stats(
                         t > local_day(ib[n - 1].timestamp, session).1 && t < end
                     })
                     .collect::<Vec<_>>();
-                let up = post.iter().any(|b| b.close > hi);
-                let down = post.iter().any(|b| b.close < lo);
+                let up = post.iter().any(|b| b.close > trigger_high);
+                let down = post.iter().any(|b| b.close < trigger_low);
                 let outcome = match (up, down) {
                     (false, false) => IbOutcome::NoBreak,
                     (true, false) => IbOutcome::SingleUp,
@@ -433,9 +467,9 @@ pub fn compute_ib_stats(
                     _ => IbOutcome::DoubleBreak,
                 };
                 let first_break = post.iter().find_map(|b| {
-                    if b.close > hi {
+                    if b.close > trigger_high {
                         Some(BreakSide::Up)
-                    } else if b.close < lo {
+                    } else if b.close < trigger_low {
                         Some(BreakSide::Down)
                     } else {
                         None
@@ -520,6 +554,24 @@ mod tests {
             v.push(b(ts(2026, 1, 5, 14, m), h, l, c));
         }
         v
+    }
+
+    #[test]
+    fn stretched_ib_thresholds_expand_symmetrically_and_skip_missing_warmup() {
+        let bars = day(&[(40, 11.1, 9.5, 11.1)]);
+        let plain = compute_ib_stats(&bars, IbSession::NewYork, 2, None);
+        let stretched = compute_ib_stats_with_stretch(
+            &bars,
+            IbSession::NewYork,
+            2,
+            None,
+            &[(days_from_civil(2026, 1, 5), 0.25)],
+        );
+        let missing = compute_ib_stats_with_stretch(&bars, IbSession::NewYork, 2, None, &[]);
+        assert_eq!(plain.single_up, 1);
+        assert_eq!(stretched.no_break, 1);
+        assert_eq!(missing.total_days, 0);
+        assert_eq!(crate::stretch::apply_stretch_to_ib(11.0, 9.0, 0.25), (11.25, 8.75));
     }
     #[test]
     fn empty() {

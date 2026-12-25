@@ -14,6 +14,7 @@ use bajang_core::indicators::{
 };
 use bajang_core::patterns::CandleDirection;
 use bajang_core::power_hour::PowerHourOutcome;
+use bajang_core::stretch::{aggregate_ny_days, compute_stretch_series, StretchSpec};
 use bajang_core::studies::{Outcome, Study};
 use bajang_data::fortress::{load_fortress_bars, resample_bars, StatsWindow, FORTRESS_ASSETS};
 use bajang_data::{Bar, Timeframe};
@@ -1016,6 +1017,7 @@ pub fn render_chart_panel<V: 'static>(
     enabled_studies: &[&Study],
     active_extra: Option<ExtraStudy>,
     symbol_dropdown_open: bool,
+    active_stretch: StretchSpec,
     cx: &mut Context<V>,
     on_toggle_symbol_dropdown: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_select_symbol: impl Fn(&mut V, usize, &mut Context<V>) + 'static + Clone,
@@ -2373,6 +2375,19 @@ pub fn render_chart_panel<V: 'static>(
     let all_bars_for_canvas: Vec<Bar> = state.bars.clone();
     let extra_canvas: Option<(ExtraStudy, ExtraStudyData)> = active_extra.zip(extra_data);
     let drawings_for_canvas = state.drawings.active(symbol, timeframe_label(tf));
+    let stretch_by_day: Vec<(i64, Option<f64>)> = if active_stretch == StretchSpec::None {
+        Vec::new()
+    } else {
+        state.raw_m5.as_deref().map_or_else(Vec::new, |bars| {
+            let source = crate::extra_studies::to_ohlcv_bars(bars);
+            let days = aggregate_ny_days(&source);
+            days.iter()
+                .zip(compute_stretch_series(&days, active_stretch))
+                .map(|(day, stretch)| (day.day_key, stretch))
+                .collect()
+        })
+    };
+    let stretch_for_canvas = stretch_by_day;
 
     let visible_indicator_series: Vec<(IndicatorInstance, Vec<Option<f64>>)> = indicator_series
         .iter()
@@ -2999,6 +3014,59 @@ pub fn render_chart_panel<V: 'static>(
                 |p| scale.price_to_y(p),
                 format_price,
             );
+
+            // Stretch triggers share each session's NY-close boundary and leave
+            // the solid IB levels visible beneath them.
+            if studies_allowed_for_tf(tf) && active_stretch != StretchSpec::None {
+                for ov in &overlays_for_canvas {
+                    if ov.is_fixture || ov.session_end_ts <= 0 {
+                        continue;
+                    }
+                    let utc_day = ov.session_end_ts.div_euclid(86_400);
+                    let close = crate::overlays::new_york_close_utc(utc_day);
+                    let offset = if close - utc_day * 86_400 == 21 * 3_600 {
+                        -4 * 3_600
+                    } else {
+                        -5 * 3_600
+                    };
+                    let day_key = (close - 1 + offset).div_euclid(86_400);
+                    let Some(stretch) = stretch_for_canvas
+                        .iter()
+                        .find(|(key, value)| *key == day_key && value.is_some())
+                        .and_then(|(_, value)| *value)
+                    else {
+                        continue;
+                    };
+                    let (upper, lower) =
+                        crate::overlays::stretch_trigger_levels(ov.ib_high, ov.ib_low, stretch);
+                    let start_idx = ov.ib_end_idx.saturating_sub(visible_range_for_canvas.start);
+                    let end_idx = ov
+                        .session_end_idx
+                        .saturating_sub(visible_range_for_canvas.start);
+                    let x1 = (plot_left + start_idx as f32 * slot_w)
+                        .clamp(plot_left, plot_left + plot_width);
+                    let x2 = (plot_left + end_idx as f32 * slot_w)
+                        .clamp(plot_left, plot_left + plot_width);
+                    if x2 <= x1 {
+                        continue;
+                    }
+                    for price in [upper, lower] {
+                        let y = scale.price_to_y(price);
+                        if y >= plot_top && y <= plot_top + price_area_h {
+                            crate::overlays::paint_dashed_hline(
+                                window,
+                                x1,
+                                x2,
+                                y,
+                                1.25,
+                                5.0,
+                                4.0,
+                                with_alpha(overlay_style.accent, 0.72),
+                            );
+                        }
+                    }
+                }
+            }
 
             // Slice 8b IB extras: quadrant midlines + ±1.0x IB-width projections
             // Legacy fixture painter remains wired for its existing helper API;
