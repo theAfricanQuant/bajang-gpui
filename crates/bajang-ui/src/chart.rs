@@ -2446,14 +2446,13 @@ pub fn render_chart_panel<V: 'static>(
             if show_daily_for_canvas {
                 for idx in daily_demarker_indices(&visible_bars) {
                     let x = plot_left + idx as f32 * plot_width / visible_bars.len() as f32;
-                    let mut y = plot_top;
-                    while y < plot_top + price_area_h {
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(x), px(y)), size(px(1.0), px(2.0))),
-                            with_alpha(c(0x7d91b8), 0.38),
-                        ));
-                        y += 8.0;
-                    }
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(x), px(plot_top)),
+                            size(px(1.5), px(price_area_h)),
+                        ),
+                        with_alpha(c(0x7d91b8), 0.72),
+                    ));
                     let label = SharedString::from("D");
                     let run = TextRun {
                         len: label.len(),
@@ -2467,7 +2466,7 @@ pub fn render_chart_panel<V: 'static>(
                         .text_system()
                         .shape_line(label, px(8.0), &[run], None);
                     let _ = line.paint(
-                        point(px(x + 2.0), px(plot_top + 2.0)),
+                        point(px(x + 3.0), px(plot_top + 13.0)),
                         px(10.0),
                         TextAlign::Left,
                         None,
