@@ -160,7 +160,7 @@ const SCANNER_TABLE_WIDTH: f32 = SCANNER_MARKET_WIDTH
     + SCANNER_DOUBLE_BREAK_WIDTH
     + SCANNER_COLOR_WIDTH
     + SCANNER_ACTIONS_WIDTH
-    + 24.0;
+    + 26.0;
 
 struct SimpleTooltip(&'static str);
 
@@ -647,6 +647,7 @@ impl BajangApp {
                         .child(
                             div()
                                 .size(px(6.))
+                                .flex_shrink_0()
                                 .rounded_full()
                                 .when(active, |el| el.bg(accent))
                                 .when(!active, |el| el.bg(BORDER)),
@@ -655,14 +656,24 @@ impl BajangApp {
                             div()
                                 .flex()
                                 .flex_col()
+                                .min_w_0()
                                 .child(
                                     div()
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
+                                        .min_w_0()
+                                        .truncate()
                                         .when(active, |el| el.text_color(TEXT))
                                         .child(title),
                                 )
-                                .child(div().text_sm().text_color(MUTED).child(instrument)),
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .text_color(MUTED)
+                                        .truncate()
+                                        .child(instrument),
+                                ),
                         )
                         .on_click(listener),
                 )
@@ -848,6 +859,7 @@ impl BajangApp {
             .w(px(210.))
             .flex()
             .flex_col()
+            .min_h_0()
             .gap_4()
             .p_3()
             .bg(BG)
@@ -871,16 +883,27 @@ impl BajangApp {
                     .child(ib_stepper),
             )
             .when_some(ib_menu, |el, menu| el.child(menu))
-            .child(items)
             .child(
                 div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(MUTED)
-                    .child("Active overlays"),
+                    .id("studies-sidebar-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .overflow_y_scroll()
+                    .child(items)
+                    .child(
+                        div()
+                            .mt_3()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(MUTED)
+                            .child("Active overlays"),
+                    )
+                    .child(overlays)
+                    .when_some(ib_extras, |el, chips| el.child(chips)),
             )
-            .child(overlays)
-            .when_some(ib_extras, |el, chips| el.child(chips))
     }
 
     /// Center workspace: active strategy bar plus the selected view.
@@ -925,6 +948,7 @@ impl BajangApp {
             .flex_1()
             .flex()
             .flex_col()
+            .min_h_0()
             .gap_3()
             .p_4()
             .overflow_hidden()
@@ -1037,7 +1061,9 @@ impl BajangApp {
                     }
                 });
                 let loading = self.scanner_loading.contains(&(idx, window));
-                let needs_load = cell_data.is_none() && !loading;
+                let needs_load = cell_data.is_none()
+                    && !loading
+                    && !self.stats_state.has_cached_result(idx, window);
                 let mut row = div()
                     .id(format!("scanner-row-{}", asset.symbol))
                     .flex()
@@ -1096,7 +1122,7 @@ impl BajangApp {
                     None if self.stats_state.has_cached_result(idx, window) => (
                         "—".into(),
                         "—".into(),
-                        ("No data".into(), MUTED),
+                        ("Unavailable".into(), WARN_FG),
                         "—".into(),
                         "—".into(),
                     ),
@@ -1246,34 +1272,41 @@ impl BajangApp {
             .text_color(ACCENT_DARK)
             .child("Scan all")
             .on_click(scan_all);
-        div().flex_1().child(
-            div()
-                .id("home-scanner-scroll")
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap_4()
-                .overflow_y_scroll()
-                .child(heading)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(div().text_xs().text_color(MUTED).child("Session"))
-                        .child(sessions)
-                        .child(div().ml_2().text_xs().text_color(MUTED).child("Window"))
-                        .child(windows)
-                        .child(scan_button),
-                )
-                .child(
-                    div()
-                        .id("scanner-horizontal-scroll")
-                        .w_full()
-                        .overflow_x_scroll()
-                        .child(div().w(px(SCANNER_TABLE_WIDTH)).child(header).child(rows)),
-                ),
-        )
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("home-scanner-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .overflow_y_scroll()
+                    .child(heading)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().text_xs().text_color(MUTED).child("Session"))
+                            .child(sessions)
+                            .child(div().ml_2().text_xs().text_color(MUTED).child("Window"))
+                            .child(windows)
+                            .child(scan_button),
+                    )
+                    .child(
+                        div()
+                            .id("scanner-horizontal-scroll")
+                            .w_full()
+                            .overflow_x_scroll()
+                            .child(div().w(px(SCANNER_TABLE_WIDTH)).child(header).child(rows)),
+                    ),
+            )
     }
 
     fn render_nav_rail(&mut self, cx: &mut Context<Self>) -> Div {
@@ -2484,6 +2517,7 @@ impl Render for BajangApp {
                     .flex()
                     .flex_row()
                     .flex_1()
+                    .min_h_0()
                     .overflow_hidden()
                     .child(self.render_nav_rail(cx))
                     .when(self.studies_open, |el| el.child(self.render_study_rail(cx)))
@@ -2499,7 +2533,7 @@ fn scanner_likely_outcome(report: &bajang_core::ib_stats::IbStatsReport) -> &'st
     if report.total_days == 0 {
         return "No data";
     }
-    // Equal counts keep the first item, in this order: up, down, double, no break.
+    // Equal counts keep the last item, in this order: up, down, double, no break.
     let outcomes = [
         ("Single Up", report.single_up),
         ("Single Down", report.single_down),
