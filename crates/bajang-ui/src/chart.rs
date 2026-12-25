@@ -84,8 +84,28 @@ pub const TIMEFRAME_PRESETS: &[(&str, Timeframe)] = &[
     ("5m", Timeframe::M5),
     ("15m", Timeframe::M15),
     ("1h", Timeframe::H1),
+    ("4h", Timeframe::H4),
     ("1d", Timeframe::D1),
 ];
+
+pub fn sessions_allowed_for_tf(tf: Timeframe) -> bool {
+    matches!(tf, Timeframe::M5 | Timeframe::M15 | Timeframe::H1)
+}
+
+pub fn weekly_demarkers_allowed_for_tf(tf: Timeframe) -> bool {
+    matches!(tf, Timeframe::H1 | Timeframe::H4)
+}
+
+/// Return bar indices at Monday-anchored UTC week boundaries.
+pub fn weekly_demarker_indices(bars: &[Bar]) -> Vec<usize> {
+    bars.windows(2)
+        .enumerate()
+        .filter_map(|(idx, pair)| {
+            let week = |ts: i64| (ts.div_euclid(86_400) + 3).div_euclid(7);
+            (week(pair[0].timestamp) != week(pair[1].timestamp)).then_some(idx + 1)
+        })
+        .collect()
+}
 
 pub const DEFAULT_VISIBLE_BARS: usize = 180;
 pub const MIN_VISIBLE_BARS: usize = 12;
@@ -168,6 +188,7 @@ pub fn timeframe_label(tf: Timeframe) -> &'static str {
         Timeframe::M5 => "5m",
         Timeframe::M15 => "15m",
         Timeframe::H1 => "1h",
+        Timeframe::H4 => "4h",
         Timeframe::D1 => "1d",
     }
 }
@@ -435,7 +456,7 @@ pub fn format_timestamp(ts: i64, tf: Timeframe) -> String {
     let min = (secs % 3600) / 60;
     match tf {
         Timeframe::D1 => format!("{month:02}/{day:02}"),
-        Timeframe::H1 | Timeframe::M15 | Timeframe::M5 => {
+        Timeframe::H1 | Timeframe::H4 | Timeframe::M15 | Timeframe::M5 => {
             format!("{month:02}/{day:02} {hour:02}:{min:02}")
         }
     }
@@ -459,6 +480,7 @@ pub fn fixture_bars_from_study(study: &Study, tf: Timeframe) -> Vec<Bar> {
         Timeframe::M5 => 300,
         Timeframe::M15 => 900,
         Timeframe::H1 => 3_600,
+        Timeframe::H4 => 14_400,
         Timeframe::D1 => 86_400,
     };
     let mut bars = Vec::new();
@@ -606,6 +628,8 @@ pub struct ChartState {
     pub raw_m5: Option<Vec<Bar>>,
     pub show_volume: bool,
     pub show_session_demarcators: bool,
+    pub show_weekly_demarkers: bool,
+    pub demarkers_open: bool,
     pub symbol_index: usize,
     pub timeframe: Timeframe,
     pub bars: Vec<Bar>,
@@ -665,6 +689,8 @@ impl ChartState {
             raw_m5: None,
             show_volume: true,
             show_session_demarcators: false,
+            show_weekly_demarkers: false,
+            demarkers_open: false,
             symbol_index: default_symbol_idx,
             timeframe: tf,
             bars,
@@ -953,6 +979,8 @@ pub fn render_chart_panel<V: 'static>(
     on_delete_selected: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_toggle_volume: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_sessions: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_toggle_weekly_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_toggle_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_template_action: impl Fn(&mut V, TemplateAction, &mut Context<V>) + 'static + Clone,
 ) -> Div {
     let symbol = state.active_symbol();
@@ -1110,7 +1138,8 @@ pub fn render_chart_panel<V: 'static>(
 
     let ind_active_count = state.indicators.items.len();
     let show_volume_for_canvas = state.show_volume;
-    let show_sessions_for_canvas = state.show_session_demarcators;
+    let show_sessions_for_canvas = state.show_session_demarcators && sessions_allowed_for_tf(tf);
+    let show_weekly_for_canvas = state.show_weekly_demarkers && weekly_demarkers_allowed_for_tf(tf);
     let ohlcv = to_ohlcv_bars(&state.bars);
     let closes: Vec<f64> = state.bars.iter().map(|b| b.close).collect();
     let indicator_bands: Vec<(u64, BollingerBands)> = state
@@ -1271,19 +1300,119 @@ pub fn render_chart_panel<V: 'static>(
                     cx.listener(move |this, _: &ClickEvent, _, cx| on_toggle_volume(this, cx)),
                 ),
         )
-        .child(
-            tool_btn("chart-sess", "Session")
+        .child({
+            let demarker_button = tool_btn("chart-sess", "Demarker ▾")
                 .whitespace_nowrap()
                 .px_3()
-                .tooltip(|_, cx| {
-                    cx.new(|_| DrawingTooltip("Toggle market session markers"))
-                        .into()
-                })
-                .when(state.show_session_demarcators, |e| e.text_color(ACCENT))
+                .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Chart demarkers")).into())
+                .when(
+                    (state.show_session_demarcators && sessions_allowed_for_tf(tf))
+                        || (state.show_weekly_demarkers && weekly_demarkers_allowed_for_tf(tf))
+                        || state.demarkers_open,
+                    |e| e.text_color(ACCENT),
+                )
                 .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| on_toggle_sessions(this, cx)),
-                ),
-        )
+                    cx.listener(move |this, _: &ClickEvent, _, cx| on_toggle_demarkers(this, cx)),
+                );
+            let wrapper = div()
+                .id("chart-demarkers-wrap")
+                .relative()
+                .child(demarker_button);
+            if state.demarkers_open {
+                wrapper.child(deferred(
+                    div()
+                        .absolute()
+                        .top_full()
+                        .left_0()
+                        .mt_1()
+                        .min_w(px(184.))
+                        .p_2()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .bg(CARD)
+                        .border_1()
+                        .border_color(BORDER)
+                        .rounded_md()
+                        .shadow_lg()
+                        .child(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(MUTED)
+                                .child("Demarkers"),
+                        )
+                        .child(
+                            div()
+                                .id("demarker-sessions")
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(if sessions_allowed_for_tf(tf) {
+                                    TEXT
+                                } else {
+                                    MUTED
+                                })
+                                .child(format!(
+                                    "{} Sessions{}",
+                                    if state.show_session_demarcators {
+                                        "✓"
+                                    } else {
+                                        "□"
+                                    },
+                                    if sessions_allowed_for_tf(tf) {
+                                        ""
+                                    } else {
+                                        " (< 4h only)"
+                                    }
+                                ))
+                                .when(sessions_allowed_for_tf(tf), |el| {
+                                    el.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        on_toggle_sessions(this, cx)
+                                    }))
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("demarker-weekly")
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(if weekly_demarkers_allowed_for_tf(tf) {
+                                    TEXT
+                                } else {
+                                    MUTED
+                                })
+                                .child(format!(
+                                    "{} Weekly{}",
+                                    if state.show_weekly_demarkers {
+                                        "✓"
+                                    } else {
+                                        "□"
+                                    },
+                                    if weekly_demarkers_allowed_for_tf(tf) {
+                                        ""
+                                    } else {
+                                        " (1h / 4h)"
+                                    }
+                                ))
+                                .when(weekly_demarkers_allowed_for_tf(tf), |el| {
+                                    el.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        on_toggle_weekly_demarkers(this, cx)
+                                    }))
+                                }),
+                        ),
+                ))
+            } else {
+                wrapper
+            }
+        })
         .child(
             div()
                 .id("chart-indicators-btn")
@@ -2161,6 +2290,39 @@ pub fn render_chart_panel<V: 'static>(
                             cx,
                         );
                     }
+                }
+            }
+            if show_weekly_for_canvas {
+                for idx in weekly_demarker_indices(&visible_bars) {
+                    let x = plot_left + idx as f32 * plot_width / visible_bars.len() as f32;
+                    let mut y = plot_top;
+                    while y < plot_top + price_area_h {
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(x), px(y)), size(px(1.0), px(2.0))),
+                            with_alpha(MUTED, 0.48),
+                        ));
+                        y += 6.0;
+                    }
+                    let label = SharedString::from("WK");
+                    let run = TextRun {
+                        len: label.len(),
+                        font: font("sans-serif"),
+                        color: with_alpha(MUTED, 0.8).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window
+                        .text_system()
+                        .shape_line(label, px(8.0), &[run], None);
+                    let _ = line.paint(
+                        point(px(x + 2.0), px(plot_top + 2.0)),
+                        px(10.0),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
                 }
             }
 
@@ -3686,5 +3848,40 @@ mod tests {
         assert!(!fixture.is_empty());
         assert!(fixture.iter().all(|b| b.volume == 0.0));
         assert!(fixture.iter().all(|b| b.high >= b.low));
+    }
+
+    #[::core::prelude::v1::test]
+    fn demarker_timeframe_rules_cover_all_timeframes() {
+        assert!(sessions_allowed_for_tf(Timeframe::M5));
+        assert!(sessions_allowed_for_tf(Timeframe::M15));
+        assert!(sessions_allowed_for_tf(Timeframe::H1));
+        assert!(!sessions_allowed_for_tf(Timeframe::H4));
+        assert!(!sessions_allowed_for_tf(Timeframe::D1));
+        assert!(!weekly_demarkers_allowed_for_tf(Timeframe::M5));
+        assert!(!weekly_demarkers_allowed_for_tf(Timeframe::M15));
+        assert!(weekly_demarkers_allowed_for_tf(Timeframe::H1));
+        assert!(weekly_demarkers_allowed_for_tf(Timeframe::H4));
+        assert!(!weekly_demarkers_allowed_for_tf(Timeframe::D1));
+    }
+
+    #[::core::prelude::v1::test]
+    fn weekly_demarker_indices_find_week_changes() {
+        assert!(weekly_demarker_indices(&[]).is_empty());
+        assert!(weekly_demarker_indices(&[sample_bar(0, 1., 1., 1., 1., 0.)]).is_empty());
+        let monday = 4 * 86_400;
+        assert!(weekly_demarker_indices(&[
+            sample_bar(monday, 1., 1., 1., 1., 0.),
+            sample_bar(monday + 86_400, 1., 1., 1., 1., 0.),
+        ])
+        .is_empty());
+        let friday = 8 * 86_400 + 20 * 3600;
+        let next_monday = 11 * 86_400;
+        assert_eq!(
+            weekly_demarker_indices(&[
+                sample_bar(friday, 1., 1., 1., 1., 0.),
+                sample_bar(next_monday, 1., 1., 1., 1., 0.),
+            ]),
+            vec![1]
+        );
     }
 }
