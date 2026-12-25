@@ -1272,7 +1272,13 @@ pub fn render_chart_panel<V: 'static>(
                 ),
         )
         .child(
-            tool_btn("chart-sess", "Sess")
+            tool_btn("chart-sess", "Session")
+                .whitespace_nowrap()
+                .px_3()
+                .tooltip(|_, cx| {
+                    cx.new(|_| DrawingTooltip("Toggle market session markers"))
+                        .into()
+                })
                 .when(state.show_session_demarcators, |e| e.text_color(ACCENT))
                 .on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| on_toggle_sessions(this, cx)),

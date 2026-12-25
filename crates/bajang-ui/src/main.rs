@@ -73,12 +73,31 @@ fn build_study_defs() -> Vec<StudyDef> {
     let mut defs = vec![
         session("London Open", august_london_study()),
         session("New York Open", august_new_york_study()),
-        session("June (Illustrative)", june_study()),
+        session("June (illustrative)", june_study()),
     ];
     for study in ExtraStudy::ALL {
         defs.push(extra(study.label(), study));
     }
     defs
+}
+
+fn default_session_for_symbol(symbol: &str) -> IbSession {
+    match symbol.to_ascii_uppercase().as_str() {
+        "US500" | "US30" => IbSession::NewYork,
+        "JP225" => IbSession::Asian,
+        _ => IbSession::London,
+    }
+}
+
+fn study_index_for_session(defs: &[StudyDef], session: IbSession) -> usize {
+    let label = match session {
+        IbSession::NewYork => "New York Open",
+        IbSession::Asian | IbSession::London => "London Open",
+    };
+    defs.iter()
+        .position(|def| def.label == label && def.study.is_some())
+        .or_else(|| defs.iter().position(|def| def.study.is_some()))
+        .unwrap_or(0)
 }
 
 // ----------------------------------------------------------- persistence ---
@@ -205,6 +224,39 @@ struct BajangApp {
 }
 
 impl BajangApp {
+    fn apply_asset_session(&mut self, idx: usize) {
+        let Some(asset) = nav_rail::safe_asset(idx) else {
+            return;
+        };
+        let session = default_session_for_symbol(asset.symbol);
+        self.stats_state.session = session;
+
+        let active_is_june = self
+            .defs
+            .get(self.active_study)
+            .is_some_and(|def| def.label == "June (illustrative)");
+        if !active_is_june {
+            self.active_study = study_index_for_session(&self.defs, session);
+            if let Some(study) = self.defs[self.active_study].study.as_ref() {
+                self.chart.on_study_changed(study);
+            }
+        }
+    }
+
+    fn normalize_active_study(&mut self) {
+        let valid_session_study = self
+            .defs
+            .get(self.active_study)
+            .is_some_and(|def| def.study.is_some());
+        if !valid_session_study {
+            let symbol = nav_rail::safe_asset(self.chart.symbol_index)
+                .map(|asset| asset.symbol)
+                .unwrap_or("XAUUSD");
+            self.active_study =
+                study_index_for_session(&self.defs, default_session_for_symbol(symbol));
+        }
+    }
+
     fn new(cx: &mut Context<Self>) -> Self {
         let mut storage_ready = false;
         let (store, mut entries, status) = match journal_store() {
@@ -235,14 +287,7 @@ impl BajangApp {
         entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         let stats = compute_journal_stats(&entries);
         let defs = build_study_defs();
-        let default_study = defs
-            .iter()
-            .position(|d| {
-                d.study
-                    .as_ref()
-                    .is_some_and(|study| study.study_key.contains("ny-open"))
-            })
-            .unwrap_or(0);
+        let default_study = study_index_for_session(&defs, default_session_for_symbol("XAUUSD"));
         let mut chart = ChartState::new(
             defs[default_study]
                 .study
@@ -278,11 +323,7 @@ impl BajangApp {
             chart.status_message = chart_notice;
         }
         let mut stats_state = stats_view::StatsState::default();
-        stats_state.session = if defs[default_study].label == "London Open" {
-            IbSession::London
-        } else {
-            IbSession::NewYork
-        };
+        stats_state.session = default_session_for_symbol("XAUUSD");
         let mut app = Self {
             defs,
             active_study: default_study,
@@ -332,6 +373,7 @@ impl BajangApp {
     }
 
     fn trigger_chart_fetch(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        self.normalize_active_study();
         let (gen, symbol, tf) = self.chart.begin_fetch();
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -604,9 +646,13 @@ impl BajangApp {
 
     /// Left study rail: clickable study list + active overlays.
     fn render_study_rail(&mut self, cx: &mut Context<Self>) -> Div {
-        let items = self.defs.iter().enumerate().fold(
-            div().flex().flex_col().gap_1(),
-            |col, (index, def)| {
+        self.normalize_active_study();
+        let items = self
+            .defs
+            .iter()
+            .enumerate()
+            .filter(|(_, def)| def.study.is_some())
+            .fold(div().flex().flex_col().gap_1(), |col, (index, def)| {
                 let active = index == self.active_study;
                 let title = def.label;
                 let (instrument, accent) = match &def.study {
@@ -677,8 +723,7 @@ impl BajangApp {
                         )
                         .on_click(listener),
                 )
-            },
-        );
+            });
         let active_style = self.defs[self.active_study].study.as_ref().map(study_style);
         let rail_accent = active_style
             .map(|style| style.accent)
@@ -1192,6 +1237,9 @@ impl BajangApp {
                     if nav_rail::safe_asset(idx).is_none() {
                         return;
                     }
+                    if this.chart.symbol_index != idx || this.stats_state.asset_idx != idx {
+                        this.apply_asset_session(idx);
+                    }
                     this.chart.symbol_index = idx;
                     this.stats_state.asset_idx = idx;
                     this.stats_state.window = window;
@@ -1205,6 +1253,9 @@ impl BajangApp {
                     cx.stop_propagation();
                     if nav_rail::safe_asset(idx).is_none() {
                         return;
+                    }
+                    if this.chart.symbol_index != idx || this.stats_state.asset_idx != idx {
+                        this.apply_asset_session(idx);
                     }
                     this.chart.symbol_index = idx;
                     this.stats_state.asset_idx = idx;
@@ -1508,9 +1559,13 @@ impl BajangApp {
                               _: &ClickEvent,
                               _: &mut Window,
                               cx: &mut Context<Self>| {
+                            let changed_asset = this.stats_state.asset_idx != idx;
                             this.stats_state.asset_idx = idx;
                             this.symbol_dropdown_open = false;
                             this.stats_state.ensure_loaded();
+                            if changed_asset {
+                                this.apply_asset_session(idx);
+                            }
                             if this.chart.symbol_index != idx {
                                 let old_key = drawings::DrawingStore::key(
                                     this.chart.active_symbol(),
@@ -1755,6 +1810,7 @@ impl BajangApp {
     }
 
     fn render_chart(&mut self, cx: &mut Context<Self>) -> Div {
+        self.normalize_active_study();
         let def = &self.defs[self.active_study];
         let active_study = def.study.as_ref().unwrap_or_else(|| {
             self.defs
@@ -1777,6 +1833,7 @@ impl BajangApp {
                 this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
                 if this.chart.symbol_index != idx {
+                    this.apply_asset_session(idx);
                     let old_key = drawings::DrawingStore::key(
                         this.chart.active_symbol(),
                         timeframe_label(this.chart.timeframe),
@@ -2557,8 +2614,8 @@ fn format_scanner_range(value: f64) -> String {
 
 #[cfg(test)]
 mod scanner_tests {
-    use super::{format_scanner_range, scanner_likely_outcome};
-    use bajang_core::ib_stats::IbStatsReport;
+    use super::{default_session_for_symbol, format_scanner_range, scanner_likely_outcome};
+    use bajang_core::ib_stats::{IbSession, IbStatsReport};
 
     fn report(
         total_days: usize,
@@ -2595,6 +2652,45 @@ mod scanner_tests {
     fn scanner_range_formats_finite_values_and_guards_invalid_values() {
         assert_eq!(format_scanner_range(1.256), "1.26");
         assert_eq!(format_scanner_range(f64::NAN), "—");
+    }
+
+    #[test]
+    fn default_session_maps_gold_and_forex_to_london() {
+        for symbol in ["XAUUSD", "EURUSD", "GBPUSD", "GBPJPY", "USDJPY", "DXY"] {
+            assert_eq!(
+                default_session_for_symbol(symbol),
+                IbSession::London,
+                "{symbol}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_session_maps_us_indices_to_new_york() {
+        for symbol in ["US500", "US30"] {
+            assert_eq!(
+                default_session_for_symbol(symbol),
+                IbSession::NewYork,
+                "{symbol}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_session_maps_european_indices_to_london() {
+        for symbol in ["DE40", "UK100"] {
+            assert_eq!(
+                default_session_for_symbol(symbol),
+                IbSession::London,
+                "{symbol}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_session_maps_japan_and_unknown_symbols() {
+        assert_eq!(default_session_for_symbol("JP225"), IbSession::Asian);
+        assert_eq!(default_session_for_symbol("unknown"), IbSession::London);
     }
 }
 
