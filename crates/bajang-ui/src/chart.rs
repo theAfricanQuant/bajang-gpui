@@ -1233,7 +1233,7 @@ pub fn render_chart_panel<V: 'static>(
             div()
                 .text_xs()
                 .text_color(MUTED)
-                .child(format!("Fortress M5 · {}", badge_label)),
+                .child("Fortress M5 · local"),
         )
         .child(
             div()
@@ -1308,7 +1308,6 @@ pub fn render_chart_panel<V: 'static>(
 
     // Symbol selector chips
     let presets = symbol_presets();
-    let dropdown_toggle = on_toggle_symbol_dropdown.clone();
     let symbol_chips = symbol_dropdown_open.then(|| {
         presets.iter().enumerate().fold(
             div()
@@ -1324,7 +1323,6 @@ pub fn render_chart_panel<V: 'static>(
             |row, (idx, preset)| {
                 let active = idx == state.symbol_index;
                 let cb = on_select_symbol.clone();
-                let toggle = dropdown_toggle.clone();
                 row.child(
                     div()
                         .id(format!("chart-sym-{idx}"))
@@ -1346,7 +1344,6 @@ pub fn render_chart_panel<V: 'static>(
                         })
                         .child(format!("{} · {}", preset.ticker, preset.label))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            toggle(this, cx);
                             cb(this, idx, cx);
                         })),
                 )
@@ -3211,12 +3208,15 @@ pub fn render_chart_panel<V: 'static>(
     .into_iter()
     .fold(
         div()
-            .w(px(48.))
+            .w(px(68.))
             .flex()
             .flex_col()
             .items_stretch()
             .gap_1()
-            .p_1(),
+            .p_1()
+            .bg(ROW_ALT)
+            .border_r_1()
+            .border_color(BORDER),
         |col, (tool, label)| {
             let cb = on_drawing_tool.clone();
             col.child(
@@ -3228,6 +3228,7 @@ pub fn render_chart_panel<V: 'static>(
                     .cursor_pointer()
                     .text_xs()
                     .text_center()
+                    .whitespace_nowrap()
                     .when(active_drawing.tool == tool, |e| {
                         e.bg(ACCENT).text_color(ACCENT_DARK)
                     })
@@ -3240,13 +3241,21 @@ pub fn render_chart_panel<V: 'static>(
         },
     );
     let drawing_strip = drawing_strip
-        .child(tool_btn("drawing-undo", "Undo").on_click(cx.listener({
-            let cb = on_drawing_edit.clone();
-            move |this, _: &ClickEvent, _, cx| cb(this, false, cx)
-        })))
-        .child(tool_btn("drawing-clear", "Clear").on_click(
-            cx.listener(move |this, _: &ClickEvent, _, cx| on_drawing_edit(this, true, cx)),
-        ));
+        .child(
+            tool_btn("drawing-undo", "Undo")
+                .whitespace_nowrap()
+                .on_click(cx.listener({
+                    let cb = on_drawing_edit.clone();
+                    move |this, _: &ClickEvent, _, cx| cb(this, false, cx)
+                })),
+        )
+        .child(
+            tool_btn("drawing-clear", "Clear")
+                .whitespace_nowrap()
+                .on_click(
+                    cx.listener(move |this, _: &ClickEvent, _, cx| on_drawing_edit(this, true, cx)),
+                ),
+        );
 
     // Bottom status bar
     let status_text = state.status_message.clone().unwrap_or_else(|| {
