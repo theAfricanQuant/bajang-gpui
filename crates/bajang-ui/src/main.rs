@@ -207,6 +207,8 @@ impl Render for SimpleTooltip {
 struct BajangApp {
     defs: Vec<StudyDef>,
     active_study: usize,
+    london_open_enabled: bool,
+    ny_open_enabled: bool,
     center_view: AppView,
     studies_open: bool,
     ib_dropdown_open: bool,
@@ -240,6 +242,8 @@ impl BajangApp {
         self.stats_state.session = session;
 
         self.active_study = study_index_for_session(&self.defs, session);
+        self.london_open_enabled = session != IbSession::NewYork;
+        self.ny_open_enabled = session == IbSession::NewYork;
         if let Some(study) = self.defs[self.active_study].study.as_ref() {
             self.chart.on_study_changed(study);
         }
@@ -329,6 +333,8 @@ impl BajangApp {
         let mut app = Self {
             defs,
             active_study: default_study,
+            london_open_enabled: true,
+            ny_open_enabled: false,
             center_view: AppView::Chart,
             studies_open: true,
             ib_dropdown_open: false,
@@ -667,6 +673,11 @@ impl BajangApp {
             .fold(div().flex().flex_col().gap_1(), |col, (index, def)| {
                 let active = index == self.active_study;
                 let title = def.label;
+                let session_enabled = match def.label {
+                    "London Open" => self.london_open_enabled,
+                    "New York Open" => self.ny_open_enabled,
+                    _ => active,
+                };
                 let (instrument, accent) = match &def.study {
                     Some(study) => (
                         if def.label == "New York Open" {
@@ -681,13 +692,30 @@ impl BajangApp {
                         def.extra.map(|e| e.accent()).unwrap_or(ACCENT),
                     ),
                 };
+                let session_label = def.label;
                 let listener = cx.listener(
                     move |this: &mut Self,
                           _: &ClickEvent,
                           _: &mut Window,
                           cx: &mut Context<Self>| {
                         this.chart.demarkers_open = false;
-                        this.active_study = index;
+                        if session_label == "London Open" {
+                            this.london_open_enabled = !this.london_open_enabled;
+                            if this.london_open_enabled {
+                                this.active_study = index;
+                            } else if this.ny_open_enabled {
+                                this.active_study =
+                                    study_index_for_session(&this.defs, IbSession::NewYork);
+                            }
+                        } else if session_label == "New York Open" {
+                            this.ny_open_enabled = !this.ny_open_enabled;
+                            if this.ny_open_enabled {
+                                this.active_study = index;
+                            } else if this.london_open_enabled {
+                                this.active_study =
+                                    study_index_for_session(&this.defs, IbSession::London);
+                            }
+                        }
                         this.status = None;
                         if let Some(study) = &this.defs[index].study {
                             this.chart.on_study_changed(study);
@@ -706,8 +734,10 @@ impl BajangApp {
                         .py_2()
                         .rounded_md()
                         .cursor_pointer()
-                        .when(active, |el| el.bg(CARD).border_l_2().border_color(accent))
-                        .when(!active, |el| {
+                        .when(session_enabled, |el| {
+                            el.bg(CARD).border_l_2().border_color(accent)
+                        })
+                        .when(!session_enabled, |el| {
                             el.text_color(MUTED).hover(|el| el.bg(ROW_ALT))
                         })
                         .child(
@@ -1975,9 +2005,22 @@ impl BajangApp {
                 .find_map(|d| d.study.as_ref())
                 .expect("at least one session study is always defined")
         });
+        let enabled_studies: Vec<&Study> = self
+            .defs
+            .iter()
+            .filter_map(|d| {
+                let enabled = match d.label {
+                    "London Open" => self.london_open_enabled,
+                    "New York Open" => self.ny_open_enabled,
+                    _ => false,
+                };
+                enabled.then_some(d.study.as_ref()).flatten()
+            })
+            .collect();
         render_chart_panel(
             &self.chart,
             active_study,
+            &enabled_studies,
             def.extra,
             self.symbol_dropdown_open,
             cx,
