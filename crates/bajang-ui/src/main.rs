@@ -824,7 +824,8 @@ impl BajangApp {
                         })
                         .child(
                             div()
-                                .size(px(6.))
+                                .w(px(6.))
+                                .h(px(6.))
                                 .flex_shrink_0()
                                 .rounded_full()
                                 .when(active, |el| el.bg(accent))

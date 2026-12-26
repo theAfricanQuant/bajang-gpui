@@ -286,9 +286,11 @@ impl ChartViewport {
             self.offset_from_end = 0;
             return;
         }
-        let max_vis = MAX_VISIBLE_BARS.min(total_bars);
-        let min_vis = MIN_VISIBLE_BARS.min(total_bars);
-        self.visible_count = self.visible_count.clamp(min_vis, max_vis);
+        let max_vis = MAX_VISIBLE_BARS;
+        // Keep the requested zoom while a short placeholder dataset is
+        // visible. The real bars may arrive asynchronously; visible_range()
+        // caps indexing to the available data.
+        self.visible_count = self.visible_count.clamp(MIN_VISIBLE_BARS, max_vis);
         let max_offset = total_bars.saturating_sub(self.visible_count);
         self.offset_from_end = self.offset_from_end.min(max_offset);
     }
@@ -1102,7 +1104,7 @@ pub fn render_chart_panel<V: 'static>(
     }
     let extra_data: Option<ExtraStudyData> =
         active_extra.map(|_| ExtraStudyData::compute_with_ib_bars(&state.bars, state.ib_bars));
-    let (overlay_style, study_badge_text) = match active_extra {
+    let (overlay_style, mut study_badge_text) = match active_extra {
         Some(es) => {
             let accent = es.accent();
             (
@@ -1197,11 +1199,45 @@ pub fn render_chart_panel<V: 'static>(
             format_header_badge(active_study, &overlay_comp, state.ib_bars, format_price),
         ),
     };
-    let london_enabled = active_extra.is_none()
+    if volatility_breakout {
+        let bars = state.raw_m5.as_deref().unwrap_or(&state.bars);
+        let days = aggregate_ny_days(&crate::extra_studies::to_ohlcv_bars(bars));
+        let latest = crate::overlays::compute_breakout_days(&days, base_anchor, active_stretch)
+            .last()
+            .copied();
+        study_badge_text = match latest.and_then(|day| day.base.map(|base| (base, day.offset))) {
+            Some((base, Some(offset))) => {
+                let k = match active_stretch {
+                    StretchSpec::None => None,
+                    StretchSpec::WilliamsPriorDayRange { multiple }
+                    | StretchSpec::WilderAtr { multiple, .. }
+                    | StretchSpec::SheldonKnightThreeDayRange { multiple }
+                    | StretchSpec::TobyCrabelTenDayOpenExtreme { multiple } => Some(multiple),
+                };
+                match k {
+                    Some(k) => format!(
+                        "VB · {} · {} (k={k})",
+                        format_price(base),
+                        format_price(base + offset)
+                    ),
+                    None => format!(
+                        "VB · {} · {}",
+                        format_price(base),
+                        format_price(base + offset)
+                    ),
+                }
+            }
+            Some((base, None)) => format!("VB · {} · No offset", format_price(base)),
+            None => "VB · No data".to_string(),
+        };
+    }
+    let london_enabled = !volatility_breakout
+        && active_extra.is_none()
         && enabled_studies.iter().any(|study| {
             study.study_key.contains("london-open") || study.study_key.contains("ldn-open")
         });
-    let new_york_enabled = active_extra.is_none()
+    let new_york_enabled = !volatility_breakout
+        && active_extra.is_none()
         && enabled_studies.iter().any(|study| {
             study.study_key.contains("ny-open") || study.study_key.contains("new-york-open")
         });
@@ -1251,7 +1287,7 @@ pub fn render_chart_panel<V: 'static>(
             .and_then(|ov| ib_study_status(ov, &state.bars))
             .map(status_meta),
     };
-    if london_enabled && new_york_enabled {
+    if volatility_breakout || (london_enabled && new_york_enabled) {
         status_pill = None;
     }
     let session_outcome = |outcome: Outcome| match outcome {
@@ -1930,19 +1966,21 @@ pub fn render_chart_panel<V: 'static>(
                     .tooltip(move |_, cx| cx.new(|_| DrawingTooltip(tooltip)).into()),
             )
         })
-        .when_some(ib_color_badge, |el, (label, tint)| {
-            el.child(
-                div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .whitespace_nowrap()
-                    .bg(ROW_ALT)
-                    .text_color(tint)
-                    .child(format!("{label} IB")),
-            )
+        .when(!volatility_breakout, |el| {
+            el.when_some(ib_color_badge, |el, (label, tint)| {
+                el.child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .whitespace_nowrap()
+                        .bg(ROW_ALT)
+                        .text_color(tint)
+                        .child(format!("{label} IB")),
+                )
+            })
         })
         .when_some(status_pill, |el, (label, fg, bg)| {
             el.child(
@@ -1958,24 +1996,26 @@ pub fn render_chart_panel<V: 'static>(
                     .child(label),
             )
         })
-        .when_some(overlay_status_chip, |el, chip| {
-            el.child(
-                div()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_md()
-                    .text_xs()
-                    .whitespace_nowrap()
-                    .bg(ROW_ALT)
-                    .border_1()
-                    .border_color(BORDER)
-                    .text_color(if overlay_comp.is_illustrative {
-                        overlay_style.accent
-                    } else {
-                        MUTED
-                    })
-                    .child(chip),
-            )
+        .when(!volatility_breakout, |el| {
+            el.when_some(overlay_status_chip, |el, chip| {
+                el.child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .bg(ROW_ALT)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_color(if overlay_comp.is_illustrative {
+                            overlay_style.accent
+                        } else {
+                            MUTED
+                        })
+                        .child(chip),
+                )
+            })
         })
         .child(tf_pills)
         .child(controls);
@@ -4341,6 +4381,9 @@ mod tests {
     fn default_viewport_is_about_one_5m_ny_day() {
         assert_eq!(ChartViewport::default().visible_count, 290);
         let mut viewport = ChartViewport::default();
+        viewport.clamp(50);
+        assert_eq!(viewport.visible_count, 290);
+        assert_eq!(viewport.visible_range(50), 0..50);
         viewport.reset();
         assert_eq!(viewport.visible_count, 290);
     }
