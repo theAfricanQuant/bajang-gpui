@@ -24,6 +24,20 @@ use std::rc::Rc;
 
 const MAX_STATS_REPORT_CACHE_ENTRIES: usize = 64;
 
+fn insert_bounded_report<T>(
+    cache: &RefCell<HashMap<String, Rc<T>>>,
+    key: String,
+    report: T,
+) -> Rc<T> {
+    let report = Rc::new(report);
+    let mut entries = cache.borrow_mut();
+    if entries.len() >= MAX_STATS_REPORT_CACHE_ENTRIES {
+        entries.clear();
+    }
+    entries.insert(key, Rc::clone(&report));
+    report
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct CacheKey {
     asset_idx: usize,
@@ -469,18 +483,18 @@ impl StatsState {
                 .err()
                 .map(|e| format!("Fortress data unavailable: {e}"));
             self.source_label = format!("Fortress M5 · {}", FORTRESS_ASSETS[self.asset_idx].symbol);
-            self.data_revision = self.data_revision.wrapping_add(1);
-            self.volatility_breakout_cache.borrow_mut().clear();
-            self.ib_report_cache.borrow_mut().clear();
-            self.gap_fill_cache.borrow_mut().clear();
-            self.opening_candle_cache.borrow_mut().clear();
-            self.power_hour_cache.borrow_mut().clear();
         }
         let key = CacheKey {
             asset_idx: asset_idx.min(FORTRESS_ASSETS.len() - 1),
             window: window.into(),
         };
         self.cache.insert(key, result);
+        self.data_revision = self.data_revision.wrapping_add(1);
+        self.volatility_breakout_cache.borrow_mut().clear();
+        self.ib_report_cache.borrow_mut().clear();
+        self.gap_fill_cache.borrow_mut().clear();
+        self.opening_candle_cache.borrow_mut().clear();
+        self.power_hour_cache.borrow_mut().clear();
     }
 
     pub fn volatility_breakout_report(
@@ -501,15 +515,11 @@ impl StatsState {
         if let Some(report) = self.volatility_breakout_cache.borrow().get(&key) {
             return Rc::clone(report);
         }
-        let report = Rc::new(compute_volatility_breakout_report(
-            bars, pair, anchor, stretch, filter,
-        ));
-        let mut cache = self.volatility_breakout_cache.borrow_mut();
-        if cache.len() >= MAX_STATS_REPORT_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, Rc::clone(&report));
-        report
+        insert_bounded_report(
+            &self.volatility_breakout_cache,
+            key,
+            compute_volatility_breakout_report(bars, pair, anchor, stretch, filter),
+        )
     }
 
     pub fn ib_report(
@@ -542,13 +552,7 @@ impl StatsState {
                 .collect::<Vec<_>>();
             compute_ib_stats_with_stretch(bars, session, ib_bars, weekday, &stretches)
         };
-        let report = Rc::new(report);
-        let mut cache = self.ib_report_cache.borrow_mut();
-        if cache.len() >= MAX_STATS_REPORT_CACHE_ENTRIES {
-            cache.clear();
-        }
-        cache.insert(key, Rc::clone(&report));
-        report
+        insert_bounded_report(&self.ib_report_cache, key, report)
     }
 
     pub fn gap_fill_report(&self, bars: &[OhlcvBar]) -> Rc<GapFillStatsReport> {
@@ -562,11 +566,7 @@ impl StatsState {
         if let Some(report) = self.gap_fill_cache.borrow().get(&key) {
             return Rc::clone(report);
         }
-        let report = Rc::new(compute_gap_fill_stats(bars));
-        self.gap_fill_cache
-            .borrow_mut()
-            .insert(key, Rc::clone(&report));
-        report
+        insert_bounded_report(&self.gap_fill_cache, key, compute_gap_fill_stats(bars))
     }
 
     pub fn opening_candle_report(
@@ -584,11 +584,11 @@ impl StatsState {
         if let Some(report) = self.opening_candle_cache.borrow().get(&key) {
             return Rc::clone(report);
         }
-        let report = Rc::new(compute_opening_candle_stats(bars, ib_bars));
-        self.opening_candle_cache
-            .borrow_mut()
-            .insert(key, Rc::clone(&report));
-        report
+        insert_bounded_report(
+            &self.opening_candle_cache,
+            key,
+            compute_opening_candle_stats(bars, ib_bars),
+        )
     }
 
     pub fn power_hour_report(
@@ -606,11 +606,11 @@ impl StatsState {
         if let Some(report) = self.power_hour_cache.borrow().get(&key) {
             return Rc::clone(report);
         }
-        let report = Rc::new(compute_power_hour_report(bars, weekday));
-        self.power_hour_cache
-            .borrow_mut()
-            .insert(key, Rc::clone(&report));
-        report
+        insert_bounded_report(
+            &self.power_hour_cache,
+            key,
+            compute_power_hour_report(bars, weekday),
+        )
     }
 
     pub fn ensure_loaded(&mut self) {
@@ -2015,6 +2015,11 @@ mod tests {
         assert!(!std::rc::Rc::ptr_eq(&first, &changed_filter));
 
         state.cache_result(0, crate::stats_view::StatsWindow::OneYear, Ok(bars.clone()));
+        state.cache_result(
+            1,
+            crate::stats_view::StatsWindow::ThreeYears,
+            Ok(bars.clone()),
+        );
         let changed_data = state.volatility_breakout_report(
             &bars,
             crate::stats_view::SessionPair::UsRth,
@@ -2023,6 +2028,74 @@ mod tests {
             BreakoutFilter::None,
         );
         assert!(!std::rc::Rc::ptr_eq(&first, &changed_data));
+
+        let ib = state.ib_report(
+            &bars,
+            crate::stats_view::IbSession::NewYork,
+            12,
+            None,
+            StretchSpec::None,
+        );
+        assert!(std::rc::Rc::ptr_eq(
+            &ib,
+            &state.ib_report(
+                &bars,
+                crate::stats_view::IbSession::NewYork,
+                12,
+                None,
+                StretchSpec::None,
+            )
+        ));
+        let gap = state.gap_fill_report(&bars);
+        assert!(std::rc::Rc::ptr_eq(&gap, &state.gap_fill_report(&bars)));
+        let opening = state.opening_candle_report(&bars, 12);
+        assert!(std::rc::Rc::ptr_eq(
+            &opening,
+            &state.opening_candle_report(&bars, 12)
+        ));
+        let power = state.power_hour_report(&bars, None);
+        assert!(std::rc::Rc::ptr_eq(
+            &power,
+            &state.power_hour_report(&bars, None)
+        ));
+
+        // Replacing a non-active asset/window cache entry must invalidate the
+        // report caches too, even though the visible selection did not change.
+        state.cache_result(
+            1,
+            crate::stats_view::StatsWindow::ThreeYears,
+            Ok(bars.clone()),
+        );
+        assert!(!std::rc::Rc::ptr_eq(
+            &ib,
+            &state.ib_report(
+                &bars,
+                crate::stats_view::IbSession::NewYork,
+                12,
+                None,
+                StretchSpec::None,
+            )
+        ));
+        assert!(!std::rc::Rc::ptr_eq(&gap, &state.gap_fill_report(&bars)));
+        assert!(!std::rc::Rc::ptr_eq(
+            &opening,
+            &state.opening_candle_report(&bars, 12)
+        ));
+        assert!(!std::rc::Rc::ptr_eq(
+            &power,
+            &state.power_hour_report(&bars, None)
+        ));
+    }
+
+    #[test]
+    fn report_cache_insertions_evict_at_the_shared_capacity() {
+        let cache = std::cell::RefCell::new(std::collections::HashMap::new());
+        for i in 0..=crate::stats_view::MAX_STATS_REPORT_CACHE_ENTRIES {
+            crate::stats_view::insert_bounded_report(&cache, i.to_string(), i);
+        }
+        let cache = cache.borrow();
+        assert!(cache.len() <= crate::stats_view::MAX_STATS_REPORT_CACHE_ENTRIES);
+        assert!(!cache.contains_key("0"));
     }
 
     #[test]

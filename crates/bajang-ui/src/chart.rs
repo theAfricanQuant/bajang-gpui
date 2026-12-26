@@ -857,6 +857,23 @@ fn cached_bar_vectors(state: &ChartState) -> (Rc<Vec<Bar>>, Rc<Vec<Bar>>) {
     (bars, raw)
 }
 
+fn cached_extra_data(state: &ChartState, study: ExtraStudy) -> Rc<ExtraStudyData> {
+    let key = format!("{}:{study:?}:{}", state.data_revision, state.ib_bars);
+    if let Some(data) = state.render_cache.borrow().extra.get(&key) {
+        return Rc::clone(data);
+    }
+    let data = Rc::new(ExtraStudyData::compute_with_ib_bars(
+        &state.bars,
+        state.ib_bars,
+    ));
+    let mut cache = state.render_cache.borrow_mut();
+    if cache.extra.len() >= MAX_RENDER_CACHE_ENTRIES {
+        cache.extra.clear();
+    }
+    cache.extra.insert(key, Rc::clone(&data));
+    data
+}
+
 fn cached_indicator_data(state: &ChartState) -> Rc<IndicatorRenderData> {
     let key = format!("{}:{:?}", state.data_revision, state.indicators.items);
     if let Some(value) = state.render_cache.borrow().indicators.get(&key) {
@@ -952,7 +969,12 @@ fn cached_indicator_data(state: &ChartState) -> Rc<IndicatorRenderData> {
 }
 
 fn cached_stretch_values(state: &ChartState, spec: StretchSpec) -> Rc<Vec<(i64, Option<f64>)>> {
-    let key = format!("{}:{spec:?}", state.data_revision);
+    let key = format!(
+        "{}:{spec:?}:{}:{}",
+        state.data_revision,
+        state.raw_m5.is_some(),
+        state.raw_m5.as_ref().map_or(0, Vec::len)
+    );
     if let Some(value) = state.render_cache.borrow().stretches.get(&key) {
         return Rc::clone(value);
     }
@@ -981,8 +1003,10 @@ fn cached_chart_breakouts(
     filter: BreakoutFilter,
 ) -> Rc<Vec<crate::overlays::BreakoutSegment>> {
     let key = format!(
-        "{}:{anchor:?}:{stretch:?}:{pair:?}:{filter:?}",
-        state.data_revision
+        "{}:{anchor:?}:{stretch:?}:{pair:?}:{filter:?}:{}:{}",
+        state.data_revision,
+        state.raw_m5.is_some(),
+        state.raw_m5.as_ref().map_or(0, Vec::len)
     );
     if let Some(value) = state.render_cache.borrow().breakouts.get(&key) {
         return Rc::clone(value);
@@ -1001,6 +1025,12 @@ fn cached_chart_breakouts(
 }
 
 impl ChartState {
+    /// Drop cached M5 bars before starting a new symbol fetch.
+    pub fn clear_raw_m5(&mut self) {
+        self.raw_m5 = None;
+        self.data_revision = self.data_revision.wrapping_add(1);
+    }
+
     pub fn resample_cached(&mut self, tf: Timeframe) -> bool {
         let Some(raw) = self.raw_m5.as_ref() else {
             return false;
@@ -1363,22 +1393,8 @@ pub fn render_chart_panel<V: 'static>(
         }),
         None => cached_overlay_computation(state, tf, enabled_studies, is_offline),
     };
-    let extra_data: Option<Rc<ExtraStudyData>> = active_extra.map(|study| {
-        let key = format!("{}:{study:?}:{}", state.data_revision, state.ib_bars);
-        if let Some(data) = state.render_cache.borrow().extra.get(&key) {
-            return Rc::clone(data);
-        }
-        let data = Rc::new(ExtraStudyData::compute_with_ib_bars(
-            &state.bars,
-            state.ib_bars,
-        ));
-        let mut cache = state.render_cache.borrow_mut();
-        if cache.extra.len() >= MAX_RENDER_CACHE_ENTRIES {
-            cache.extra.clear();
-        }
-        cache.extra.insert(key, Rc::clone(&data));
-        data
-    });
+    let extra_data: Option<Rc<ExtraStudyData>> =
+        active_extra.map(|study| cached_extra_data(state, study));
     let (overlay_style, mut study_badge_text) = match active_extra {
         Some(es) => {
             let accent = es.accent();
@@ -4510,6 +4526,52 @@ mod tests {
         chart.indicators_open = !chart.indicators_open;
         let indicator_after_dropdown = cached_indicator_data(&chart);
         assert!(Rc::ptr_eq(&indicator_first, &indicator_after_dropdown));
+
+        chart.raw_m5 = Some(vec![sample_bar(0, 10.0, 12.0, 9.0, 11.0, 1.0)]);
+        let stretch_before_clear =
+            cached_stretch_values(&chart, StretchSpec::WilliamsPriorDayRange { multiple: 0.5 });
+        let breakout_before_clear = cached_chart_breakouts(
+            &chart,
+            ReferenceAnchor::TodayOpen,
+            StretchSpec::WilliamsPriorDayRange { multiple: 0.5 },
+            bajang_core::sessions::SessionPair::UsRth,
+            BreakoutFilter::None,
+        );
+        let (bars_before_clear, raw_before_clear) = cached_bar_vectors(&chart);
+        let extra_before_clear = cached_extra_data(&chart, ExtraStudy::InsideBars);
+        assert!(Rc::ptr_eq(
+            &bars_before_clear,
+            &cached_bar_vectors(&chart).0
+        ));
+        assert!(Rc::ptr_eq(&raw_before_clear, &cached_bar_vectors(&chart).1));
+        assert!(Rc::ptr_eq(
+            &extra_before_clear,
+            &cached_extra_data(&chart, ExtraStudy::InsideBars)
+        ));
+
+        chart.clear_raw_m5();
+        assert!(chart.raw_m5.is_none());
+        assert!(!Rc::ptr_eq(
+            &stretch_before_clear,
+            &cached_stretch_values(&chart, StretchSpec::WilliamsPriorDayRange { multiple: 0.5 })
+        ));
+        assert!(!Rc::ptr_eq(
+            &breakout_before_clear,
+            &cached_chart_breakouts(
+                &chart,
+                ReferenceAnchor::TodayOpen,
+                StretchSpec::WilliamsPriorDayRange { multiple: 0.5 },
+                bajang_core::sessions::SessionPair::UsRth,
+                BreakoutFilter::None,
+            )
+        ));
+        let (bars_after_clear, raw_after_clear) = cached_bar_vectors(&chart);
+        assert!(!Rc::ptr_eq(&bars_before_clear, &bars_after_clear));
+        assert!(!Rc::ptr_eq(&raw_before_clear, &raw_after_clear));
+        assert!(!Rc::ptr_eq(
+            &extra_before_clear,
+            &cached_extra_data(&chart, ExtraStudy::InsideBars)
+        ));
 
         let mut changed_study = study.clone();
         changed_study.cutoff_time = "09:30".into();

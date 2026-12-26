@@ -896,10 +896,7 @@ pub fn compute_overlays(
             .min(close_ts);
         let range_bars = ib_end_idx.saturating_sub(ib_start_idx);
         let session_len = close_idx - ib_start_idx;
-        if (!asian_range && session_len < ib_bars)
-            || range_bars == 0
-            || range_bars > session_len
-        {
+        if (!asian_range && session_len < ib_bars) || range_bars == 0 || range_bars > session_len {
             saw_partial_session = true;
             continue;
         }

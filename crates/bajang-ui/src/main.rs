@@ -1661,15 +1661,23 @@ impl BajangApp {
                             .child("Studies"),
                     )
                     .when(!self.volatility_breakout, |el| el.child(ib_stepper))
-                    .when(self.volatility_breakout, |el| el.child(anchor_button).child(session_pair_button)),
+                    .when(self.volatility_breakout, |el| {
+                        el.child(anchor_button).child(session_pair_button)
+                    }),
             )
-            .when(!self.volatility_breakout, |el| el.when_some(ib_menu, |el, menu| el.child(menu)))
+            .when(!self.volatility_breakout, |el| {
+                el.when_some(ib_menu, |el, menu| el.child(menu))
+            })
             .when_some(anchor_menu, |el, menu| {
                 el.when(self.volatility_breakout, |el| el.child(deferred(menu)))
             })
-            .when_some(session_pair_menu, |el, menu| el.when(self.volatility_breakout, |el| el.child(deferred(menu))))
+            .when_some(session_pair_menu, |el, menu| {
+                el.when(self.volatility_breakout, |el| el.child(deferred(menu)))
+            })
             .when(self.volatility_breakout, |el| el.child(filter_button))
-            .when(self.volatility_breakout, |el| el.when_some(filter_menu, |el, menu| el.child(deferred(menu))))
+            .when(self.volatility_breakout, |el| {
+                el.when_some(filter_menu, |el, menu| el.child(deferred(menu)))
+            })
             .child(
                 div()
                     .id("studies-sidebar-scroll")
@@ -2031,7 +2039,7 @@ impl BajangApp {
                     this.chart.symbol_index = idx;
                     this.stats_state.asset_idx = idx;
                     this.stats_state.window = window;
-                    this.chart.raw_m5 = None;
+                    this.chart.clear_raw_m5();
                     this.chart.viewport.reset();
                     this.center_view = AppView::Chart;
                     (this.studies_open, this.journal_open) =
@@ -2050,7 +2058,7 @@ impl BajangApp {
                     this.chart.symbol_index = idx;
                     this.stats_state.asset_idx = idx;
                     this.stats_state.window = window;
-                    this.chart.raw_m5 = None;
+                    this.chart.clear_raw_m5();
                     this.chart.viewport.reset();
                     this.center_view = AppView::Stats;
                     (this.studies_open, this.journal_open) =
@@ -2393,7 +2401,7 @@ impl BajangApp {
                                 }
                                 this.drawing_drag = None;
                                 this.chart.symbol_index = idx;
-                                this.chart.raw_m5 = None;
+                                this.chart.clear_raw_m5();
                                 this.chart.viewport.reset();
                                 this.chart.hovered_bar_idx = None;
                                 this.trigger_chart_fetch(false, cx);
@@ -3179,7 +3187,7 @@ impl BajangApp {
                         drawings.selected = None;
                     }
                     this.chart.symbol_index = idx;
-                    this.chart.raw_m5 = None;
+                    this.chart.clear_raw_m5();
                     this.stats_state.asset_idx = idx;
                     this.stats_state.ensure_loaded();
                     this.chart.viewport.reset();
