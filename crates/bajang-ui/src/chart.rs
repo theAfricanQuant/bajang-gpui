@@ -4299,6 +4299,15 @@ mod tests {
     use super::*;
     use bajang_core::studies::august_london_study;
 
+    #[::core::prelude::v1::test]
+    fn asian_range_uses_existing_intraday_timeframe_gate() {
+        assert!(studies_allowed_for_tf(Timeframe::M5));
+        assert!(studies_allowed_for_tf(Timeframe::M15));
+        assert!(studies_allowed_for_tf(Timeframe::H1));
+        assert!(!studies_allowed_for_tf(Timeframe::H4));
+        assert!(!studies_allowed_for_tf(Timeframe::D1));
+    }
+
     fn test_overlay(session: &'static str, start: usize, end: usize) -> crate::overlays::IbOverlay {
         crate::overlays::IbOverlay {
             date: "2026-01-01".into(),
