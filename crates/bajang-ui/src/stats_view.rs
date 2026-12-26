@@ -173,9 +173,12 @@ pub fn compute_volatility_breakout_report(
     let mut previous: Option<(f64, f64, f64, f64)> = None;
     for date in dates {
         let (start, end) = session_pair_bounds_utc(pair, date);
-        let session: Vec<PairBar> = sorted
+        // `sorted` is chronological, so locate this window with two binary
+        // searches instead of filtering the entire history once per date.
+        let session_start = sorted.partition_point(|b| b.timestamp < start);
+        let session_end = sorted.partition_point(|b| b.timestamp < end);
+        let session: Vec<PairBar> = sorted[session_start..session_end]
             .iter()
-            .filter(|b| b.timestamp >= start && b.timestamp < end)
             .map(|b| PairBar {
                 ts: b.timestamp,
                 open: b.open,
