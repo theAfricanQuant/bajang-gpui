@@ -11,6 +11,111 @@ pub enum MarketSession {
     NewYork,
 }
 
+/// Trading session whose local open and close define a pair of UTC bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SessionPair {
+    UsRth,
+    UkRth,
+    DeRth,
+    JpRth,
+    NySession,
+    LondonSession,
+    AsianSession,
+}
+
+impl SessionPair {
+    pub const ALL: [Self; 7] = [
+        Self::UsRth,
+        Self::UkRth,
+        Self::DeRth,
+        Self::JpRth,
+        Self::NySession,
+        Self::LondonSession,
+        Self::AsianSession,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::UsRth => "US RTH",
+            Self::UkRth => "UK RTH",
+            Self::DeRth => "DE RTH",
+            Self::JpRth => "JP RTH",
+            Self::NySession => "NY",
+            Self::LondonSession => "LDN",
+            Self::AsianSession => "ASIA",
+        }
+    }
+}
+
+/// Selects the conventional trading hours for a known index, metal, or FX pair.
+pub fn default_session_pair_for_symbol(symbol: &str) -> SessionPair {
+    let symbol = symbol.to_ascii_uppercase();
+    if matches!(symbol.as_str(), "UK100" | "FTSE") {
+        SessionPair::UkRth
+    } else if matches!(symbol.as_str(), "DE40" | "DAX") {
+        SessionPair::DeRth
+    } else if matches!(symbol.as_str(), "JP225" | "NIKKEI") {
+        SessionPair::JpRth
+    } else if matches!(symbol.as_str(), "XAUUSD" | "GOLD") {
+        SessionPair::NySession
+    } else if is_fx_symbol(&symbol) {
+        SessionPair::LondonSession
+    } else {
+        SessionPair::UsRth
+    }
+}
+
+fn is_fx_symbol(symbol: &str) -> bool {
+    let compact: String = symbol.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    compact.len() == 6
+}
+
+/// Resolves local session bounds for a UTC civil date represented as days since epoch.
+pub fn session_pair_bounds_utc(pair: SessionPair, date: i64) -> (i64, i64) {
+    let (open_min, close_min, zone) = match pair {
+        SessionPair::UsRth => (570, 960, 0),
+        SessionPair::UkRth => (480, 990, 1),
+        SessionPair::DeRth => (540, 1050, 3),
+        SessionPair::JpRth => (540, 930, 2),
+        SessionPair::NySession => (570, 1020, 0),
+        SessionPair::LondonSession => (480, 990, 1),
+        SessionPair::AsianSession => (540, 1080, 2),
+    };
+    let open = pair_local_to_utc(date, open_min, zone);
+    let close = pair_local_to_utc(date, close_min, zone);
+    (open, close)
+}
+
+fn pair_local_to_utc(date: i64, minute: i64, zone: u8) -> i64 {
+    let base = date * DAY + minute * 60;
+    let offset_hours = match zone {
+        0 => {
+            if us_dst(base + 12 * 3600) {
+                -4
+            } else {
+                -5
+            }
+        }
+        1 => {
+            if uk_dst(base + 12 * 3600) {
+                1
+            } else {
+                0
+            }
+        }
+        2 => 9,
+        3 => {
+            if uk_dst(base + 12 * 3600) {
+                2
+            } else {
+                1
+            }
+        }
+        _ => unreachable!(),
+    };
+    base - offset_hours * 3600
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SessionBox {
     pub session: MarketSession,
@@ -155,6 +260,59 @@ mod tests {
     fn has_at(date: i64, session: MarketSession, time: i64) -> bool {
         let b = compute_session_boxes(&[bar(time, 2.0, 0.0)]);
         b.iter().any(|x| x.session == session && x.date_key == date)
+    }
+
+    #[test]
+    fn default_pairs_cover_indices_gold_and_fx() {
+        for symbol in ["US500", "US30", "NAS100", "SPX", "NDX", "SPY", "QQQ"] {
+            assert_eq!(default_session_pair_for_symbol(symbol), SessionPair::UsRth);
+        }
+        for symbol in ["UK100", "FTSE"] {
+            assert_eq!(default_session_pair_for_symbol(symbol), SessionPair::UkRth);
+        }
+        for symbol in ["DE40", "DAX"] {
+            assert_eq!(default_session_pair_for_symbol(symbol), SessionPair::DeRth);
+        }
+        for symbol in ["JP225", "NIKKEI"] {
+            assert_eq!(default_session_pair_for_symbol(symbol), SessionPair::JpRth);
+        }
+        assert_eq!(
+            default_session_pair_for_symbol("XAUUSD"),
+            SessionPair::NySession
+        );
+        for symbol in ["EURUSD", "GBPUSD", "EURGBP"] {
+            assert_eq!(
+                default_session_pair_for_symbol(symbol),
+                SessionPair::LondonSession
+            );
+        }
+    }
+
+    #[test]
+    fn pair_bounds_resolve_summer_and_winter_offsets() {
+        let day = |m, d| days_from_civil(2026, m, d);
+        let hour = 3600;
+        let check = |pair, m, expected_open, expected_close| {
+            let date = day(m, 15);
+            let (open, close) = session_pair_bounds_utc(pair, date);
+            assert_eq!(
+                (open - date * DAY, close - date * DAY),
+                (expected_open, expected_close),
+                "pair={pair:?}, month={m}"
+            );
+        };
+        check(SessionPair::UsRth, 7, 13 * hour + 30 * 60, 20 * hour);
+        check(SessionPair::UsRth, 12, 14 * hour + 30 * 60, 21 * hour);
+        check(SessionPair::NySession, 7, 13 * hour + 30 * 60, 21 * hour);
+        check(SessionPair::NySession, 12, 14 * hour + 30 * 60, 22 * hour);
+        check(SessionPair::UkRth, 7, 7 * hour, 15 * hour + 30 * 60);
+        check(SessionPair::UkRth, 12, 8 * hour, 16 * hour + 30 * 60);
+        check(SessionPair::DeRth, 7, 7 * hour, 15 * hour + 30 * 60);
+        check(SessionPair::DeRth, 12, 8 * hour, 16 * hour + 30 * 60);
+        check(SessionPair::JpRth, 7, 0, 6 * hour + 30 * 60);
+        check(SessionPair::JpRth, 12, 0, 6 * hour + 30 * 60);
+        check(SessionPair::AsianSession, 7, 0, 9 * hour);
+        check(SessionPair::AsianSession, 12, 0, 9 * hour);
     }
 
     #[test]
