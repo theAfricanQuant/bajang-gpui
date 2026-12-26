@@ -508,4 +508,36 @@ mod tests {
         assert_eq!(first[1], changed_future[1]);
         assert_eq!(changed_future[2], Some(d[1].high));
     }
+
+    #[test]
+    fn prior_close_is_last_bar_before_ny_close_in_est_and_edt() {
+        fn bar(ts: i64, open: f64, close: f64) -> OhlcvBar {
+            OhlcvBar {
+                timestamp: ts,
+                open,
+                high: open.max(close),
+                low: open.min(close),
+                close,
+                volume: 1.0,
+            }
+        }
+        for (day, close_utc_hour) in [
+            (days_from_civil(2026, 2, 10), 22),
+            (days_from_civil(2026, 7, 8), 21),
+        ] {
+            let ny_close = day * DAY + close_utc_hour * 3600;
+            let bars = vec![
+                bar(ny_close - 300, 100.0, 101.0), // final completed bar before 17:00 ET
+                bar(ny_close, 102.0, 103.0),       // 17:00 bar opens the next NY day
+                bar(ny_close + 300, 104.0, 105.0),
+            ];
+            let days = aggregate_ny_days(&bars);
+            assert_eq!(days.len(), 2);
+            assert_eq!(days[0].close, 101.0);
+            assert_eq!(
+                compute_reference_prices(&days, ReferenceAnchor::PriorClose),
+                vec![None, Some(101.0)]
+            );
+        }
+    }
 }
