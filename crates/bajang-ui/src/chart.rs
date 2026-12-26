@@ -15,7 +15,8 @@ use bajang_core::indicators::{
 use bajang_core::patterns::CandleDirection;
 use bajang_core::power_hour::PowerHourOutcome;
 use bajang_core::stretch::{
-    aggregate_ny_days, compute_stretch_series, ReferenceAnchor, StretchSpec,
+    aggregate_ny_days, compute_stretch_series, evaluate_breakout_filters, BreakoutFilter,
+    ReferenceAnchor, StretchSpec,
 };
 use bajang_core::studies::{Outcome, Study};
 use bajang_data::fortress::{load_fortress_bars, resample_bars, StatsWindow, FORTRESS_ASSETS};
@@ -65,9 +66,18 @@ fn compute_chart_breakouts(
     anchor: ReferenceAnchor,
     stretch: StretchSpec,
     pair: bajang_core::sessions::SessionPair,
+    filter: BreakoutFilter,
 ) -> Vec<crate::overlays::BreakoutSegment> {
     let days = aggregate_ny_days(bars);
+    let keep: std::collections::HashSet<i64> = days
+        .iter()
+        .zip(evaluate_breakout_filters(&days, filter))
+        .filter_map(|(day, pass)| pass.then_some(day.day_key))
+        .collect();
     crate::overlays::compute_breakout_segments(bars, &days, anchor, stretch, pair)
+        .into_iter()
+        .filter(|segment| keep.contains(&segment.day_key))
+        .collect()
 }
 
 use crate::persist::ChartTemplate;
@@ -1034,6 +1044,7 @@ pub fn render_chart_panel<V: 'static>(
     active_extra: Option<ExtraStudy>,
     symbol_dropdown_open: bool,
     active_stretch: StretchSpec,
+    active_filter: BreakoutFilter,
     volatility_breakout: bool,
     base_anchor: ReferenceAnchor,
     session_pair: bajang_core::sessions::SessionPair,
@@ -1219,6 +1230,7 @@ pub fn render_chart_panel<V: 'static>(
             base_anchor,
             active_stretch,
             session_pair,
+            active_filter,
         )
         .last()
         .copied();
@@ -1226,7 +1238,15 @@ pub fn render_chart_panel<V: 'static>(
             Some(day) => {
                 let base = day.base;
                 let offset = day.offset;
-                let label = format!("{} VB", session_pair.label());
+                let filter_label = match active_filter {
+                    BreakoutFilter::None => "",
+                    BreakoutFilter::Nr4 => " · NR4",
+                    BreakoutFilter::Nr7 => " · NR7",
+                    BreakoutFilter::InsideDay => " · Inside",
+                    BreakoutFilter::Adx14Above20 => " · ADX>20",
+                    BreakoutFilter::Adx14Below20 => " · ADX<20",
+                };
+                let label = format!("{} VB{}", session_pair.label(), filter_label);
                 let k = match active_stretch {
                     StretchSpec::None => None,
                     StretchSpec::WilliamsPriorDayRange { multiple }
@@ -1249,7 +1269,14 @@ pub fn render_chart_panel<V: 'static>(
                     ),
                 }
             }
-            None => "VB · No data".to_string(),
+            None => match active_filter {
+                BreakoutFilter::None => "VB · No data".to_string(),
+                BreakoutFilter::Nr4 => "VB · NR4 · No data".to_string(),
+                BreakoutFilter::Nr7 => "VB · NR7 · No data".to_string(),
+                BreakoutFilter::InsideDay => "VB · Inside · No data".to_string(),
+                BreakoutFilter::Adx14Above20 => "VB · ADX>20 · No data".to_string(),
+                BreakoutFilter::Adx14Below20 => "VB · ADX<20 · No data".to_string(),
+            },
         };
     }
     let london_enabled = !volatility_breakout
@@ -2457,7 +2484,13 @@ pub fn render_chart_panel<V: 'static>(
         {
             let bars = state.raw_m5.as_deref().unwrap_or(&state.bars);
             let source = crate::extra_studies::to_ohlcv_bars(bars);
-            compute_chart_breakouts(&source, base_anchor, active_stretch, session_pair)
+            compute_chart_breakouts(
+                &source,
+                base_anchor,
+                active_stretch,
+                session_pair,
+                active_filter,
+            )
         }
     } else {
         Vec::new()
@@ -4570,6 +4603,7 @@ mod tests {
             ReferenceAnchor::TodayOpen,
             StretchSpec::None,
             SessionPair::DeRth,
+            BreakoutFilter::None,
         );
         assert_eq!(today.last().unwrap().base, 120.0);
         assert_eq!(
@@ -4581,6 +4615,7 @@ mod tests {
             ReferenceAnchor::PriorClose,
             StretchSpec::None,
             SessionPair::DeRth,
+            BreakoutFilter::None,
         );
         assert_eq!(prior.last().unwrap().base, 91.0);
         assert_eq!(
