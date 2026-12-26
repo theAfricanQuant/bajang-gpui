@@ -9,16 +9,11 @@ mod persist;
 mod stats_view;
 mod theme;
 
-use bajang_core::extra_stats::{compute_gap_fill_stats, compute_opening_candle_stats};
-use bajang_core::ib_stats::{
-    compute_ib_by_color, compute_ib_stats, compute_ib_stats_with_stretch, IbSession, Weekday,
-};
+use bajang_core::ib_stats::{compute_ib_by_color, compute_ib_stats, IbSession, Weekday};
 use bajang_core::storage::{
     merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
 };
-use bajang_core::stretch::{
-    aggregate_ny_days, compute_stretch_series, BreakoutFilter, ReferenceAnchor, StretchSpec,
-};
+use bajang_core::stretch::{BreakoutFilter, ReferenceAnchor, StretchSpec};
 use bajang_core::studies::{august_london_study, august_new_york_study, Study};
 use bajang_core::validation::{
     compute_journal_stats, format_r, validate_practice_draft, JournalStats,
@@ -1666,15 +1661,23 @@ impl BajangApp {
                             .child("Studies"),
                     )
                     .when(!self.volatility_breakout, |el| el.child(ib_stepper))
-                    .when(self.volatility_breakout, |el| el.child(anchor_button).child(session_pair_button)),
+                    .when(self.volatility_breakout, |el| {
+                        el.child(anchor_button).child(session_pair_button)
+                    }),
             )
-            .when(!self.volatility_breakout, |el| el.when_some(ib_menu, |el, menu| el.child(menu)))
+            .when(!self.volatility_breakout, |el| {
+                el.when_some(ib_menu, |el, menu| el.child(menu))
+            })
             .when_some(anchor_menu, |el, menu| {
                 el.when(self.volatility_breakout, |el| el.child(deferred(menu)))
             })
-            .when_some(session_pair_menu, |el, menu| el.when(self.volatility_breakout, |el| el.child(deferred(menu))))
+            .when_some(session_pair_menu, |el, menu| {
+                el.when(self.volatility_breakout, |el| el.child(deferred(menu)))
+            })
             .when(self.volatility_breakout, |el| el.child(filter_button))
-            .when(self.volatility_breakout, |el| el.when_some(filter_menu, |el, menu| el.child(deferred(menu))))
+            .when(self.volatility_breakout, |el| {
+                el.when_some(filter_menu, |el, menu| el.child(deferred(menu)))
+            })
             .child(
                 div()
                     .id("studies-sidebar-scroll")
@@ -2036,7 +2039,7 @@ impl BajangApp {
                     this.chart.symbol_index = idx;
                     this.stats_state.asset_idx = idx;
                     this.stats_state.window = window;
-                    this.chart.raw_m5 = None;
+                    this.chart.clear_raw_m5();
                     this.chart.viewport.reset();
                     this.center_view = AppView::Chart;
                     (this.studies_open, this.journal_open) =
@@ -2055,7 +2058,7 @@ impl BajangApp {
                     this.chart.symbol_index = idx;
                     this.stats_state.asset_idx = idx;
                     this.stats_state.window = window;
-                    this.chart.raw_m5 = None;
+                    this.chart.clear_raw_m5();
                     this.chart.viewport.reset();
                     this.center_view = AppView::Stats;
                     (this.studies_open, this.journal_open) =
@@ -2398,7 +2401,7 @@ impl BajangApp {
                                 }
                                 this.drawing_drag = None;
                                 this.chart.symbol_index = idx;
-                                this.chart.raw_m5 = None;
+                                this.chart.clear_raw_m5();
                                 this.chart.viewport.reset();
                                 this.chart.hovered_bar_idx = None;
                                 this.trigger_chart_fetch(false, cx);
@@ -3001,56 +3004,31 @@ impl BajangApp {
         let (report, all_report, gap_report, opening_report, power_hour_report) = match study {
             stats_view::StatsStudy::Ib => {
                 let report = self.stats_state.bars().map(|bars| {
-                    if self.active_stretch == StretchSpec::None {
-                        compute_ib_stats(
-                            bars,
-                            session,
-                            self.chart.ib_bars,
-                            self.stats_state.weekday,
-                        )
-                    } else {
-                        let days = aggregate_ny_days(bars);
-                        let values = compute_stretch_series(&days, self.active_stretch);
-                        let stretches = days
-                            .iter()
-                            .zip(values)
-                            .filter_map(|(day, value)| value.map(|v| (day.day_key, v)))
-                            .collect::<Vec<_>>();
-                        compute_ib_stats_with_stretch(
-                            bars,
-                            session,
-                            self.chart.ib_bars,
-                            self.stats_state.weekday,
-                            &stretches,
-                        )
-                    }
+                    self.stats_state.ib_report(
+                        bars,
+                        session,
+                        self.chart.ib_bars,
+                        self.stats_state.weekday,
+                        self.active_stretch,
+                    )
                 });
                 let all_report = self.stats_state.bars().map(|bars| {
-                    if self.active_stretch == StretchSpec::None {
-                        compute_ib_stats(bars, session, self.chart.ib_bars, None)
-                    } else {
-                        let days = aggregate_ny_days(bars);
-                        let values = compute_stretch_series(&days, self.active_stretch);
-                        let stretches = days
-                            .iter()
-                            .zip(values)
-                            .filter_map(|(day, value)| value.map(|v| (day.day_key, v)))
-                            .collect::<Vec<_>>();
-                        compute_ib_stats_with_stretch(
-                            bars,
-                            session,
-                            self.chart.ib_bars,
-                            None,
-                            &stretches,
-                        )
-                    }
+                    self.stats_state.ib_report(
+                        bars,
+                        session,
+                        self.chart.ib_bars,
+                        None,
+                        self.active_stretch,
+                    )
                 });
                 (report, all_report, None, None, None)
             }
             stats_view::StatsStudy::GapFill => (
                 None,
                 None,
-                self.stats_state.bars().map(compute_gap_fill_stats),
+                self.stats_state
+                    .bars()
+                    .map(|bars| self.stats_state.gap_fill_report(bars)),
                 None,
                 None,
             ),
@@ -3058,9 +3036,10 @@ impl BajangApp {
                 None,
                 None,
                 None,
-                self.stats_state
-                    .bars()
-                    .map(|bars| compute_opening_candle_stats(bars, self.chart.ib_bars)),
+                self.stats_state.bars().map(|bars| {
+                    self.stats_state
+                        .opening_candle_report(bars, self.chart.ib_bars)
+                }),
                 None,
             ),
             stats_view::StatsStudy::PowerHour => (
@@ -3069,14 +3048,15 @@ impl BajangApp {
                 None,
                 None,
                 self.stats_state.bars().map(|bars| {
-                    stats_view::compute_power_hour_report(bars, self.stats_state.weekday)
+                    self.stats_state
+                        .power_hour_report(bars, self.stats_state.weekday)
                 }),
             ),
             stats_view::StatsStudy::VolatilityBreakout => (None, None, None, None, None),
         };
         let volatility_breakout_report = if study == stats_view::StatsStudy::VolatilityBreakout {
             self.stats_state.bars().map(|bars| {
-                stats_view::compute_volatility_breakout_report(
+                self.stats_state.volatility_breakout_report(
                     bars,
                     self.chart.session_pair,
                     self.base_anchor,
@@ -3097,18 +3077,18 @@ impl BajangApp {
             self.stats_state.source_label.clone()
         };
         let body = stats_view::render_body(
-            report.as_ref(),
-            all_report.as_ref(),
+            report.as_deref(),
+            all_report.as_deref(),
             self.chart.ib_bars,
             self.stats_state.error.as_deref(),
             &stats_source,
             session,
             day_by_day_open,
             study,
-            gap_report.as_ref(),
-            opening_report.as_ref(),
-            power_hour_report.as_ref(),
-            volatility_breakout_report.as_ref(),
+            gap_report.as_deref(),
+            opening_report.as_deref(),
+            power_hour_report.as_deref(),
+            volatility_breakout_report.as_deref(),
             cx.listener(|this, _, _, cx| {
                 this.stats_state.day_by_day_open = !this.stats_state.day_by_day_open;
                 cx.notify();
@@ -3207,7 +3187,7 @@ impl BajangApp {
                         drawings.selected = None;
                     }
                     this.chart.symbol_index = idx;
-                    this.chart.raw_m5 = None;
+                    this.chart.clear_raw_m5();
                     this.stats_state.asset_idx = idx;
                     this.stats_state.ensure_loaded();
                     this.chart.viewport.reset();

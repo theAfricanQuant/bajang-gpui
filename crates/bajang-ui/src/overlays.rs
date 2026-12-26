@@ -417,6 +417,8 @@ pub fn compute_breakout_segments(
     let mut bar_idx = 0;
     let mut daily_idx = 0;
     let mut previous_pair: Option<PairOhlc> = None;
+    // Both dates and bars are chronological. Keep one monotonically advancing
+    // cursor so each source bar is visited at most once across all dates.
     for date in dates {
         let (start_ts, end_ts) = session_pair_bounds_utc(pair, date);
         while bar_idx < bars.len() && bars[bar_idx].timestamp < start_ts {
@@ -894,10 +896,7 @@ pub fn compute_overlays(
             .min(close_ts);
         let range_bars = ib_end_idx.saturating_sub(ib_start_idx);
         let session_len = close_idx - ib_start_idx;
-        if (!asian_range && session_len < ib_bars)
-            || range_bars == 0
-            || range_bars > session_len
-        {
+        if (!asian_range && session_len < ib_bars) || range_bars == 0 || range_bars > session_len {
             saw_partial_session = true;
             continue;
         }

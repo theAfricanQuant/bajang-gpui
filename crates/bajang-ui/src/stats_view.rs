@@ -1,9 +1,12 @@
 //! Fortress powered initial balance statistics view.
 use crate::theme::*;
-use bajang_core::extra_stats::{GapFillStatsReport, OpeningCandleStatsReport};
+use bajang_core::extra_stats::{
+    compute_gap_fill_stats, compute_opening_candle_stats, GapFillStatsReport,
+    OpeningCandleStatsReport,
+};
 use bajang_core::ib_stats::{
-    compute_ib_by_color, compute_ib_decision_stats, IbColorBreakdown, IbOutcome, IbSession,
-    IbStatsReport, Weekday,
+    compute_ib_by_color, compute_ib_decision_stats, compute_ib_stats,
+    compute_ib_stats_with_stretch, IbColorBreakdown, IbOutcome, IbSession, IbStatsReport, Weekday,
 };
 use bajang_core::indicators::OhlcvBar;
 use bajang_core::power_hour::{compute_power_hour, PowerHourOutcome, PowerHourSummary};
@@ -15,7 +18,25 @@ use bajang_core::stretch::{
 use bajang_data::fortress::{load_fortress_bars, StatsWindow, FORTRESS_ASSETS};
 use gpui::prelude::*;
 use gpui::*;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
+
+const MAX_STATS_REPORT_CACHE_ENTRIES: usize = 64;
+
+fn insert_bounded_report<T>(
+    cache: &RefCell<HashMap<String, Rc<T>>>,
+    key: String,
+    report: T,
+) -> Rc<T> {
+    let report = Rc::new(report);
+    let mut entries = cache.borrow_mut();
+    if entries.len() >= MAX_STATS_REPORT_CACHE_ENTRIES {
+        entries.clear();
+    }
+    entries.insert(key, Rc::clone(&report));
+    report
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct CacheKey {
@@ -48,6 +69,12 @@ pub struct StatsState {
     pub session: IbSession,
     pub day_by_day_open: bool,
     cache: HashMap<CacheKey, Result<Vec<OhlcvBar>, String>>,
+    volatility_breakout_cache: RefCell<HashMap<String, Rc<VolatilityBreakoutStatsReport>>>,
+    ib_report_cache: RefCell<HashMap<String, Rc<IbStatsReport>>>,
+    gap_fill_cache: RefCell<HashMap<String, Rc<GapFillStatsReport>>>,
+    opening_candle_cache: RefCell<HashMap<String, Rc<OpeningCandleStatsReport>>>,
+    power_hour_cache: RefCell<HashMap<String, Rc<PowerHourStatsReport>>>,
+    data_revision: u64,
     pub error: Option<String>,
     pub source_label: String,
 }
@@ -173,9 +200,12 @@ pub fn compute_volatility_breakout_report(
     let mut previous: Option<(f64, f64, f64, f64)> = None;
     for date in dates {
         let (start, end) = session_pair_bounds_utc(pair, date);
-        let session: Vec<PairBar> = sorted
+        // `sorted` is chronological, so locate this window with two binary
+        // searches instead of filtering the entire history once per date.
+        let session_start = sorted.partition_point(|b| b.timestamp < start);
+        let session_end = sorted.partition_point(|b| b.timestamp < end);
+        let session: Vec<PairBar> = sorted[session_start..session_end]
             .iter()
-            .filter(|b| b.timestamp >= start && b.timestamp < end)
             .map(|b| PairBar {
                 ts: b.timestamp,
                 open: b.open,
@@ -408,6 +438,12 @@ impl Default for StatsState {
             session: IbSession::NewYork,
             day_by_day_open: false,
             cache: HashMap::new(),
+            volatility_breakout_cache: RefCell::new(HashMap::new()),
+            ib_report_cache: RefCell::new(HashMap::new()),
+            gap_fill_cache: RefCell::new(HashMap::new()),
+            opening_candle_cache: RefCell::new(HashMap::new()),
+            power_hour_cache: RefCell::new(HashMap::new()),
+            data_revision: 0,
             error: None,
             source_label: "Fortress M5 · XAUUSD · loading…".into(),
         }
@@ -453,6 +489,128 @@ impl StatsState {
             window: window.into(),
         };
         self.cache.insert(key, result);
+        self.data_revision = self.data_revision.wrapping_add(1);
+        self.volatility_breakout_cache.borrow_mut().clear();
+        self.ib_report_cache.borrow_mut().clear();
+        self.gap_fill_cache.borrow_mut().clear();
+        self.opening_candle_cache.borrow_mut().clear();
+        self.power_hour_cache.borrow_mut().clear();
+    }
+
+    pub fn volatility_breakout_report(
+        &self,
+        bars: &[OhlcvBar],
+        pair: SessionPair,
+        anchor: ReferenceAnchor,
+        stretch: StretchSpec,
+        filter: BreakoutFilter,
+    ) -> Rc<VolatilityBreakoutStatsReport> {
+        let key = format!(
+            "{}:{}:{:?}:{}:{pair:?}:{anchor:?}:{stretch:?}:{filter:?}",
+            self.data_revision,
+            self.asset_idx,
+            self.window,
+            bars.len()
+        );
+        if let Some(report) = self.volatility_breakout_cache.borrow().get(&key) {
+            return Rc::clone(report);
+        }
+        insert_bounded_report(
+            &self.volatility_breakout_cache,
+            key,
+            compute_volatility_breakout_report(bars, pair, anchor, stretch, filter),
+        )
+    }
+
+    pub fn ib_report(
+        &self,
+        bars: &[OhlcvBar],
+        session: IbSession,
+        ib_bars: usize,
+        weekday: Option<Weekday>,
+        stretch: StretchSpec,
+    ) -> Rc<IbStatsReport> {
+        let key = format!(
+            "{}:{}:{:?}:{}:{session:?}:{ib_bars}:{weekday:?}:{stretch:?}",
+            self.data_revision,
+            self.asset_idx,
+            self.window,
+            bars.len()
+        );
+        if let Some(report) = self.ib_report_cache.borrow().get(&key) {
+            return Rc::clone(report);
+        }
+        let report = if stretch == StretchSpec::None {
+            compute_ib_stats(bars, session, ib_bars, weekday)
+        } else {
+            let days = bajang_core::stretch::aggregate_ny_days(bars);
+            let values = compute_stretch_series(&days, stretch);
+            let stretches = days
+                .iter()
+                .zip(values)
+                .filter_map(|(day, value)| value.map(|v| (day.day_key, v)))
+                .collect::<Vec<_>>();
+            compute_ib_stats_with_stretch(bars, session, ib_bars, weekday, &stretches)
+        };
+        insert_bounded_report(&self.ib_report_cache, key, report)
+    }
+
+    pub fn gap_fill_report(&self, bars: &[OhlcvBar]) -> Rc<GapFillStatsReport> {
+        let key = format!(
+            "{}:{}:{:?}:{}",
+            self.data_revision,
+            self.asset_idx,
+            self.window,
+            bars.len()
+        );
+        if let Some(report) = self.gap_fill_cache.borrow().get(&key) {
+            return Rc::clone(report);
+        }
+        insert_bounded_report(&self.gap_fill_cache, key, compute_gap_fill_stats(bars))
+    }
+
+    pub fn opening_candle_report(
+        &self,
+        bars: &[OhlcvBar],
+        ib_bars: usize,
+    ) -> Rc<OpeningCandleStatsReport> {
+        let key = format!(
+            "{}:{}:{:?}:{}:{ib_bars}",
+            self.data_revision,
+            self.asset_idx,
+            self.window,
+            bars.len()
+        );
+        if let Some(report) = self.opening_candle_cache.borrow().get(&key) {
+            return Rc::clone(report);
+        }
+        insert_bounded_report(
+            &self.opening_candle_cache,
+            key,
+            compute_opening_candle_stats(bars, ib_bars),
+        )
+    }
+
+    pub fn power_hour_report(
+        &self,
+        bars: &[OhlcvBar],
+        weekday: Option<Weekday>,
+    ) -> Rc<PowerHourStatsReport> {
+        let key = format!(
+            "{}:{}:{:?}:{}:{weekday:?}",
+            self.data_revision,
+            self.asset_idx,
+            self.window,
+            bars.len()
+        );
+        if let Some(report) = self.power_hour_cache.borrow().get(&key) {
+            return Rc::clone(report);
+        }
+        insert_bounded_report(
+            &self.power_hour_cache,
+            key,
+            compute_power_hour_report(bars, weekday),
+        )
     }
 
     pub fn ensure_loaded(&mut self) {
@@ -1819,6 +1977,127 @@ fn extra_empty(metadata: String, error: Option<&str>) -> Stateful<Div> {
 mod tests {
     use crate::stats_view::{pct_str, BreakoutFilter, ReferenceAnchor, StatsStudy, StretchSpec};
     use bajang_core::indicators::OhlcvBar;
+
+    #[test]
+    fn stats_report_cache_reuses_dropdown_renders_and_keys_parameters() {
+        let mut state = crate::stats_view::StatsState::default();
+        let bars = vec![OhlcvBar {
+            timestamp: 1_767_225_600,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.5,
+            volume: 1.0,
+        }];
+        let first = state.volatility_breakout_report(
+            &bars,
+            crate::stats_view::SessionPair::UsRth,
+            ReferenceAnchor::TodayOpen,
+            StretchSpec::WilliamsPriorDayRange { multiple: 0.5 },
+            BreakoutFilter::None,
+        );
+        let after_dropdown = state.volatility_breakout_report(
+            &bars,
+            crate::stats_view::SessionPair::UsRth,
+            ReferenceAnchor::TodayOpen,
+            StretchSpec::WilliamsPriorDayRange { multiple: 0.5 },
+            BreakoutFilter::None,
+        );
+        assert!(std::rc::Rc::ptr_eq(&first, &after_dropdown));
+
+        let changed_filter = state.volatility_breakout_report(
+            &bars,
+            crate::stats_view::SessionPair::UsRth,
+            ReferenceAnchor::TodayOpen,
+            StretchSpec::WilliamsPriorDayRange { multiple: 0.5 },
+            BreakoutFilter::Nr4,
+        );
+        assert!(!std::rc::Rc::ptr_eq(&first, &changed_filter));
+
+        state.cache_result(0, crate::stats_view::StatsWindow::OneYear, Ok(bars.clone()));
+        state.cache_result(
+            1,
+            crate::stats_view::StatsWindow::ThreeYears,
+            Ok(bars.clone()),
+        );
+        let changed_data = state.volatility_breakout_report(
+            &bars,
+            crate::stats_view::SessionPair::UsRth,
+            ReferenceAnchor::TodayOpen,
+            StretchSpec::WilliamsPriorDayRange { multiple: 0.5 },
+            BreakoutFilter::None,
+        );
+        assert!(!std::rc::Rc::ptr_eq(&first, &changed_data));
+
+        let ib = state.ib_report(
+            &bars,
+            crate::stats_view::IbSession::NewYork,
+            12,
+            None,
+            StretchSpec::None,
+        );
+        assert!(std::rc::Rc::ptr_eq(
+            &ib,
+            &state.ib_report(
+                &bars,
+                crate::stats_view::IbSession::NewYork,
+                12,
+                None,
+                StretchSpec::None,
+            )
+        ));
+        let gap = state.gap_fill_report(&bars);
+        assert!(std::rc::Rc::ptr_eq(&gap, &state.gap_fill_report(&bars)));
+        let opening = state.opening_candle_report(&bars, 12);
+        assert!(std::rc::Rc::ptr_eq(
+            &opening,
+            &state.opening_candle_report(&bars, 12)
+        ));
+        let power = state.power_hour_report(&bars, None);
+        assert!(std::rc::Rc::ptr_eq(
+            &power,
+            &state.power_hour_report(&bars, None)
+        ));
+
+        // Replacing a non-active asset/window cache entry must invalidate the
+        // report caches too, even though the visible selection did not change.
+        state.cache_result(
+            1,
+            crate::stats_view::StatsWindow::ThreeYears,
+            Ok(bars.clone()),
+        );
+        assert!(!std::rc::Rc::ptr_eq(
+            &ib,
+            &state.ib_report(
+                &bars,
+                crate::stats_view::IbSession::NewYork,
+                12,
+                None,
+                StretchSpec::None,
+            )
+        ));
+        assert!(!std::rc::Rc::ptr_eq(&gap, &state.gap_fill_report(&bars)));
+        assert!(!std::rc::Rc::ptr_eq(
+            &opening,
+            &state.opening_candle_report(&bars, 12)
+        ));
+        assert!(!std::rc::Rc::ptr_eq(
+            &power,
+            &state.power_hour_report(&bars, None)
+        ));
+    }
+
+    #[test]
+    fn report_cache_insertions_evict_at_the_shared_capacity() {
+        let cache = std::cell::RefCell::new(std::collections::HashMap::new());
+        for i in 0..=crate::stats_view::MAX_STATS_REPORT_CACHE_ENTRIES {
+            crate::stats_view::insert_bounded_report(&cache, i.to_string(), i);
+        }
+        let cache = cache.borrow();
+        assert!(cache.len() <= crate::stats_view::MAX_STATS_REPORT_CACHE_ENTRIES);
+        assert!(!cache.contains_key("0"));
+    }
+
     #[test]
     fn study_defaults_to_ib() {
         assert_eq!(StatsStudy::default(), StatsStudy::Ib);
