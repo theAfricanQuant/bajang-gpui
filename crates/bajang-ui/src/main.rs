@@ -272,6 +272,7 @@ struct BajangApp {
     volatility_breakout: bool,
     base_anchor: ReferenceAnchor,
     base_anchor_open: bool,
+    session_pair_open: bool,
     defs: Vec<StudyDef>,
     active_study: usize,
     london_open_enabled: bool,
@@ -308,6 +309,8 @@ impl BajangApp {
             return;
         };
         let session = default_session_for_symbol(asset.symbol);
+        self.chart.session_pair =
+            bajang_core::sessions::default_session_pair_for_symbol(asset.symbol);
         self.stats_state.session = session;
 
         self.active_study = study_index_for_session(&self.defs, session);
@@ -403,6 +406,7 @@ impl BajangApp {
             volatility_breakout: false,
             base_anchor: ReferenceAnchor::TodayOpen,
             base_anchor_open: false,
+            session_pair_open: false,
             defs,
             active_study: default_study,
             london_open_enabled: true,
@@ -1157,6 +1161,67 @@ impl BajangApp {
                 base_anchor_name(self.base_anchor)
             ))
             .on_click(anchor_toggle);
+        let session_pair_toggle = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                this.session_pair_open = !this.session_pair_open;
+                cx.notify();
+            },
+        );
+        let session_pair_button = div()
+            .id("session-pair-dropdown-toggle")
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .whitespace_nowrap()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .text_color(TEXT)
+            .child(format!("Session · {} ▾", self.chart.session_pair.label()))
+            .on_click(session_pair_toggle);
+        let session_pair_menu = self.session_pair_open.then(|| {
+            bajang_core::sessions::SessionPair::ALL
+                .into_iter()
+                .enumerate()
+                .fold(
+                    div()
+                        .id("session-pair-dropdown")
+                        .flex()
+                        .flex_col()
+                        .p_1()
+                        .bg(CARD)
+                        .border_1()
+                        .border_color(BORDER)
+                        .rounded_md()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    |menu, (idx, pair)| {
+                        let selected = pair == self.chart.session_pair;
+                        let listener = cx.listener(
+                            move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                                this.chart.session_pair = pair;
+                                this.session_pair_open = false;
+                                cx.notify();
+                            },
+                        );
+                        menu.child(
+                            div()
+                                .id(format!("session-pair-option-{idx}"))
+                                .px_2()
+                                .py_1()
+                                .cursor_pointer()
+                                .text_xs()
+                                .whitespace_nowrap()
+                                .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                                .when(!selected, |el| el.text_color(TEXT))
+                                .child(pair.label())
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(listener),
+                        )
+                    },
+                )
+        });
         let anchor_menu = self.base_anchor_open.then(|| {
             [
                 ReferenceAnchor::TodayOpen,
@@ -1429,12 +1494,13 @@ impl BajangApp {
                             .child("Studies"),
                     )
                     .when(!self.volatility_breakout, |el| el.child(ib_stepper))
-                    .when(self.volatility_breakout, |el| el.child(anchor_button)),
+                    .when(self.volatility_breakout, |el| el.child(anchor_button).child(session_pair_button)),
             )
             .when(!self.volatility_breakout, |el| el.when_some(ib_menu, |el, menu| el.child(menu)))
             .when_some(anchor_menu, |el, menu| {
                 el.when(self.volatility_breakout, |el| el.child(deferred(menu)))
             })
+            .when_some(session_pair_menu, |el, menu| el.when(self.volatility_breakout, |el| el.child(deferred(menu))))
             .child(
                 div()
                     .id("studies-sidebar-scroll")
@@ -1447,7 +1513,7 @@ impl BajangApp {
                     .child(items)
                     .when(self.volatility_breakout, |el| el.child(
                         div().px_2().text_xs().text_color(MUTED)
-                            .child("Today Open uses each enabled session open (London / 09:30 NY). Prior Close & prior-day anchors use NY Close (17:00 ET)."),
+                            .child("Selected Session defines the Open and Close bounds for breakout anchors. Override it to test any pair on any ticker."),
                     ))
                     .child(
                         div()
@@ -2531,8 +2597,7 @@ impl BajangApp {
             self.active_stretch,
             self.volatility_breakout,
             self.base_anchor,
-            self.london_open_enabled,
-            self.ny_open_enabled,
+            self.chart.session_pair,
             cx,
             |this, cx| {
                 this.symbol_dropdown_open = !this.symbol_dropdown_open;

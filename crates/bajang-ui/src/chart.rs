@@ -60,6 +60,16 @@ fn latest_overlays_by_session<'a>(
         latest_for("New York", new_york_enabled),
     )
 }
+fn compute_chart_breakouts(
+    bars: &[bajang_core::indicators::OhlcvBar],
+    anchor: ReferenceAnchor,
+    stretch: StretchSpec,
+    pair: bajang_core::sessions::SessionPair,
+) -> Vec<crate::overlays::BreakoutSegment> {
+    let days = aggregate_ny_days(bars);
+    crate::overlays::compute_breakout_segments(bars, &days, anchor, stretch, pair)
+}
+
 use crate::persist::ChartTemplate;
 use crate::theme::{
     c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, ROW_ALT, TEXT,
@@ -692,6 +702,7 @@ pub struct ChartState {
     pub show_weekly_demarkers: bool,
     pub demarkers_open: bool,
     pub symbol_index: usize,
+    pub session_pair: bajang_core::sessions::SessionPair,
     pub timeframe: Timeframe,
     pub bars: Vec<Bar>,
     pub source: DataSource,
@@ -754,6 +765,7 @@ impl ChartState {
             show_weekly_demarkers: false,
             demarkers_open: false,
             symbol_index: default_symbol_idx,
+            session_pair: bajang_core::sessions::default_session_pair_for_symbol("XAUUSD"),
             timeframe: tf,
             bars,
             source,
@@ -1024,8 +1036,7 @@ pub fn render_chart_panel<V: 'static>(
     active_stretch: StretchSpec,
     volatility_breakout: bool,
     base_anchor: ReferenceAnchor,
-    london_open_enabled: bool,
-    ny_open_enabled: bool,
+    session_pair: bajang_core::sessions::SessionPair,
     cx: &mut Context<V>,
     on_toggle_symbol_dropdown: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_select_symbol: impl Fn(&mut V, usize, &mut Context<V>) + 'static + Clone,
@@ -1203,14 +1214,11 @@ pub fn render_chart_panel<V: 'static>(
     };
     if volatility_breakout {
         let bars = state.raw_m5.as_deref().unwrap_or(&state.bars);
-        let days = aggregate_ny_days(&crate::extra_studies::to_ohlcv_bars(bars));
-        let latest = crate::overlays::compute_breakout_segments(
+        let latest = compute_chart_breakouts(
             &crate::extra_studies::to_ohlcv_bars(bars),
-            &days,
             base_anchor,
             active_stretch,
-            london_open_enabled,
-            ny_open_enabled,
+            session_pair,
         )
         .last()
         .copied();
@@ -1218,18 +1226,7 @@ pub fn render_chart_panel<V: 'static>(
             Some(day) => {
                 let base = day.base;
                 let offset = day.offset;
-                let label = if base_anchor == ReferenceAnchor::TodayOpen
-                    && london_open_enabled
-                    && ny_open_enabled
-                {
-                    "LDN + NY VB"
-                } else {
-                    match day.session {
-                    Some(bajang_core::sessions::MarketSession::London) => "LDN VB",
-                    Some(bajang_core::sessions::MarketSession::NewYork) => "NY VB",
-                    _ => "VB",
-                    }
-                };
+                let label = format!("{} VB", session_pair.label());
                 let k = match active_stretch {
                     StretchSpec::None => None,
                     StretchSpec::WilliamsPriorDayRange { multiple }
@@ -2460,15 +2457,7 @@ pub fn render_chart_panel<V: 'static>(
         {
             let bars = state.raw_m5.as_deref().unwrap_or(&state.bars);
             let source = crate::extra_studies::to_ohlcv_bars(bars);
-            let days = aggregate_ny_days(&source);
-            crate::overlays::compute_breakout_segments(
-                &source,
-                &days,
-                base_anchor,
-                active_stretch,
-                london_open_enabled,
-                ny_open_enabled,
-            )
+            compute_chart_breakouts(&source, base_anchor, active_stretch, session_pair)
         }
     } else {
         Vec::new()
@@ -4551,6 +4540,52 @@ mod tests {
                 sample_bar(1_705_356_000, 1., 1., 1., 1., 0.), // 22:00 UTC
             ]),
             vec![1]
+        );
+    }
+    #[::core::prelude::v1::test]
+    fn chart_breakouts_use_selected_pair_for_open_and_prior_close() {
+        use bajang_core::indicators::OhlcvBar;
+        use bajang_core::sessions::{session_pair_bounds_utc, SessionPair};
+        let date = 20_000_i64;
+        let (open, close) = session_pair_bounds_utc(SessionPair::DeRth, date);
+        let (prev_open, prev_close) = session_pair_bounds_utc(SessionPair::DeRth, date - 1);
+        let bar = |timestamp, value| OhlcvBar {
+            timestamp,
+            open: value,
+            high: value,
+            low: value,
+            close: value,
+            volume: 1.0,
+        };
+        let bars = vec![
+            bar(prev_open, 80.0),
+            bar(prev_close - 300, 91.0),
+            bar(prev_close, 900.0),
+            bar(open, 120.0),
+            bar(close - 300, 130.0),
+            bar(close, 999.0),
+        ];
+        let today = compute_chart_breakouts(
+            &bars,
+            ReferenceAnchor::TodayOpen,
+            StretchSpec::None,
+            SessionPair::DeRth,
+        );
+        assert_eq!(today.last().unwrap().base, 120.0);
+        assert_eq!(
+            (today.last().unwrap().start_ts, today.last().unwrap().end_ts),
+            (open, close)
+        );
+        let prior = compute_chart_breakouts(
+            &bars,
+            ReferenceAnchor::PriorClose,
+            StretchSpec::None,
+            SessionPair::DeRth,
+        );
+        assert_eq!(prior.last().unwrap().base, 91.0);
+        assert_eq!(
+            (prior.last().unwrap().start_ts, prior.last().unwrap().end_ts),
+            (open, close)
         );
     }
 }

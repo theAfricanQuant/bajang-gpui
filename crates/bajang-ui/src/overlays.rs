@@ -375,63 +375,75 @@ pub fn compute_breakout_segments(
     days: &[DailyOhlc],
     anchor: ReferenceAnchor,
     spec: StretchSpec,
-    london_enabled: bool,
-    ny_enabled: bool,
+    pair: bajang_core::sessions::SessionPair,
 ) -> Vec<BreakoutSegment> {
-    use bajang_core::sessions::{compute_session_boxes, MarketSession};
+    use bajang_core::sessions::session_pair_bounds_utc;
     let daily = compute_breakout_days(days, anchor, spec);
-    if anchor != ReferenceAnchor::TodayOpen {
-        return daily
-            .into_iter()
-            .filter_map(|day| {
-                Some(BreakoutSegment {
-                    day_key: day.day_key,
-                    base: day.base?,
-                    offset: day.offset?,
-                    start_ts: new_york_close_utc(day.day_key - 1),
-                    end_ts: new_york_close_utc(day.day_key),
-                    session: None,
-                })
-            })
-            .collect();
-    }
-    let boxes = compute_session_boxes(bars);
-    let enabled = if london_enabled || ny_enabled {
-        (london_enabled, ny_enabled)
-    } else {
-        (false, true)
-    };
+    let mut dates: Vec<i64> = bars
+        .iter()
+        .map(|bar| bar.timestamp.div_euclid(86_400))
+        .collect();
+    dates.sort_unstable();
+    dates.dedup();
     let mut result = Vec::new();
-    for day in daily {
-        let Some(offset) = day.offset else { continue };
-        for session in [MarketSession::London, MarketSession::NewYork] {
-            if (session == MarketSession::London && !enabled.0)
-                || (session == MarketSession::NewYork && !enabled.1)
-            {
+    for (i, date) in dates.iter().copied().enumerate() {
+        let (start_ts, end_ts) = session_pair_bounds_utc(pair, date);
+        let Some(offset) = daily
+            .iter()
+            .filter(|day| day.day_key <= date)
+            .max_by_key(|day| day.day_key)
+            .and_then(|day| day.offset)
+        else {
+            continue;
+        };
+        let inside: Vec<_> = bars
+            .iter()
+            .filter(|bar| bar.timestamp >= start_ts && bar.timestamp < end_ts)
+            .collect();
+        let Some(first) = inside.first() else {
+            continue;
+        };
+        let base = if anchor == ReferenceAnchor::TodayOpen {
+            first.open
+        } else {
+            let Some(previous_date) = dates[..i].iter().rev().copied().find(|prev_date| {
+                let (prev_open, prev_close) = session_pair_bounds_utc(pair, *prev_date);
+                bars.iter()
+                    .any(|bar| bar.timestamp >= prev_open && bar.timestamp < prev_close)
+            }) else {
                 continue;
-            }
-            let Some(session_box) = boxes
+            };
+            let (prev_open, prev_close) = session_pair_bounds_utc(pair, previous_date);
+            let Some(close_bar) = bars
                 .iter()
-                .find(|b| b.date_key == day.day_key && b.session == session)
+                .rev()
+                .find(|bar| bar.timestamp >= prev_open && bar.timestamp < prev_close)
             else {
                 continue;
             };
-            let Some(bar) = bars.get(session_box.start_idx) else {
-                continue;
-            };
-            let end_ts = new_york_close_utc(day.day_key);
-            if bar.timestamp >= end_ts {
-                continue;
-            }
-            result.push(BreakoutSegment {
-                day_key: day.day_key,
-                base: bar.open,
-                offset,
-                start_ts: bar.timestamp,
-                end_ts,
-                session: Some(session),
-            });
+            close_bar.close
+        };
+        if !base.is_finite() {
+            continue;
         }
+        result.push(BreakoutSegment {
+            day_key: date,
+            base,
+            offset,
+            start_ts,
+            end_ts,
+            session: Some(match pair {
+                bajang_core::sessions::SessionPair::AsianSession
+                | bajang_core::sessions::SessionPair::JpRth => {
+                    bajang_core::sessions::MarketSession::Asian
+                }
+                bajang_core::sessions::SessionPair::UkRth
+                | bajang_core::sessions::SessionPair::LondonSession => {
+                    bajang_core::sessions::MarketSession::London
+                }
+                _ => bajang_core::sessions::MarketSession::NewYork,
+            }),
+        });
     }
     result
 }
@@ -2018,87 +2030,61 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn today_open_segments_use_dst_aware_session_open_and_run_to_ny_close() {
+    fn today_open_segments_follow_selected_pair_bounds() {
         use bajang_core::indicators::OhlcvBar;
-        let bar = |timestamp, open| OhlcvBar {
+        use bajang_core::sessions::{session_pair_bounds_utc, SessionPair};
+        let date = days_from_civil(2026, 7, 10);
+        let (open, close) = session_pair_bounds_utc(SessionPair::UkRth, date);
+        let bar = |timestamp, price| OhlcvBar {
             timestamp,
-            open,
-            high: open,
-            low: open,
-            close: open,
-            volume: 1.0,
-        };
-        for (day, london_utc, ny_utc, close_utc) in [
-            (days_from_civil(2026, 7, 10), 7, 13, 21), // BST and EDT
-            (days_from_civil(2026, 1, 12), 8, 14, 22), // GMT and EST
-        ] {
-            let london_ts = day * 86_400 + london_utc * 3_600;
-            let ny_ts =
-                day * 86_400 + ny_utc * 3_600 + if ny_utc == 13 { 30 * 60 } else { 30 * 60 };
-            let close_ts = day * 86_400 + close_utc * 3_600;
-            let bars = vec![
-                bar(london_ts, 111.0),
-                bar(ny_ts, 222.0),
-                bar(close_ts - 300, 333.0),
-                bar(close_ts, 444.0),
-            ];
-            let days = bajang_core::stretch::aggregate_ny_days(&bars);
-            let london = compute_breakout_segments(
-                &bars,
-                &days,
-                ReferenceAnchor::TodayOpen,
-                StretchSpec::None,
-                true,
-                false,
-            );
-            let ny = compute_breakout_segments(
-                &bars,
-                &days,
-                ReferenceAnchor::TodayOpen,
-                StretchSpec::None,
-                false,
-                true,
-            );
-            let both = compute_breakout_segments(
-                &bars,
-                &days,
-                ReferenceAnchor::TodayOpen,
-                StretchSpec::None,
-                true,
-                true,
-            );
-            assert_eq!(london.len(), 1);
-            assert_eq!(ny.len(), 1);
-            assert_eq!(both.len(), 2);
-            assert_eq!(both[0].session, Some(bajang_core::sessions::MarketSession::London));
-            assert_eq!(both[1].session, Some(bajang_core::sessions::MarketSession::NewYork));
-            assert_eq!(london[0].base, 111.0);
-            assert_eq!(london[0].start_ts, london_ts);
-            assert_eq!(ny[0].base, 222.0);
-            assert_eq!(ny[0].start_ts, ny_ts);
-            assert_eq!(ny[0].start_ts, day * 86_400 + (ny_utc * 60 + 30) * 60);
-            assert_eq!(london[0].end_ts, close_ts);
-            assert_eq!(ny[0].end_ts, close_ts);
-        }
-    }
-
-    #[::core::prelude::v1::test]
-    fn prior_close_segment_uses_completed_ny_close_boundary() {
-        use bajang_core::indicators::OhlcvBar;
-        let day = days_from_civil(2026, 7, 10);
-        let bar = |timestamp, open| OhlcvBar {
-            timestamp,
-            open,
-            high: open,
-            low: open,
-            close: open,
+            open: price,
+            high: price,
+            low: price,
+            close: price,
             volume: 1.0,
         };
         let bars = vec![
-            bar((day - 1) * 86_400 + 20 * 3_600 + 55 * 60, 101.0),
-            bar((day - 1) * 86_400 + 21 * 3_600, 999.0),
-            bar(day * 86_400 + 20 * 3_600 + 55 * 60, 102.0),
-            bar(day * 86_400 + 21 * 3_600, 103.0),
+            bar(open - 300, 10.0),
+            bar(open, 111.0),
+            bar(open + 300, 112.0),
+            bar(close - 300, 113.0),
+            bar(close, 999.0),
+        ];
+        let days = bajang_core::stretch::aggregate_ny_days(&bars);
+        let segments = compute_breakout_segments(
+            &bars,
+            &days,
+            ReferenceAnchor::TodayOpen,
+            StretchSpec::None,
+            SessionPair::UkRth,
+        );
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].base, 111.0);
+        assert_eq!((segments[0].start_ts, segments[0].end_ts), (open, close));
+    }
+
+    #[::core::prelude::v1::test]
+    fn prior_close_reads_previous_selected_pair_closing_bar() {
+        use bajang_core::indicators::OhlcvBar;
+        use bajang_core::sessions::{session_pair_bounds_utc, SessionPair};
+        let prior_date = days_from_civil(2026, 7, 9);
+        let date = days_from_civil(2026, 7, 10);
+        let (prior_open, prior_close) = session_pair_bounds_utc(SessionPair::UkRth, prior_date);
+        let (open, close) = session_pair_bounds_utc(SessionPair::UkRth, date);
+        let bar = |timestamp, open, close| OhlcvBar {
+            timestamp,
+            open,
+            high: open,
+            low: open,
+            close,
+            volume: 1.0,
+        };
+        let bars = vec![
+            bar(prior_open, 100.0, 100.0),
+            bar(prior_close - 300, 101.0, 107.0),
+            bar(prior_close, 999.0, 999.0),
+            bar(open, 120.0, 120.0),
+            bar(close, 888.0, 888.0),
         ];
         let days = bajang_core::stretch::aggregate_ny_days(&bars);
         let segments = compute_breakout_segments(
@@ -2106,12 +2092,10 @@ mod tests {
             &days,
             ReferenceAnchor::PriorClose,
             StretchSpec::None,
-            true,
-            true,
+            SessionPair::UkRth,
         );
         assert_eq!(segments.len(), 1);
-        assert_eq!(segments[0].base, 101.0);
-        assert_eq!(segments[0].start_ts, (day - 1) * 86_400 + 21 * 3_600);
-        assert_eq!(segments[0].end_ts, day * 86_400 + 21 * 3_600);
+        assert_eq!(segments[0].base, 107.0);
+        assert_eq!((segments[0].start_ts, segments[0].end_ts), (open, close));
     }
 }
