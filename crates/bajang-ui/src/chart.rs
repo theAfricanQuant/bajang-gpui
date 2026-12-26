@@ -4,7 +4,8 @@
 //! axis, bottom time axis, grid lines, and an interactive crosshair HUD using
 //! GPUI's `canvas()` + `paint_quad()` with zero WebView overhead.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -733,7 +734,270 @@ pub struct ChartState {
     pub ib_bars: usize,
     pub templates: Vec<ChartTemplate>,
     pub drawings: DrawingStore,
+    /// Revision for bar inputs used by render-time derived data.
+    data_revision: u64,
+    render_cache: RefCell<ChartRenderCache>,
     stashed_live: Option<(Vec<Bar>, DataSource, Option<String>, bool)>,
+}
+
+#[derive(Default)]
+struct ChartRenderCache {
+    bars: Option<(u64, Rc<Vec<Bar>>)>,
+    raw_m5: Option<(u64, Rc<Vec<Bar>>)>,
+    overlays: HashMap<String, Rc<OverlayComputation>>,
+    extra: HashMap<String, Rc<ExtraStudyData>>,
+    indicators: HashMap<String, Rc<IndicatorRenderData>>,
+    stretches: HashMap<String, Rc<Vec<(i64, Option<f64>)>>>,
+    breakouts: HashMap<String, Rc<Vec<crate::overlays::BreakoutSegment>>>,
+}
+
+const MAX_RENDER_CACHE_ENTRIES: usize = 64;
+
+#[derive(Clone, Default)]
+struct IndicatorRenderData {
+    bands: Vec<(u64, BollingerBands)>,
+    macd: Vec<(u64, MacdResult)>,
+    series: Vec<(IndicatorInstance, Vec<Option<f64>>)>,
+}
+
+fn cached_overlay_computation(
+    state: &ChartState,
+    tf: Timeframe,
+    enabled_studies: &[&Study],
+    is_offline: bool,
+) -> Rc<OverlayComputation> {
+    let study_inputs = enabled_studies
+        .iter()
+        .map(|study| {
+            let fixture_sessions = if is_offline {
+                format!("{:?}", study.sessions)
+            } else {
+                String::new()
+            };
+            format!(
+                "{}:{}:{}:{}:{}:{}:{}:{fixture_sessions}",
+                study.study_key,
+                study.instrument,
+                study.session_name,
+                study.timezone,
+                study.cutoff_time,
+                study.price_digits,
+                study.provenance_kind,
+            )
+        })
+        .collect::<Vec<_>>();
+    let key = format!(
+        "{}:{tf:?}:{}:{is_offline}:{}:{study_inputs:?}",
+        state.data_revision,
+        state.ib_bars,
+        state.raw_m5.as_ref().map_or(0, Vec::len),
+    );
+    if let Some(value) = state.render_cache.borrow().overlays.get(&key) {
+        return Rc::clone(value);
+    }
+    let raw_m5 = state.raw_m5.as_deref().filter(|bars| !bars.is_empty());
+    let source = if studies_allowed_for_tf(tf) {
+        raw_m5.unwrap_or(&state.bars)
+    } else {
+        &state.bars
+    };
+    let mut combined = OverlayComputation {
+        overlays: Vec::new(),
+        status_chip: None,
+        is_illustrative: false,
+    };
+    for study in enabled_studies {
+        let mut part = compute_overlays(study, tf, source, is_offline, state.ib_bars);
+        if raw_m5.is_some() && studies_allowed_for_tf(tf) {
+            map_overlay_indices(&mut part.overlays, source, &state.bars);
+        }
+        combined.overlays.extend(part.overlays);
+        combined.status_chip = combined.status_chip.or(part.status_chip);
+    }
+    combined.overlays.sort_by(|a, b| {
+        (a.ib_start_idx, a.session_end_idx, a.study_label).cmp(&(
+            b.ib_start_idx,
+            b.session_end_idx,
+            b.study_label,
+        ))
+    });
+    if !studies_allowed_for_tf(tf) {
+        combined.overlays.clear();
+    }
+    let value = Rc::new(combined);
+    let mut cache = state.render_cache.borrow_mut();
+    if cache.overlays.len() >= MAX_RENDER_CACHE_ENTRIES {
+        cache.overlays.clear();
+    }
+    cache.overlays.insert(key, Rc::clone(&value));
+    value
+}
+
+fn cached_bar_vectors(state: &ChartState) -> (Rc<Vec<Bar>>, Rc<Vec<Bar>>) {
+    let mut cache = state.render_cache.borrow_mut();
+    let bars = match cache.bars.as_ref() {
+        Some((revision, bars)) if *revision == state.data_revision => Rc::clone(bars),
+        _ => {
+            let bars = Rc::new(state.bars.clone());
+            cache.bars = Some((state.data_revision, Rc::clone(&bars)));
+            bars
+        }
+    };
+    let raw = match state.raw_m5.as_ref() {
+        Some(source) => match cache.raw_m5.as_ref() {
+            Some((revision, bars)) if *revision == state.data_revision => Rc::clone(bars),
+            _ => {
+                let bars = Rc::new(source.clone());
+                cache.raw_m5 = Some((state.data_revision, Rc::clone(&bars)));
+                bars
+            }
+        },
+        None => Rc::clone(&bars),
+    };
+    (bars, raw)
+}
+
+fn cached_indicator_data(state: &ChartState) -> Rc<IndicatorRenderData> {
+    let key = format!("{}:{:?}", state.data_revision, state.indicators.items);
+    if let Some(value) = state.render_cache.borrow().indicators.get(&key) {
+        return Rc::clone(value);
+    }
+    let ohlcv = to_ohlcv_bars(&state.bars);
+    let closes: Vec<f64> = state.bars.iter().map(|bar| bar.close).collect();
+    let bands: Vec<(u64, BollingerBands)> = state
+        .indicators
+        .items
+        .iter()
+        .filter_map(|inst| match inst.kind {
+            IndicatorType::Bollinger {
+                period,
+                std_mult_tenths,
+            } => Some((
+                inst.id,
+                bollinger(
+                    &closes,
+                    period.clamp(1, 200),
+                    std_mult_tenths.clamp(5, 50) as f64 / 10.0,
+                ),
+            )),
+            _ => None,
+        })
+        .collect();
+    let macd_results: Vec<(u64, MacdResult)> = state
+        .indicators
+        .items
+        .iter()
+        .filter_map(|inst| match inst.kind {
+            IndicatorType::Macd {
+                fast,
+                slow,
+                signal,
+                variant,
+            } => Some((
+                inst.id,
+                macd(
+                    &closes,
+                    fast.clamp(1, 100),
+                    slow.clamp(1, 100),
+                    signal.clamp(1, 100),
+                    variant,
+                ),
+            )),
+            _ => None,
+        })
+        .collect();
+    let series = state
+        .indicators
+        .items
+        .iter()
+        .cloned()
+        .map(|inst| {
+            let values = match inst.kind {
+                IndicatorType::Ma {
+                    kind: MaKind::Sma,
+                    period,
+                } => sma(&closes, period.clamp(1, 200)),
+                IndicatorType::Ma {
+                    kind: MaKind::Ema,
+                    period,
+                } => ema(&closes, period.clamp(1, 200)),
+                IndicatorType::Vwap => vwap(&ohlcv),
+                IndicatorType::Atr { period } => atr(&ohlcv, period.clamp(1, 100)),
+                IndicatorType::Rsi { period } => rsi(&closes, period.clamp(1, 100)),
+                IndicatorType::Bollinger { .. } => bands
+                    .iter()
+                    .find(|(id, _)| *id == inst.id)
+                    .map(|(_, result)| result.middle.clone())
+                    .unwrap_or_default(),
+                IndicatorType::Macd { .. } => macd_results
+                    .iter()
+                    .find(|(id, _)| *id == inst.id)
+                    .map(|(_, result)| result.macd.clone())
+                    .unwrap_or_default(),
+            };
+            (inst, values)
+        })
+        .collect();
+    let value = Rc::new(IndicatorRenderData {
+        bands,
+        macd: macd_results,
+        series,
+    });
+    let mut cache = state.render_cache.borrow_mut();
+    if cache.indicators.len() >= MAX_RENDER_CACHE_ENTRIES {
+        cache.indicators.clear();
+    }
+    cache.indicators.insert(key, Rc::clone(&value));
+    value
+}
+
+fn cached_stretch_values(state: &ChartState, spec: StretchSpec) -> Rc<Vec<(i64, Option<f64>)>> {
+    let key = format!("{}:{spec:?}", state.data_revision);
+    if let Some(value) = state.render_cache.borrow().stretches.get(&key) {
+        return Rc::clone(value);
+    }
+    let values = state.raw_m5.as_deref().map_or_else(Vec::new, |bars| {
+        let source = to_ohlcv_bars(bars);
+        let days = aggregate_ny_days(&source);
+        days.iter()
+            .zip(compute_stretch_series(&days, spec))
+            .map(|(day, stretch)| (day.day_key, stretch))
+            .collect()
+    });
+    let value = Rc::new(values);
+    let mut cache = state.render_cache.borrow_mut();
+    if cache.stretches.len() >= MAX_RENDER_CACHE_ENTRIES {
+        cache.stretches.clear();
+    }
+    cache.stretches.insert(key, Rc::clone(&value));
+    value
+}
+
+fn cached_chart_breakouts(
+    state: &ChartState,
+    anchor: ReferenceAnchor,
+    stretch: StretchSpec,
+    pair: bajang_core::sessions::SessionPair,
+    filter: BreakoutFilter,
+) -> Rc<Vec<crate::overlays::BreakoutSegment>> {
+    let key = format!(
+        "{}:{anchor:?}:{stretch:?}:{pair:?}:{filter:?}",
+        state.data_revision
+    );
+    if let Some(value) = state.render_cache.borrow().breakouts.get(&key) {
+        return Rc::clone(value);
+    }
+    let bars = state.raw_m5.as_deref().unwrap_or(&state.bars);
+    let source = to_ohlcv_bars(bars);
+    let value = Rc::new(compute_chart_breakouts(
+        &source, anchor, stretch, pair, filter,
+    ));
+    let mut cache = state.render_cache.borrow_mut();
+    if cache.breakouts.len() >= MAX_RENDER_CACHE_ENTRIES {
+        cache.breakouts.clear();
+    }
+    cache.breakouts.insert(key, Rc::clone(&value));
+    value
 }
 
 impl ChartState {
@@ -744,6 +1008,7 @@ impl ChartState {
         self.fetch_gen = self.fetch_gen.wrapping_add(1);
         self.loading = false;
         self.bars = resample_bars(raw, tf);
+        self.data_revision = self.data_revision.wrapping_add(1);
         self.viewport.reset();
         self.viewport.clamp(self.bars.len());
         self.hovered_bar_idx = None;
@@ -796,6 +1061,8 @@ impl ChartState {
             ib_bars: DEFAULT_IB_BARS,
             templates: Vec::new(),
             drawings: DrawingStore::default(),
+            data_revision: 0,
+            render_cache: RefCell::default(),
             stashed_live: None,
         }
     }
@@ -815,6 +1082,7 @@ impl ChartState {
                 ));
             }
             self.bars = fixture_bars_from_study(study, self.timeframe);
+            self.data_revision = self.data_revision.wrapping_add(1);
             self.source = DataSource::OfflineFixture;
             self.status_message = Some(
                 "Illustrative fixture — June study levels (no live Yahoo session today)."
@@ -826,6 +1094,7 @@ impl ChartState {
             self.hovered_bar_idx = None;
         } else if let Some((live_bars, live_src, live_msg, live_err)) = self.stashed_live.take() {
             self.bars = live_bars;
+            self.data_revision = self.data_revision.wrapping_add(1);
             self.source = live_src;
             self.status_message = live_msg;
             self.is_error = live_err;
@@ -834,6 +1103,7 @@ impl ChartState {
             self.hovered_bar_idx = None;
         } else if self.source == DataSource::OfflineFixture {
             self.bars = fixture_bars_from_study(study, self.timeframe);
+            self.data_revision = self.data_revision.wrapping_add(1);
             self.viewport.reset();
             self.viewport.clamp(self.bars.len());
             self.hovered_bar_idx = None;
@@ -869,6 +1139,7 @@ impl ChartState {
                 } else {
                     self.raw_m5 = raw_m5;
                     self.bars = bars;
+                    self.data_revision = self.data_revision.wrapping_add(1);
                     self.source = source;
                     self.status_message = note;
                     self.is_error = is_error;
@@ -881,10 +1152,12 @@ impl ChartState {
                 rate_limited,
             } => {
                 self.raw_m5 = None;
+                self.data_revision = self.data_revision.wrapping_add(1);
                 if is_illustrative {
                     return;
                 }
                 self.bars = fixture_bars_from_study(active_study, self.timeframe);
+                self.data_revision = self.data_revision.wrapping_add(1);
                 self.source = DataSource::OfflineFixture;
                 self.hovered_bar_idx = None;
                 self.viewport.reset();
@@ -1082,52 +1355,30 @@ pub fn render_chart_panel<V: 'static>(
     let is_offline = state.source == DataSource::OfflineFixture;
     // Extra studies (Slice 8b) draw only their own overlays; session studies
     // keep the IB machinery.
-    let mut overlay_comp = match active_extra {
-        Some(_) => OverlayComputation {
+    let overlay_comp = match active_extra {
+        Some(_) => Rc::new(OverlayComputation {
             overlays: Vec::new(),
             status_chip: None,
             is_illustrative: false,
-        },
-        None => {
-            let raw_m5 = state.raw_m5.as_deref().filter(|bars| !bars.is_empty());
-            let source = if studies_allowed_for_tf(tf) {
-                raw_m5.unwrap_or(&state.bars)
-            } else {
-                &state.bars
-            };
-            let studies: Vec<&Study> = if enabled_studies.is_empty() {
-                Vec::new()
-            } else {
-                enabled_studies.to_vec()
-            };
-            let mut combined = OverlayComputation {
-                overlays: Vec::new(),
-                status_chip: None,
-                is_illustrative: false,
-            };
-            for study in studies {
-                let mut part = compute_overlays(study, tf, source, is_offline, state.ib_bars);
-                if raw_m5.is_some() && studies_allowed_for_tf(tf) {
-                    map_overlay_indices(&mut part.overlays, source, &state.bars);
-                }
-                combined.overlays.extend(part.overlays);
-                combined.status_chip = combined.status_chip.or(part.status_chip);
-            }
-            combined.overlays.sort_by(|a, b| {
-                (a.ib_start_idx, a.session_end_idx, a.study_label).cmp(&(
-                    b.ib_start_idx,
-                    b.session_end_idx,
-                    b.study_label,
-                ))
-            });
-            combined
-        }
+        }),
+        None => cached_overlay_computation(state, tf, enabled_studies, is_offline),
     };
-    if !studies_allowed_for_tf(tf) {
-        overlay_comp.overlays.clear();
-    }
-    let extra_data: Option<ExtraStudyData> =
-        active_extra.map(|_| ExtraStudyData::compute_with_ib_bars(&state.bars, state.ib_bars));
+    let extra_data: Option<Rc<ExtraStudyData>> = active_extra.map(|study| {
+        let key = format!("{}:{study:?}:{}", state.data_revision, state.ib_bars);
+        if let Some(data) = state.render_cache.borrow().extra.get(&key) {
+            return Rc::clone(data);
+        }
+        let data = Rc::new(ExtraStudyData::compute_with_ib_bars(
+            &state.bars,
+            state.ib_bars,
+        ));
+        let mut cache = state.render_cache.borrow_mut();
+        if cache.extra.len() >= MAX_RENDER_CACHE_ENTRIES {
+            cache.extra.clear();
+        }
+        cache.extra.insert(key, Rc::clone(&data));
+        data
+    });
     let (overlay_style, mut study_badge_text) = match active_extra {
         Some(es) => {
             let accent = es.accent();
@@ -1224,9 +1475,8 @@ pub fn render_chart_panel<V: 'static>(
         ),
     };
     if volatility_breakout {
-        let bars = state.raw_m5.as_deref().unwrap_or(&state.bars);
-        let latest = compute_chart_breakouts(
-            &crate::extra_studies::to_ohlcv_bars(bars),
+        let latest = cached_chart_breakouts(
+            state,
             base_anchor,
             active_stretch,
             session_pair,
@@ -1377,82 +1627,8 @@ pub fn render_chart_panel<V: 'static>(
     let show_sessions_for_canvas = state.show_session_demarcators && sessions_allowed_for_tf(tf);
     let show_daily_for_canvas = state.show_daily_demarkers && daily_demarkers_allowed_for_tf(tf);
     let show_weekly_for_canvas = state.show_weekly_demarkers && weekly_demarkers_allowed_for_tf(tf);
-    let ohlcv = to_ohlcv_bars(&state.bars);
-    let closes: Vec<f64> = state.bars.iter().map(|b| b.close).collect();
-    let indicator_bands: Vec<(u64, BollingerBands)> = state
-        .indicators
-        .items
-        .iter()
-        .filter_map(|inst| match inst.kind {
-            IndicatorType::Bollinger {
-                period,
-                std_mult_tenths,
-            } => Some((
-                inst.id,
-                bollinger(
-                    &closes,
-                    period.clamp(1, 200),
-                    std_mult_tenths.clamp(5, 50) as f64 / 10.0,
-                ),
-            )),
-            _ => None,
-        })
-        .collect();
-    let indicator_macd: Vec<(u64, MacdResult)> = state
-        .indicators
-        .items
-        .iter()
-        .filter_map(|inst| match inst.kind {
-            IndicatorType::Macd {
-                fast,
-                slow,
-                signal,
-                variant,
-            } => Some((
-                inst.id,
-                macd(
-                    &closes,
-                    fast.clamp(1, 100),
-                    slow.clamp(1, 100),
-                    signal.clamp(1, 100),
-                    variant,
-                ),
-            )),
-            _ => None,
-        })
-        .collect();
-    let indicator_series: Vec<(IndicatorInstance, Vec<Option<f64>>)> = state
-        .indicators
-        .items
-        .iter()
-        .cloned()
-        .map(|inst| {
-            let values = match inst.kind {
-                IndicatorType::Ma {
-                    kind: MaKind::Sma,
-                    period,
-                } => sma(&closes, period.clamp(1, 200)),
-                IndicatorType::Ma {
-                    kind: MaKind::Ema,
-                    period,
-                } => ema(&closes, period.clamp(1, 200)),
-                IndicatorType::Vwap => vwap(&ohlcv),
-                IndicatorType::Atr { period } => atr(&ohlcv, period.clamp(1, 100)),
-                IndicatorType::Rsi { period } => rsi(&closes, period.clamp(1, 100)),
-                IndicatorType::Bollinger { .. } => indicator_bands
-                    .iter()
-                    .find(|(id, _)| *id == inst.id)
-                    .map(|(_, bands)| bands.middle.clone())
-                    .unwrap_or_default(),
-                IndicatorType::Macd { .. } => indicator_macd
-                    .iter()
-                    .find(|(id, _)| *id == inst.id)
-                    .map(|(_, result)| result.macd.clone())
-                    .unwrap_or_default(),
-            };
-            (inst, values)
-        })
-        .collect();
+    let indicator_data = cached_indicator_data(state);
+    let indicator_series = &indicator_data.series;
 
     // Header row: source badge + timeframe selector + zoom/pan + refresh
     let tf_pills = TIMEFRAME_PRESETS.iter().fold(
@@ -2460,42 +2636,30 @@ pub fn render_chart_panel<V: 'static>(
     let hover_y = state.hover_y;
     let plot_geo_ref = Rc::clone(&state.plot_geo);
     let drawing_scale_ref = Rc::clone(&state.drawing_scale);
-    let overlays_for_canvas = overlay_comp.overlays;
+    let overlays_for_canvas = Rc::clone(&overlay_comp);
     let toggles_for_canvas = state.overlay_toggles;
     let style_for_canvas = overlay_style;
     let visible_range_for_canvas = range.clone();
-    let all_bars_for_canvas: Vec<Bar> = state.bars.clone();
-    let extra_canvas: Option<(ExtraStudy, ExtraStudyData)> = active_extra.zip(extra_data);
+    let (all_bars_for_canvas, raw_bars_for_canvas) = cached_bar_vectors(state);
+    let extra_canvas: Option<(ExtraStudy, Rc<ExtraStudyData>)> = active_extra.zip(extra_data);
     let drawings_for_canvas = state.drawings.active(symbol, timeframe_label(tf));
-    let stretch_by_day: Vec<(i64, Option<f64>)> = if active_stretch == StretchSpec::None {
-        Vec::new()
+    let stretch_for_canvas = if active_stretch == StretchSpec::None {
+        Rc::new(Vec::new())
     } else {
-        state.raw_m5.as_deref().map_or_else(Vec::new, |bars| {
-            let source = crate::extra_studies::to_ohlcv_bars(bars);
-            let days = aggregate_ny_days(&source);
-            days.iter()
-                .zip(compute_stretch_series(&days, active_stretch))
-                .map(|(day, stretch)| (day.day_key, stretch))
-                .collect()
-        })
+        cached_stretch_values(state, active_stretch)
     };
-    let stretch_for_canvas = stretch_by_day;
     let breakout_for_canvas = if volatility_breakout {
-        {
-            let bars = state.raw_m5.as_deref().unwrap_or(&state.bars);
-            let source = crate::extra_studies::to_ohlcv_bars(bars);
-            compute_chart_breakouts(
-                &source,
-                base_anchor,
-                active_stretch,
-                session_pair,
-                active_filter,
-            )
-        }
+        cached_chart_breakouts(
+            state,
+            base_anchor,
+            active_stretch,
+            session_pair,
+            active_filter,
+        )
     } else {
-        Vec::new()
+        Rc::new(Vec::new())
     };
-    let breakout_source_for_canvas = state.raw_m5.clone().unwrap_or_else(|| state.bars.clone());
+    let breakout_source_for_canvas = raw_bars_for_canvas;
 
     let visible_indicator_series: Vec<(IndicatorInstance, Vec<Option<f64>>)> = indicator_series
         .iter()
@@ -2603,7 +2767,7 @@ pub fn render_chart_panel<V: 'static>(
             let vol_gap = if has_volume { 6.0 } else { 0.0 };
             let price_area_h = (upper_height - vol_area_h - vol_gap).max(10.0);
             let mut extra_levels = visible_overlay_levels(
-                &overlays_for_canvas,
+                &overlays_for_canvas.overlays,
                 &visible_range_for_canvas,
                 &toggles_for_canvas,
             );
@@ -3036,7 +3200,7 @@ pub fn render_chart_panel<V: 'static>(
             // Session Box overlays drawn behind candlesticks
             paint_session_boxes(
                 window,
-                &overlays_for_canvas,
+                &overlays_for_canvas.overlays,
                 &visible_range_for_canvas,
                 &toggles_for_canvas,
                 &style_for_canvas,
@@ -3102,7 +3266,7 @@ pub fn render_chart_panel<V: 'static>(
             paint_overlay_lines_and_markers(
                 window,
                 cx,
-                &overlays_for_canvas,
+                &overlays_for_canvas.overlays,
                 &visible_range_for_canvas,
                 &visible_bars,
                 &toggles_for_canvas,
@@ -3118,7 +3282,7 @@ pub fn render_chart_panel<V: 'static>(
             );
 
             if volatility_breakout && studies_allowed_for_tf(tf) {
-                for day in &breakout_for_canvas {
+                for day in breakout_for_canvas.iter() {
                     let (base, offset) = (day.base, day.offset);
                     let start_ts = day.start_ts;
                     let end_ts = day.end_ts;
@@ -3230,7 +3394,7 @@ pub fn render_chart_panel<V: 'static>(
             // Stretch triggers share each session's NY-close boundary and leave
             // the solid IB levels visible beneath them.
             if studies_allowed_for_tf(tf) && active_stretch != StretchSpec::None {
-                for ov in &overlays_for_canvas {
+                for ov in overlays_for_canvas.overlays.iter() {
                     if ov.is_fixture || ov.session_end_ts <= 0 {
                         continue;
                     }
@@ -3285,7 +3449,7 @@ pub fn render_chart_panel<V: 'static>(
             // the individual selected levels are painted immediately below.
             paint_ib_quadrants_and_ext(
                 window,
-                &overlays_for_canvas,
+                &overlays_for_canvas.overlays,
                 &visible_range_for_canvas,
                 &toggles_for_canvas,
                 &style_for_canvas,
@@ -3298,7 +3462,7 @@ pub fn render_chart_panel<V: 'static>(
             );
             paint_selected_overlay_levels(
                 window,
-                &overlays_for_canvas,
+                &overlays_for_canvas.overlays,
                 &visible_range_for_canvas,
                 toggles_for_canvas.levels,
                 &style_for_canvas,
@@ -3680,7 +3844,7 @@ pub fn render_chart_panel<V: 'static>(
                     IndicatorType::Macd { .. } => {}
                     IndicatorType::Bollinger { .. } => {
                         let Some((_, bands)) =
-                            indicator_bands.iter().find(|(id, _)| *id == inst.id)
+                            indicator_data.bands.iter().find(|(id, _)| *id == inst.id)
                         else {
                             continue;
                         };
@@ -3886,7 +4050,8 @@ pub fn render_chart_panel<V: 'static>(
                     else {
                         continue;
                     };
-                    let Some((_, result)) = indicator_macd.iter().find(|(id, _)| *id == inst.id)
+                    let Some((_, result)) =
+                        indicator_data.macd.iter().find(|(id, _)| *id == inst.id)
                     else {
                         continue;
                     };
@@ -4326,6 +4491,51 @@ mod tests {
             first_break_up_idx: None,
             first_break_down_idx: None,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn render_cache_hits_across_dropdown_toggles_and_invalidates_inputs() {
+        let study = august_london_study();
+        let mut chart = ChartState::new(&study);
+
+        let overlay_first = cached_overlay_computation(&chart, Timeframe::M5, &[&study], true);
+        chart.demarkers_open = !chart.demarkers_open;
+        chart.indicators_open = !chart.indicators_open;
+        let overlay_after_dropdown =
+            cached_overlay_computation(&chart, Timeframe::M5, &[&study], true);
+        assert!(Rc::ptr_eq(&overlay_first, &overlay_after_dropdown));
+
+        let indicator_first = cached_indicator_data(&chart);
+        chart.demarkers_open = !chart.demarkers_open;
+        chart.indicators_open = !chart.indicators_open;
+        let indicator_after_dropdown = cached_indicator_data(&chart);
+        assert!(Rc::ptr_eq(&indicator_first, &indicator_after_dropdown));
+
+        let mut changed_study = study.clone();
+        changed_study.cutoff_time = "09:30".into();
+        let changed_overlay =
+            cached_overlay_computation(&chart, Timeframe::M5, &[&changed_study], true);
+        assert!(!Rc::ptr_eq(&overlay_first, &changed_overlay));
+
+        chart.bars.push(sample_bar(1, 10.0, 11.0, 9.0, 10.5, 1.0));
+        chart.data_revision = chart.data_revision.wrapping_add(1);
+        let indicator_after_bars = cached_indicator_data(&chart);
+        assert!(!Rc::ptr_eq(&indicator_first, &indicator_after_bars));
+
+        chart.indicators.items.push(IndicatorInstance {
+            id: 100,
+            kind: IndicatorType::Ma {
+                kind: MaKind::Sma,
+                period: 10,
+            },
+            visible: true,
+            color_hex: 0x38bdf8,
+        });
+        let indicator_after_parameters = cached_indicator_data(&chart);
+        assert!(!Rc::ptr_eq(
+            &indicator_after_bars,
+            &indicator_after_parameters
+        ));
     }
 
     #[::core::prelude::v1::test]
