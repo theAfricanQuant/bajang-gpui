@@ -921,7 +921,19 @@ impl BajangApp {
             },
         );
         let levels_button = self.defs[self.active_study].study.is_some().then(|| {
-            let count = toggles.levels.active_count();
+            let count = if self.volatility_breakout {
+                [
+                    toggles.levels.ext_05,
+                    toggles.levels.ext_10,
+                    toggles.levels.ext_15,
+                    toggles.levels.ext_20,
+                ]
+                .into_iter()
+                .filter(|enabled| *enabled)
+                .count()
+            } else {
+                toggles.levels.active_count()
+            };
             let listener = cx.listener(
                 |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
                     if !this.levels_dropdown_open {
@@ -979,7 +991,8 @@ impl BajangApp {
                 .rounded_md()
                 .bg(CARD)
                 .border_1()
-                .border_color(BORDER);
+                .border_color(BORDER)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
             for (group, range) in [("Quadrants", 0..3), ("Extensions", 3..7)] {
                 let quadrants = group == "Quadrants";
                 if self.volatility_breakout && quadrants {
@@ -1165,7 +1178,8 @@ impl BajangApp {
                     .bg(CARD)
                     .border_1()
                     .border_color(BORDER)
-                    .rounded_md(),
+                    .rounded_md()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 |menu, (idx, anchor)| {
                     let label = base_anchor_name(anchor);
                     let selected = anchor == self.base_anchor;
@@ -1222,7 +1236,8 @@ impl BajangApp {
                     .bg(CARD)
                     .border_1()
                     .border_color(BORDER)
-                    .rounded_md(),
+                    .rounded_md()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 |menu, value| {
                     let selected = ib_bars == value;
                     let listener = cx.listener(
@@ -1307,7 +1322,8 @@ impl BajangApp {
                     .border_1()
                     .border_color(BORDER)
                     .rounded_md()
-                    .shadow_lg(),
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 |menu, (idx, spec)| {
                     let selected = self.active_stretch == spec;
                     let label = stretch_name(spec);
@@ -1415,7 +1431,9 @@ impl BajangApp {
                     .when(self.volatility_breakout, |el| el.child(anchor_button)),
             )
             .when(!self.volatility_breakout, |el| el.when_some(ib_menu, |el, menu| el.child(menu)))
-            .when_some(anchor_menu, |el, menu| el.when(self.volatility_breakout, |el| el.child(menu)))
+            .when_some(anchor_menu, |el, menu| {
+                el.when(self.volatility_breakout, |el| el.child(deferred(menu)))
+            })
             .child(
                 div()
                     .id("studies-sidebar-scroll")

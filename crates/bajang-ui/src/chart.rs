@@ -3038,34 +3038,43 @@ pub fn render_chart_panel<V: 'static>(
                     let (Some(first), Some(last)) = (first, last) else {
                         continue;
                     };
+                    if first > last {
+                        continue;
+                    }
                     let x1 = plot_left + first as f32 * slot_w;
                     let x2 = plot_left + (last + 1) as f32 * slot_w;
                     let upper = base + offset;
                     let lower = base - offset;
                     if toggles_for_canvas.session_box {
-                        crate::overlays::paint_dashed_hline(
-                            window,
-                            x1,
-                            x2,
-                            scale.price_to_y(base),
-                            1.6,
-                            8.0,
-                            0.0,
-                            with_alpha(overlay_style.accent, 0.9),
-                        );
-                    }
-                    if toggles_for_canvas.ib_levels {
-                        for price in [upper, lower] {
+                        let y = scale.price_to_y(base);
+                        if y >= plot_top && y <= plot_top + price_area_h {
                             crate::overlays::paint_dashed_hline(
                                 window,
                                 x1,
                                 x2,
-                                scale.price_to_y(price),
-                                1.25,
-                                5.0,
-                                4.0,
-                                with_alpha(overlay_style.accent, 0.72),
+                                y,
+                                1.6,
+                                8.0,
+                                0.0,
+                                with_alpha(overlay_style.accent, 0.9),
                             );
+                        }
+                    }
+                    if toggles_for_canvas.ib_levels {
+                        for price in [upper, lower] {
+                            let y = scale.price_to_y(price);
+                            if y >= plot_top && y <= plot_top + price_area_h {
+                                crate::overlays::paint_dashed_hline(
+                                    window,
+                                    x1,
+                                    x2,
+                                    y,
+                                    1.25,
+                                    5.0,
+                                    4.0,
+                                    with_alpha(overlay_style.accent, 0.72),
+                                );
+                            }
                         }
                     }
                     for (multiple, enabled) in [
@@ -3076,16 +3085,19 @@ pub fn render_chart_panel<V: 'static>(
                     ] {
                         if enabled {
                             for price in [upper + offset * multiple, lower - offset * multiple] {
-                                crate::overlays::paint_dashed_hline(
-                                    window,
-                                    x1,
-                                    x2,
-                                    scale.price_to_y(price),
-                                    1.0,
-                                    3.0,
-                                    4.0,
-                                    with_alpha(overlay_style.accent, 0.5),
-                                );
+                                let y = scale.price_to_y(price);
+                                if y >= plot_top && y <= plot_top + price_area_h {
+                                    crate::overlays::paint_dashed_hline(
+                                        window,
+                                        x1,
+                                        x2,
+                                        y,
+                                        1.0,
+                                        3.0,
+                                        4.0,
+                                        with_alpha(overlay_style.accent, 0.5),
+                                    );
+                                }
                             }
                         }
                     }
@@ -3105,13 +3117,15 @@ pub fn render_chart_panel<V: 'static>(
                         {
                             let x = plot_left + index as f32 * slot_w + slot_w * 0.5;
                             let y = scale.price_to_y(if is_upper { upper } else { lower });
-                            window.paint_quad(fill(
-                                Bounds::new(
-                                    point(px(x - 3.0), px(y - 3.0)),
-                                    size(px(6.0), px(6.0)),
-                                ),
-                                overlay_style.accent,
-                            ));
+                            if y >= plot_top && y <= plot_top + price_area_h {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(x - 3.0), px(y - 3.0)),
+                                        size(px(6.0), px(6.0)),
+                                    ),
+                                    overlay_style.accent,
+                                ));
+                            }
                         }
                     }
                 }
