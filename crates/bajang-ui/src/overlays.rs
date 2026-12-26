@@ -5,7 +5,10 @@
 //! candle **close** strictly beyond IB High (`close > ib_high`) or IB Low
 //! (`close < ib_low`). Wick-only pokes never trigger a break or marker.
 
-use bajang_core::stretch::apply_stretch_to_ib;
+use bajang_core::stretch::{
+    apply_stretch_to_ib, compute_reference_prices, compute_stretch_series, DailyOhlc,
+    ReferenceAnchor, StretchSpec,
+};
 use bajang_core::studies::{measure_ib12, Outcome, SessionRow, Study, IB_BARS};
 use bajang_data::{Bar, Timeframe};
 use gpui::*;
@@ -329,6 +332,30 @@ pub struct IbOverlay {
 /// selected stretch is zero.
 pub fn stretch_trigger_levels(ib_high: f64, ib_low: f64, stretch: f64) -> (f64, f64) {
     apply_stretch_to_ib(ib_high, ib_low, stretch)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BreakoutDay {
+    pub day_key: i64,
+    pub base: Option<f64>,
+    pub offset: Option<f64>,
+}
+
+pub fn compute_breakout_days(
+    days: &[DailyOhlc],
+    anchor: ReferenceAnchor,
+    spec: StretchSpec,
+) -> Vec<BreakoutDay> {
+    let bases = compute_reference_prices(days, anchor);
+    let offsets = compute_stretch_series(days, spec);
+    days.iter()
+        .enumerate()
+        .map(|(i, day)| BreakoutDay {
+            day_key: day.day_key,
+            base: bases[i],
+            offset: offsets[i],
+        })
+        .collect()
 }
 
 /// Full result of computing overlays for the active study against loaded bars.
@@ -1877,5 +1904,38 @@ mod tests {
     fn stretch_trigger_levels_preserve_plain_ib_and_expand_symmetrically() {
         assert_eq!(stretch_trigger_levels(110.0, 100.0, 0.0), (110.0, 100.0));
         assert_eq!(stretch_trigger_levels(110.0, 100.0, 2.5), (112.5, 97.5));
+    }
+
+    #[::core::prelude::v1::test]
+    fn breakout_day_computation_uses_causal_base_and_offset() {
+        let days = vec![
+            DailyOhlc {
+                day_key: 10,
+                open: 100.0,
+                high: 110.0,
+                low: 90.0,
+                close: 105.0,
+            },
+            DailyOhlc {
+                day_key: 11,
+                open: 108.0,
+                high: 120.0,
+                low: 100.0,
+                close: 115.0,
+            },
+        ];
+        let result = compute_breakout_days(
+            &days,
+            ReferenceAnchor::PriorClose,
+            StretchSpec::WilliamsPriorDayRange { multiple: 0.5 },
+        );
+        assert_eq!(result[0].base, None);
+        assert_eq!(result[0].offset, None);
+        assert_eq!(result[1].base, Some(105.0));
+        assert_eq!(result[1].offset, Some(10.0));
+        assert_eq!(
+            result[1].base.map(|base| base + result[1].offset.unwrap()),
+            Some(115.0)
+        );
     }
 }

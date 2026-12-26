@@ -44,6 +44,50 @@ pub struct DailyOhlc {
     pub close: f64,
 }
 
+/// Causal daily anchor used by volatility breakout studies.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ReferenceAnchor {
+    TodayOpen,
+    PriorClose,
+    PriorHigh,
+    PriorLow,
+    PriorHl2,
+    PriorHlc3,
+    PriorOhlc4,
+    PriorHlcc4,
+}
+
+/// Returns one Base Price per NY trading day. Every prior-day anchor uses
+/// only the previous completed aggregate; TodayOpen uses the current day open.
+pub fn compute_reference_prices(days: &[DailyOhlc], anchor: ReferenceAnchor) -> Vec<Option<f64>> {
+    days.iter()
+        .enumerate()
+        .map(|(i, day)| {
+            let value = match anchor {
+                ReferenceAnchor::TodayOpen => day.open,
+                _ => {
+                    let prior = days.get(i.checked_sub(1)?)?;
+                    match anchor {
+                        ReferenceAnchor::PriorClose => prior.close,
+                        ReferenceAnchor::PriorHigh => prior.high,
+                        ReferenceAnchor::PriorLow => prior.low,
+                        ReferenceAnchor::PriorHl2 => (prior.high + prior.low) / 2.0,
+                        ReferenceAnchor::PriorHlc3 => (prior.high + prior.low + prior.close) / 3.0,
+                        ReferenceAnchor::PriorOhlc4 => {
+                            (prior.open + prior.high + prior.low + prior.close) / 4.0
+                        }
+                        ReferenceAnchor::PriorHlcc4 => {
+                            (prior.high + prior.low + 2.0 * prior.close) / 4.0
+                        }
+                        ReferenceAnchor::TodayOpen => unreachable!(),
+                    }
+                }
+            };
+            value.is_finite().then_some(value)
+        })
+        .collect()
+}
+
 fn finite(b: &DailyOhlc) -> bool {
     b.open.is_finite() && b.high.is_finite() && b.low.is_finite() && b.close.is_finite()
 }
@@ -400,5 +444,68 @@ mod tests {
     #[test]
     fn ib_stretch_is_symmetric() {
         assert_eq!(apply_stretch_to_ib(110.0, 100.0, 2.5), (112.5, 97.5));
+    }
+
+    #[test]
+    fn reference_anchors_use_expected_daily_prices_and_prior_days() {
+        let d = vec![
+            DailyOhlc {
+                day_key: 1,
+                open: 10.,
+                high: 14.,
+                low: 6.,
+                close: 12.,
+            },
+            DailyOhlc {
+                day_key: 2,
+                open: 20.,
+                high: 28.,
+                low: 16.,
+                close: 24.,
+            },
+        ];
+        assert_eq!(
+            compute_reference_prices(&d, ReferenceAnchor::TodayOpen),
+            vec![Some(10.), Some(20.)]
+        );
+        assert_eq!(
+            compute_reference_prices(&d, ReferenceAnchor::PriorClose),
+            vec![None, Some(12.)]
+        );
+        assert_eq!(
+            compute_reference_prices(&d, ReferenceAnchor::PriorHigh),
+            vec![None, Some(14.)]
+        );
+        assert_eq!(
+            compute_reference_prices(&d, ReferenceAnchor::PriorLow),
+            vec![None, Some(6.)]
+        );
+        assert_eq!(
+            compute_reference_prices(&d, ReferenceAnchor::PriorHl2),
+            vec![None, Some(10.)]
+        );
+        assert_eq!(
+            compute_reference_prices(&d, ReferenceAnchor::PriorHlc3),
+            vec![None, Some(32. / 3.)]
+        );
+        assert_eq!(
+            compute_reference_prices(&d, ReferenceAnchor::PriorOhlc4),
+            vec![None, Some(10.5)]
+        );
+        assert_eq!(
+            compute_reference_prices(&d, ReferenceAnchor::PriorHlcc4),
+            vec![None, Some(11.)]
+        );
+    }
+
+    #[test]
+    fn reference_anchor_is_strictly_causal() {
+        let mut d = days(3);
+        let first = compute_reference_prices(&d, ReferenceAnchor::PriorHigh);
+        d[2].high = 10_000.;
+        let changed_future = compute_reference_prices(&d, ReferenceAnchor::PriorHigh);
+        assert_eq!(first[0], changed_future[0]);
+        assert_eq!(first[1], changed_future[1]);
+        assert_eq!(changed_future[2], Some(d[1].high));
     }
 }

@@ -16,7 +16,9 @@ use bajang_core::ib_stats::{
 use bajang_core::storage::{
     merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
 };
-use bajang_core::stretch::{aggregate_ny_days, compute_stretch_series, StretchSpec};
+use bajang_core::stretch::{
+    aggregate_ny_days, compute_stretch_series, ReferenceAnchor, StretchSpec,
+};
 use bajang_core::studies::{august_london_study, august_new_york_study, Study};
 use bajang_core::validation::{
     compute_journal_stats, format_r, validate_practice_draft, JournalStats,
@@ -125,6 +127,45 @@ fn stretch_name(spec: StretchSpec) -> String {
     }
 }
 
+fn stretch_with_multiple(spec: StretchSpec, multiple: f64) -> StretchSpec {
+    match spec {
+        StretchSpec::None => StretchSpec::None,
+        StretchSpec::WilliamsPriorDayRange { .. } => {
+            StretchSpec::WilliamsPriorDayRange { multiple }
+        }
+        StretchSpec::WilderAtr { period, .. } => StretchSpec::WilderAtr { period, multiple },
+        StretchSpec::SheldonKnightThreeDayRange { .. } => {
+            StretchSpec::SheldonKnightThreeDayRange { multiple }
+        }
+        StretchSpec::TobyCrabelTenDayOpenExtreme { .. } => {
+            StretchSpec::TobyCrabelTenDayOpenExtreme { multiple }
+        }
+    }
+}
+
+fn stretch_multiple(spec: StretchSpec) -> f64 {
+    match spec {
+        StretchSpec::None => 0.0,
+        StretchSpec::WilliamsPriorDayRange { multiple }
+        | StretchSpec::WilderAtr { multiple, .. }
+        | StretchSpec::SheldonKnightThreeDayRange { multiple }
+        | StretchSpec::TobyCrabelTenDayOpenExtreme { multiple } => multiple,
+    }
+}
+
+fn base_anchor_name(anchor: ReferenceAnchor) -> &'static str {
+    match anchor {
+        ReferenceAnchor::TodayOpen => "Today Open",
+        ReferenceAnchor::PriorClose => "Prior Close",
+        ReferenceAnchor::PriorHigh => "Prior High",
+        ReferenceAnchor::PriorLow => "Prior Low",
+        ReferenceAnchor::PriorHl2 => "Prior HL/2",
+        ReferenceAnchor::PriorHlc3 => "Prior HLC/3",
+        ReferenceAnchor::PriorOhlc4 => "Prior OHLC/4",
+        ReferenceAnchor::PriorHlcc4 => "Prior HLCC/4",
+    }
+}
+
 fn study_is_ib(study: stats_view::StatsStudy) -> bool {
     study == stats_view::StatsStudy::Ib
 }
@@ -228,6 +269,9 @@ impl Render for SimpleTooltip {
 }
 
 struct BajangApp {
+    volatility_breakout: bool,
+    base_anchor: ReferenceAnchor,
+    base_anchor_open: bool,
     defs: Vec<StudyDef>,
     active_study: usize,
     london_open_enabled: bool,
@@ -356,6 +400,9 @@ impl BajangApp {
         let mut stats_state = stats_view::StatsState::default();
         stats_state.session = default_session_for_symbol("XAUUSD");
         let mut app = Self {
+            volatility_breakout: false,
+            base_anchor: ReferenceAnchor::TodayOpen,
+            base_anchor_open: false,
             defs,
             active_study: default_study,
             london_open_enabled: true,
@@ -696,7 +743,11 @@ impl BajangApp {
             .defs
             .iter()
             .enumerate()
-            .filter(|(_, def)| def.study.is_some())
+            .filter(|(_, def)| {
+                def.study.is_some()
+                    && (!self.volatility_breakout
+                        || matches!(def.label, "London Open" | "New York Open"))
+            })
             .fold(div().flex().flex_col().gap_1(), |col, (index, def)| {
                 let title = def.label;
                 let session_enabled = match def.label {
@@ -856,7 +907,15 @@ impl BajangApp {
                                 .when(enabled, |el| el.bg(rail_accent))
                                 .when(!enabled, |el| el.bg(BORDER)),
                         )
-                        .child(layer.label())
+                        .child(if self.volatility_breakout {
+                            match layer {
+                                OverlayLayer::SessionBox => "Base Line",
+                                OverlayLayer::IbLevels => "Breakout Lines",
+                                OverlayLayer::BreakMarkers => "Break Markers",
+                            }
+                        } else {
+                            layer.label()
+                        })
                         .on_click(listener),
                 )
             },
@@ -885,7 +944,13 @@ impl BajangApp {
                 .border_1()
                 .border_color(BORDER)
                 .text_color(TEXT)
-                .child(if count == 0 {
+                .child(if self.volatility_breakout {
+                    if count == 0 {
+                        "Extensions ▾".to_string()
+                    } else {
+                        format!("Extensions ({count}) ▾")
+                    }
+                } else if count == 0 {
                     "Quadrants & Extensions ▾".to_string()
                 } else {
                     format!("Quadrants & Extensions ({count}) ▾")
@@ -917,6 +982,9 @@ impl BajangApp {
                 .border_color(BORDER);
             for (group, range) in [("Quadrants", 0..3), ("Extensions", 3..7)] {
                 let quadrants = group == "Quadrants";
+                if self.volatility_breakout && quadrants {
+                    continue;
+                }
                 let all_selected = if quadrants {
                     self.draft_overlay_levels.all_quadrants_selected()
                 } else {
@@ -1052,6 +1120,77 @@ impl BajangApp {
             )
         });
         let ib_bars = clamp_ib_bars(self.chart.ib_bars);
+        let anchor_toggle = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                this.base_anchor_open = !this.base_anchor_open;
+                cx.notify();
+            },
+        );
+        let anchor_button = div()
+            .id("base-price-dropdown-toggle")
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_xs()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .text_color(TEXT)
+            .child(format!(
+                "Base Price ▾ · {}",
+                base_anchor_name(self.base_anchor)
+            ))
+            .on_click(anchor_toggle);
+        let anchor_menu = self.base_anchor_open.then(|| {
+            [
+                ReferenceAnchor::TodayOpen,
+                ReferenceAnchor::PriorClose,
+                ReferenceAnchor::PriorHigh,
+                ReferenceAnchor::PriorLow,
+                ReferenceAnchor::PriorHl2,
+                ReferenceAnchor::PriorHlc3,
+                ReferenceAnchor::PriorOhlc4,
+                ReferenceAnchor::PriorHlcc4,
+            ]
+            .into_iter()
+            .enumerate()
+            .fold(
+                div()
+                    .id("base-price-dropdown")
+                    .flex()
+                    .flex_col()
+                    .p_1()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .rounded_md(),
+                |menu, (idx, anchor)| {
+                    let label = base_anchor_name(anchor);
+                    let selected = anchor == self.base_anchor;
+                    let listener = cx.listener(
+                        move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                            this.base_anchor = anchor;
+                            this.base_anchor_open = false;
+                            cx.notify();
+                        },
+                    );
+                    menu.child(
+                        div()
+                            .id(format!("base-price-option-{idx}"))
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .text_xs()
+                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                            .when(!selected, |el| el.text_color(TEXT))
+                            .child(label)
+                            .on_click(listener),
+                    )
+                },
+            )
+        });
         let ib_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.ib_dropdown_open = !this.ib_dropdown_open;
@@ -1129,10 +1268,35 @@ impl BajangApp {
             .border_1()
             .border_color(BORDER)
             .text_color(TEXT)
-            .child(format!("Stretch ▾ · {}", stretch_name(self.active_stretch)))
+            .child(format!(
+                "Offset Price ▾ · {}",
+                stretch_name(self.active_stretch)
+            ))
             .on_click(stretch_toggle);
         let stretch_menu = self.stretch_dropdown_open.then(|| {
-            StretchSpec::default_presets().into_iter().enumerate().fold(
+            let presets = if self.volatility_breakout {
+                vec![
+                    StretchSpec::None,
+                    StretchSpec::WilliamsPriorDayRange { multiple: 0.5 },
+                    StretchSpec::WilderAtr {
+                        period: 5,
+                        multiple: 0.25,
+                    },
+                    StretchSpec::WilderAtr {
+                        period: 14,
+                        multiple: 0.25,
+                    },
+                    StretchSpec::WilderAtr {
+                        period: 35,
+                        multiple: 0.25,
+                    },
+                    StretchSpec::SheldonKnightThreeDayRange { multiple: 1.0 },
+                    StretchSpec::TobyCrabelTenDayOpenExtreme { multiple: 1.0 },
+                ]
+            } else {
+                StretchSpec::default_presets().to_vec()
+            };
+            let menu = presets.into_iter().enumerate().fold(
                 div()
                     .id("stretch-dropdown")
                     .flex()
@@ -1174,7 +1338,53 @@ impl BajangApp {
                             .on_click(listener),
                     )
                 },
-            )
+            );
+            if self.volatility_breakout && self.active_stretch != StretchSpec::None {
+                let decrement = cx.listener(
+                    |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                        let next = (stretch_multiple(this.active_stretch) - 0.25).max(0.0);
+                        this.active_stretch = stretch_with_multiple(this.active_stretch, next);
+                        cx.notify();
+                    },
+                );
+                let increment = cx.listener(
+                    |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                        let next = stretch_multiple(this.active_stretch) + 0.25;
+                        this.active_stretch = stretch_with_multiple(this.active_stretch, next);
+                        cx.notify();
+                    },
+                );
+                menu.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(TEXT)
+                        .child(
+                            div()
+                                .id("offset-k-decrement")
+                                .px_2()
+                                .cursor_pointer()
+                                .child("−")
+                                .on_click(decrement),
+                        )
+                        .child(format!("k × {:.2}", stretch_multiple(self.active_stretch)))
+                        .child(
+                            div()
+                                .id("offset-k-increment")
+                                .px_2()
+                                .cursor_pointer()
+                                .child("+")
+                                .on_click(increment),
+                        ),
+                )
+            } else {
+                menu
+            }
         });
         div()
             .w(px(210.))
@@ -1201,9 +1411,11 @@ impl BajangApp {
                             .text_color(MUTED)
                             .child("Studies"),
                     )
-                    .child(ib_stepper),
+                    .when(!self.volatility_breakout, |el| el.child(ib_stepper))
+                    .when(self.volatility_breakout, |el| el.child(anchor_button)),
             )
-            .when_some(ib_menu, |el, menu| el.child(menu))
+            .when(!self.volatility_breakout, |el| el.when_some(ib_menu, |el, menu| el.child(menu)))
+            .when_some(anchor_menu, |el, menu| el.when(self.volatility_breakout, |el| el.child(menu)))
             .child(
                 div()
                     .id("studies-sidebar-scroll")
@@ -1214,6 +1426,10 @@ impl BajangApp {
                     .gap_4()
                     .overflow_y_scroll()
                     .child(items)
+                    .when(self.volatility_breakout, |el| el.child(
+                        div().px_2().text_xs().text_color(MUTED)
+                            .child("London and New York toggles are visual context only; they do not change the daily Base Price."),
+                    ))
                     .child(
                         div()
                             .mt_3()
@@ -1236,6 +1452,18 @@ impl BajangApp {
 
     /// Center workspace: active strategy bar plus the selected view.
     fn render_center(&mut self, cx: &mut Context<Self>) -> Div {
+        let ib_strategy = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                this.volatility_breakout = false;
+                cx.notify();
+            },
+        );
+        let breakout_strategy = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                this.volatility_breakout = true;
+                cx.notify();
+            },
+        );
         let strategy_bar = div()
             .flex()
             .flex_row()
@@ -1258,14 +1486,33 @@ impl BajangApp {
             )
             .child(
                 div()
+                    .id("strategy-ib")
                     .px_3()
                     .py_1()
                     .rounded_md()
-                    .bg(ACCENT)
+                    .when(!self.volatility_breakout, |el| el.bg(ACCENT))
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(ACCENT_DARK)
-                    .child("Initial Balance (IB)"),
+                    .when(!self.volatility_breakout, |el| el.text_color(ACCENT_DARK))
+                    .when(self.volatility_breakout, |el| el.text_color(MUTED))
+                    .cursor_pointer()
+                    .child("Initial Balance (IB)")
+                    .on_click(ib_strategy),
+            )
+            .child(
+                div()
+                    .id("strategy-volatility-breakout")
+                    .px_3()
+                    .py_1()
+                    .rounded_md()
+                    .when(self.volatility_breakout, |el| el.bg(ACCENT))
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(self.volatility_breakout, |el| el.text_color(ACCENT_DARK))
+                    .when(!self.volatility_breakout, |el| el.text_color(MUTED))
+                    .cursor_pointer()
+                    .child("Volatility Breakout")
+                    .on_click(breakout_strategy),
             );
         let body = match self.center_view {
             AppView::Home => self.render_home(cx),
@@ -2021,7 +2268,10 @@ impl BajangApp {
                 .border_1()
                 .border_color(BORDER)
                 .text_color(TEXT)
-                .child(format!("Stretch ▾ · {}", stretch_name(self.active_stretch)))
+                .child(format!(
+                    "Offset Price ▾ · {}",
+                    stretch_name(self.active_stretch)
+                ))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.stretch_dropdown_open = !this.stretch_dropdown_open;
                     cx.notify();
@@ -2108,7 +2358,7 @@ impl BajangApp {
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
-                                .child(div().text_xs().text_color(MUTED).child("Stretch"))
+                                .child(div().text_xs().text_color(MUTED).child("Offset Price"))
                                 .child(picker),
                         )
                     }),
@@ -2193,7 +2443,7 @@ impl BajangApp {
         };
         let stats_source = if study_is_ib(study) {
             format!(
-                "{} · Stretch: {}",
+                "{} · Offset Price: {}",
                 self.stats_state.source_label,
                 stretch_name(self.active_stretch)
             )
@@ -2248,6 +2498,11 @@ impl BajangApp {
                 enabled.then_some(d.study.as_ref()).flatten()
             })
             .collect();
+        let enabled_studies = if self.volatility_breakout {
+            Vec::new()
+        } else {
+            enabled_studies
+        };
         render_chart_panel(
             &self.chart,
             active_study,
@@ -2255,6 +2510,8 @@ impl BajangApp {
             def.extra,
             self.symbol_dropdown_open,
             self.active_stretch,
+            self.volatility_breakout,
+            self.base_anchor,
             cx,
             |this, cx| {
                 this.symbol_dropdown_open = !this.symbol_dropdown_open;
