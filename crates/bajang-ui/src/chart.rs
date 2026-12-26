@@ -14,7 +14,9 @@ use bajang_core::indicators::{
 };
 use bajang_core::patterns::CandleDirection;
 use bajang_core::power_hour::PowerHourOutcome;
-use bajang_core::stretch::{aggregate_ny_days, compute_stretch_series, StretchSpec};
+use bajang_core::stretch::{
+    aggregate_ny_days, compute_stretch_series, ReferenceAnchor, StretchSpec,
+};
 use bajang_core::studies::{Outcome, Study};
 use bajang_data::fortress::{load_fortress_bars, resample_bars, StatsWindow, FORTRESS_ASSETS};
 use bajang_data::{Bar, Timeframe};
@@ -163,7 +165,7 @@ pub fn weekly_demarker_indices(bars: &[Bar]) -> Vec<usize> {
         .collect()
 }
 
-pub const DEFAULT_VISIBLE_BARS: usize = 180;
+pub const DEFAULT_VISIBLE_BARS: usize = 290;
 pub const MIN_VISIBLE_BARS: usize = 12;
 pub const MAX_VISIBLE_BARS: usize = 400;
 
@@ -1018,6 +1020,8 @@ pub fn render_chart_panel<V: 'static>(
     active_extra: Option<ExtraStudy>,
     symbol_dropdown_open: bool,
     active_stretch: StretchSpec,
+    volatility_breakout: bool,
+    base_anchor: ReferenceAnchor,
     cx: &mut Context<V>,
     on_toggle_symbol_dropdown: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_select_symbol: impl Fn(&mut V, usize, &mut Context<V>) + 'static + Clone,
@@ -2388,6 +2392,17 @@ pub fn render_chart_panel<V: 'static>(
         })
     };
     let stretch_for_canvas = stretch_by_day;
+    let breakout_for_canvas = if volatility_breakout {
+        {
+            let bars = state.raw_m5.as_deref().unwrap_or(&state.bars);
+            let source = crate::extra_studies::to_ohlcv_bars(bars);
+            let days = aggregate_ny_days(&source);
+            crate::overlays::compute_breakout_days(&days, base_anchor, active_stretch)
+        }
+    } else {
+        Vec::new()
+    };
+    let breakout_source_for_canvas = state.raw_m5.clone().unwrap_or_else(|| state.bars.clone());
 
     let visible_indicator_series: Vec<(IndicatorInstance, Vec<Option<f64>>)> = indicator_series
         .iter()
@@ -2580,10 +2595,7 @@ pub fn render_chart_panel<V: 'static>(
                 for idx in daily_demarker_indices(&visible_bars) {
                     let x = plot_left + idx as f32 * plot_width / visible_bars.len() as f32;
                     window.paint_quad(fill(
-                        Bounds::new(
-                            point(px(x), px(plot_top)),
-                            size(px(1.5), px(price_area_h)),
-                        ),
+                        Bounds::new(point(px(x), px(plot_top)), size(px(1.5), px(price_area_h))),
                         with_alpha(c(0x7d91b8), 0.72),
                     ));
                     let label = SharedString::from("D");
@@ -2612,10 +2624,7 @@ pub fn render_chart_panel<V: 'static>(
                 for idx in weekly_demarker_indices(&visible_bars) {
                     let x = plot_left + idx as f32 * plot_width / visible_bars.len() as f32;
                     window.paint_quad(fill(
-                        Bounds::new(
-                            point(px(x), px(plot_top)),
-                            size(px(1.5), px(price_area_h)),
-                        ),
+                        Bounds::new(point(px(x), px(plot_top)), size(px(1.5), px(price_area_h))),
                         with_alpha(c(0x9b7ac4), 0.72),
                     ));
                     let label = SharedString::from("WK");
@@ -3014,6 +3023,113 @@ pub fn render_chart_panel<V: 'static>(
                 |p| scale.price_to_y(p),
                 format_price,
             );
+
+            if volatility_breakout && studies_allowed_for_tf(tf) {
+                for day in &breakout_for_canvas {
+                    let (Some(base), Some(offset)) = (day.base, day.offset) else {
+                        continue;
+                    };
+                    let start_ts = crate::overlays::new_york_close_utc(day.day_key - 1);
+                    let end_ts = crate::overlays::new_york_close_utc(day.day_key);
+                    let first = visible_bars
+                        .iter()
+                        .position(|bar| bar.timestamp >= start_ts);
+                    let last = visible_bars.iter().rposition(|bar| bar.timestamp < end_ts);
+                    let (Some(first), Some(last)) = (first, last) else {
+                        continue;
+                    };
+                    if first > last {
+                        continue;
+                    }
+                    let x1 = plot_left + first as f32 * slot_w;
+                    let x2 = plot_left + (last + 1) as f32 * slot_w;
+                    let upper = base + offset;
+                    let lower = base - offset;
+                    if toggles_for_canvas.session_box {
+                        let y = scale.price_to_y(base);
+                        if y >= plot_top && y <= plot_top + price_area_h {
+                            crate::overlays::paint_dashed_hline(
+                                window,
+                                x1,
+                                x2,
+                                y,
+                                1.6,
+                                8.0,
+                                0.0,
+                                with_alpha(overlay_style.accent, 0.9),
+                            );
+                        }
+                    }
+                    if toggles_for_canvas.ib_levels {
+                        for price in [upper, lower] {
+                            let y = scale.price_to_y(price);
+                            if y >= plot_top && y <= plot_top + price_area_h {
+                                crate::overlays::paint_dashed_hline(
+                                    window,
+                                    x1,
+                                    x2,
+                                    y,
+                                    1.25,
+                                    5.0,
+                                    4.0,
+                                    with_alpha(overlay_style.accent, 0.72),
+                                );
+                            }
+                        }
+                    }
+                    for (multiple, enabled) in [
+                        (0.5, toggles_for_canvas.levels.ext_05),
+                        (1.0, toggles_for_canvas.levels.ext_10),
+                        (1.5, toggles_for_canvas.levels.ext_15),
+                        (2.0, toggles_for_canvas.levels.ext_20),
+                    ] {
+                        if enabled {
+                            for price in [upper + offset * multiple, lower - offset * multiple] {
+                                let y = scale.price_to_y(price);
+                                if y >= plot_top && y <= plot_top + price_area_h {
+                                    crate::overlays::paint_dashed_hline(
+                                        window,
+                                        x1,
+                                        x2,
+                                        y,
+                                        1.0,
+                                        3.0,
+                                        4.0,
+                                        with_alpha(overlay_style.accent, 0.5),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    if toggles_for_canvas.break_markers {
+                        let day_start = crate::overlays::new_york_close_utc(day.day_key - 1);
+                        let day_end = crate::overlays::new_york_close_utc(day.day_key);
+                        let marker = breakout_source_for_canvas
+                            .iter()
+                            .filter(|bar| bar.timestamp >= day_start && bar.timestamp < day_end)
+                            .find(|bar| bar.close > upper || bar.close < lower)
+                            .and_then(|bar| {
+                                crate::overlays::timestamp_bar_index(bar.timestamp, &visible_bars)
+                                    .map(|index| (index, bar.close > upper))
+                            });
+                        if let Some((index, is_upper)) =
+                            marker.filter(|(index, _)| *index >= first && *index <= last)
+                        {
+                            let x = plot_left + index as f32 * slot_w + slot_w * 0.5;
+                            let y = scale.price_to_y(if is_upper { upper } else { lower });
+                            if y >= plot_top && y <= plot_top + price_area_h {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(x - 3.0), px(y - 3.0)),
+                                        size(px(6.0), px(6.0)),
+                                    ),
+                                    overlay_style.accent,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
 
             // Stretch triggers share each session's NY-close boundary and leave
             // the solid IB levels visible beneath them.
@@ -4219,6 +4335,14 @@ mod tests {
         vp.reset();
         assert_eq!(vp.visible_count, DEFAULT_VISIBLE_BARS);
         assert_eq!(vp.offset_from_end, 0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn default_viewport_is_about_one_5m_ny_day() {
+        assert_eq!(ChartViewport::default().visible_count, 290);
+        let mut viewport = ChartViewport::default();
+        viewport.reset();
+        assert_eq!(viewport.visible_count, 290);
     }
 
     #[::core::prelude::v1::test]
