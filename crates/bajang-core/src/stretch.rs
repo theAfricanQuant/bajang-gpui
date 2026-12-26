@@ -44,6 +44,156 @@ pub struct DailyOhlc {
     pub close: f64,
 }
 
+/// A daily volatility condition evaluated using completed sessions only.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum BreakoutFilter {
+    /// Keep every session.
+    #[default]
+    None,
+    /// Prior session range is strictly smaller than each of the three ranges before it.
+    Nr4,
+    /// Prior session range is strictly smaller than each of the six ranges before it.
+    Nr7,
+    /// Prior session is strictly inside the session before it.
+    InsideDay,
+    /// Prior completed-session Wilder ADX(14) is above 20.
+    Adx14Above20,
+    /// Prior completed-session Wilder ADX(14) is below 20.
+    Adx14Below20,
+}
+
+/// Returns one eligibility flag per session. The flag at index `i` never reads
+/// that day's OHLC values; it is based only on sessions before `i`.
+pub fn evaluate_breakout_filters(days: &[DailyOhlc], filter: BreakoutFilter) -> Vec<bool> {
+    match filter {
+        BreakoutFilter::None => vec![true; days.len()],
+        BreakoutFilter::Nr4 => (0..days.len()).map(|i| narrow_range(days, i, 3)).collect(),
+        BreakoutFilter::Nr7 => (0..days.len()).map(|i| narrow_range(days, i, 6)).collect(),
+        BreakoutFilter::InsideDay => (0..days.len()).map(|i| inside_day(days, i)).collect(),
+        BreakoutFilter::Adx14Above20 | BreakoutFilter::Adx14Below20 => {
+            let adx = completed_adx14(days);
+            (0..days.len())
+                .map(|i| {
+                    adx.get(i.wrapping_sub(1))
+                        .copied()
+                        .flatten()
+                        .is_some_and(|v| adx_filter_passes(v, filter))
+                })
+                .collect()
+        }
+    }
+}
+
+fn adx_filter_passes(value: f64, filter: BreakoutFilter) -> bool {
+    match filter {
+        BreakoutFilter::Adx14Above20 => value > 20.0,
+        BreakoutFilter::Adx14Below20 => value < 20.0,
+        _ => false,
+    }
+}
+
+fn narrow_range(days: &[DailyOhlc], i: usize, earlier: usize) -> bool {
+    if i < earlier + 1 {
+        return false;
+    }
+    let prior = &days[i - 1];
+    if !finite(prior) {
+        return false;
+    }
+    let range = prior.high - prior.low;
+    days[i - earlier - 1..i - 1]
+        .iter()
+        .all(|d| finite(d) && range < d.high - d.low)
+}
+
+fn inside_day(days: &[DailyOhlc], i: usize) -> bool {
+    if i < 2 {
+        return false;
+    }
+    let prior = &days[i - 1];
+    let prev2 = &days[i - 2];
+    finite(prior) && finite(prev2) && prior.high < prev2.high && prior.low > prev2.low
+}
+
+/// ADX indexed by the completed session it includes. Values need 27 sessions
+/// for a Wilder 14-period seed (14 DX values after the initial DM/TR seed).
+fn completed_adx14(days: &[DailyOhlc]) -> Vec<Option<f64>> {
+    const P: usize = 14;
+    let mut out = vec![None; days.len()];
+    if days.len() <= P {
+        return out;
+    }
+    let mut trs = vec![None; days.len()];
+    let mut plus = vec![None; days.len()];
+    let mut minus = vec![None; days.len()];
+    for i in 1..days.len() {
+        let (a, b) = (&days[i - 1], &days[i]);
+        if !finite(a) || !finite(b) {
+            continue;
+        }
+        let up = b.high - a.high;
+        let down = a.low - b.low;
+        trs[i] = Some(
+            (b.high - b.low)
+                .max((b.high - a.close).abs())
+                .max((b.low - a.close).abs()),
+        );
+        plus[i] = Some(if up > down && up > 0.0 { up } else { 0.0 });
+        minus[i] = Some(if down > up && down > 0.0 { down } else { 0.0 });
+    }
+    let Some(mut tr) = trs[1..=P].iter().try_fold(0.0, |s, x| x.map(|v| s + v)) else {
+        return out;
+    };
+    let Some(mut p_dm) = plus[1..=P].iter().try_fold(0.0, |s, x| x.map(|v| s + v)) else {
+        return out;
+    };
+    let Some(mut m_dm) = minus[1..=P].iter().try_fold(0.0, |s, x| x.map(|v| s + v)) else {
+        return out;
+    };
+    let mut dxs = Vec::new();
+    let dx = |tr: f64, p: f64, m: f64| {
+        let pdi = if tr == 0.0 { 0.0 } else { 100.0 * p / tr };
+        let mdi = if tr == 0.0 { 0.0 } else { 100.0 * m / tr };
+        let sum = pdi + mdi;
+        if sum == 0.0 {
+            0.0
+        } else {
+            100.0 * (pdi - mdi).abs() / sum
+        }
+    };
+    dxs.push(dx(tr, p_dm, m_dm));
+    for i in P + 1..days.len() {
+        let (Some(t), Some(p), Some(m)) = (trs[i], plus[i], minus[i]) else {
+            tr = f64::NAN;
+            continue;
+        };
+        tr = tr - tr / P as f64 + t;
+        p_dm = p_dm - p_dm / P as f64 + p;
+        m_dm = m_dm - m_dm / P as f64 + m;
+        if tr.is_finite() {
+            dxs.push(dx(tr, p_dm, m_dm));
+        } else {
+            dxs.clear();
+        }
+        if dxs.len() == P {
+            let mut adx = dxs.iter().sum::<f64>() / P as f64;
+            out[i] = Some(adx);
+            for j in i + 1..days.len() {
+                let (Some(t), Some(p), Some(m)) = (trs[j], plus[j], minus[j]) else {
+                    break;
+                };
+                tr = tr - tr / P as f64 + t;
+                p_dm = p_dm - p_dm / P as f64 + p;
+                m_dm = m_dm - m_dm / P as f64 + m;
+                adx = (adx * (P as f64 - 1.0) + dx(tr, p_dm, m_dm)) / P as f64;
+                out[j] = Some(adx);
+            }
+            break;
+        }
+    }
+    out
+}
+
 /// Causal daily anchor used by volatility breakout studies.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ReferenceAnchor {
@@ -290,6 +440,105 @@ pub fn aggregate_ny_days(bars: &[OhlcvBar]) -> Vec<DailyOhlc> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_days(ranges: &[f64]) -> Vec<DailyOhlc> {
+        ranges
+            .iter()
+            .enumerate()
+            .map(|(i, r)| DailyOhlc {
+                day_key: i as i64,
+                open: 100.0,
+                high: 100.0 + r,
+                low: 100.0,
+                close: 100.0 + r / 2.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn breakout_filters_are_strict_and_use_only_prior_days() {
+        let d = sample_days(&[4., 3., 2., 1., 5., 4., 3., 2., 1.]);
+        let nr4 = evaluate_breakout_filters(&d, BreakoutFilter::Nr4);
+        assert!(nr4[..4].iter().all(|v| !v));
+        assert_eq!(
+            nr4,
+            vec![false, false, false, false, true, false, false, false, true]
+        );
+        let nr7 = evaluate_breakout_filters(&d, BreakoutFilter::Nr7);
+        assert!(nr7[..7].iter().all(|v| !v));
+        assert_eq!(nr7[7], false);
+        let nr7_strict = evaluate_breakout_filters(
+            &sample_days(&[8., 7., 6., 5., 4., 3., 2., 1., 0.5]),
+            BreakoutFilter::Nr7,
+        );
+        assert_eq!(nr7_strict[8], true);
+        let mut tied = sample_days(&[5., 4., 3., 2., 2.]);
+        tied[4].high = 100.0; // current session cannot affect its own eligibility
+        assert!(evaluate_breakout_filters(&tied, BreakoutFilter::Nr4)[4]);
+        tied[2].high = 102.0; // equality with one comparison range fails strictly
+        assert!(!evaluate_breakout_filters(&tied, BreakoutFilter::Nr4)[4]);
+    }
+
+    #[test]
+    fn inside_day_uses_strict_edges_and_warmup_is_false() {
+        let mut d = sample_days(&[10., 4., 3.]);
+        d[1].high = 109.0;
+        d[1].low = 101.0;
+        d[0].high = 110.0;
+        d[0].low = 100.0;
+        assert_eq!(
+            evaluate_breakout_filters(&d, BreakoutFilter::InsideDay),
+            vec![false, false, true]
+        );
+        d[1].high = 110.0;
+        assert!(!evaluate_breakout_filters(&d, BreakoutFilter::InsideDay)[2]);
+        d[1].high = 109.0;
+        d[2].high = 10000.0;
+        assert!(evaluate_breakout_filters(&d, BreakoutFilter::InsideDay)[2]);
+    }
+
+    #[test]
+    fn adx_filters_are_prior_only_and_have_warmup() {
+        let mut d = Vec::new();
+        for i in 0..40 {
+            d.push(DailyOhlc {
+                day_key: i,
+                open: 10.0 + i as f64,
+                high: 12.0 + i as f64,
+                low: 9.0 + i as f64,
+                close: 11.5 + i as f64,
+            });
+        }
+        let above = evaluate_breakout_filters(&d, BreakoutFilter::Adx14Above20);
+        let below = evaluate_breakout_filters(&d, BreakoutFilter::Adx14Below20);
+        assert!(above[..28].iter().all(|v| !v));
+        assert!(above[28..].iter().any(|v| *v));
+        assert!(below.iter().all(|v| !v));
+        let flat: Vec<_> = (0..40)
+            .map(|i| DailyOhlc {
+                day_key: i,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+            })
+            .collect();
+        let flat_below = evaluate_breakout_filters(&flat, BreakoutFilter::Adx14Below20);
+        assert!(flat_below[..28].iter().all(|v| !v));
+        assert!(flat_below[28..].iter().any(|v| *v));
+        assert!(!adx_filter_passes(20.0, BreakoutFilter::Adx14Above20));
+        assert!(!adx_filter_passes(20.0, BreakoutFilter::Adx14Below20));
+        let before = above.clone();
+        d[39].high = 10_000.0;
+        assert_eq!(
+            evaluate_breakout_filters(&d, BreakoutFilter::Adx14Above20)[..39],
+            before[..39]
+        );
+        assert_eq!(
+            evaluate_breakout_filters(&[], BreakoutFilter::Adx14Above20),
+            Vec::<bool>::new()
+        );
+    }
     fn days(n: usize) -> Vec<DailyOhlc> {
         (0..n)
             .map(|i| DailyOhlc {

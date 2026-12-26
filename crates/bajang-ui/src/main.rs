@@ -17,7 +17,7 @@ use bajang_core::storage::{
     merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
 };
 use bajang_core::stretch::{
-    aggregate_ny_days, compute_stretch_series, ReferenceAnchor, StretchSpec,
+    aggregate_ny_days, compute_stretch_series, BreakoutFilter, ReferenceAnchor, StretchSpec,
 };
 use bajang_core::studies::{august_london_study, august_new_york_study, Study};
 use bajang_core::validation::{
@@ -167,7 +167,23 @@ fn base_anchor_name(anchor: ReferenceAnchor) -> &'static str {
 }
 
 fn study_is_ib(study: stats_view::StatsStudy) -> bool {
-    study == stats_view::StatsStudy::Ib
+    matches!(
+        study,
+        stats_view::StatsStudy::Ib | stats_view::StatsStudy::VolatilityBreakout
+    )
+}
+fn study_is_vb(study: stats_view::StatsStudy) -> bool {
+    study == stats_view::StatsStudy::VolatilityBreakout
+}
+fn breakout_filter_name(filter: BreakoutFilter) -> &'static str {
+    match filter {
+        BreakoutFilter::None => "None",
+        BreakoutFilter::Nr4 => "NR4",
+        BreakoutFilter::Nr7 => "NR7",
+        BreakoutFilter::InsideDay => "Inside Day",
+        BreakoutFilter::Adx14Above20 => "ADX(14) > 20",
+        BreakoutFilter::Adx14Below20 => "ADX(14) < 20",
+    }
 }
 
 // ----------------------------------------------------------- persistence ---
@@ -282,6 +298,8 @@ struct BajangApp {
     ib_dropdown_open: bool,
     stretch_dropdown_open: bool,
     active_stretch: StretchSpec,
+    filter_dropdown_open: bool,
+    active_filter: BreakoutFilter,
     levels_dropdown_open: bool,
     draft_overlay_levels: OverlayLevels,
     symbol_dropdown_open: bool,
@@ -416,6 +434,8 @@ impl BajangApp {
             ib_dropdown_open: false,
             stretch_dropdown_open: false,
             active_stretch: StretchSpec::None,
+            filter_dropdown_open: false,
+            active_filter: BreakoutFilter::None,
             levels_dropdown_open: false,
             draft_overlay_levels: OverlayLevels::default(),
             symbol_dropdown_open: false,
@@ -945,6 +965,10 @@ impl BajangApp {
                         this.draft_overlay_levels = this.chart.overlay_toggles.levels;
                     }
                     this.levels_dropdown_open = !this.levels_dropdown_open;
+                    this.filter_dropdown_open = false;
+                    this.stretch_dropdown_open = false;
+                    this.base_anchor_open = false;
+                    this.session_pair_open = false;
                     cx.notify();
                 },
             );
@@ -1142,6 +1166,12 @@ impl BajangApp {
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
                 this.base_anchor_open = !this.base_anchor_open;
                 this.session_pair_open = false;
+                this.filter_dropdown_open = false;
+                this.stretch_dropdown_open = false;
+                this.ib_dropdown_open = false;
+                this.symbol_dropdown_open = false;
+                this.chart.indicators_open = false;
+                this.chart.demarkers_open = false;
                 cx.notify();
             },
         );
@@ -1166,8 +1196,10 @@ impl BajangApp {
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
                 this.session_pair_open = !this.session_pair_open;
                 this.base_anchor_open = false;
+                this.filter_dropdown_open = false;
                 this.ib_dropdown_open = false;
                 this.stretch_dropdown_open = false;
+                this.levels_dropdown_open = false;
                 this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
                 this.chart.demarkers_open = false;
@@ -1282,6 +1314,7 @@ impl BajangApp {
             |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.ib_dropdown_open = !this.ib_dropdown_open;
                 this.session_pair_open = false;
+                this.filter_dropdown_open = false;
                 cx.notify();
             },
         );
@@ -1343,6 +1376,8 @@ impl BajangApp {
             |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.stretch_dropdown_open = !this.stretch_dropdown_open;
                 this.session_pair_open = false;
+                this.filter_dropdown_open = false;
+                this.base_anchor_open = false;
                 cx.notify();
             },
         );
@@ -1477,6 +1512,91 @@ impl BajangApp {
                 menu
             }
         });
+        let filter_toggle = cx.listener(
+            |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                this.filter_dropdown_open = !this.filter_dropdown_open;
+                this.stretch_dropdown_open = false;
+                this.session_pair_open = false;
+                this.base_anchor_open = false;
+                this.ib_dropdown_open = false;
+                this.levels_dropdown_open = false;
+                this.symbol_dropdown_open = false;
+                this.chart.indicators_open = false;
+                this.chart.demarkers_open = false;
+                cx.notify();
+            },
+        );
+        let filter_button = div()
+            .id("breakout-filter-toggle")
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_xs()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .text_color(TEXT)
+            .child("Filter ▾")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(filter_toggle);
+        let filter_menu = self.filter_dropdown_open.then(|| {
+            [
+                BreakoutFilter::None,
+                BreakoutFilter::Nr4,
+                BreakoutFilter::Nr7,
+                BreakoutFilter::InsideDay,
+                BreakoutFilter::Adx14Above20,
+                BreakoutFilter::Adx14Below20,
+            ]
+            .into_iter()
+            .enumerate()
+            .fold(
+                div()
+                    .id("breakout-filter-dropdown")
+                    .flex()
+                    .flex_col()
+                    .p_1()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .rounded_md()
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                |menu, (idx, filter)| {
+                    let label = match filter {
+                        BreakoutFilter::None => "None",
+                        BreakoutFilter::Nr4 => "NR4",
+                        BreakoutFilter::Nr7 => "NR7",
+                        BreakoutFilter::InsideDay => "Inside Day",
+                        BreakoutFilter::Adx14Above20 => "ADX(14) > 20",
+                        BreakoutFilter::Adx14Below20 => "ADX(14) < 20",
+                    };
+                    let selected = filter == self.active_filter;
+                    let on_click = cx.listener(
+                        move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                            this.active_filter = filter;
+                            this.filter_dropdown_open = false;
+                            cx.notify();
+                        },
+                    );
+                    menu.child(
+                        div()
+                            .id(format!("breakout-filter-{idx}"))
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                            .when(!selected, |el| el.text_color(TEXT))
+                            .child(label)
+                            .on_click(on_click),
+                    )
+                },
+            )
+        });
         div()
             .w(px(210.))
             .flex()
@@ -1510,6 +1630,8 @@ impl BajangApp {
                 el.when(self.volatility_breakout, |el| el.child(deferred(menu)))
             })
             .when_some(session_pair_menu, |el, menu| el.when(self.volatility_breakout, |el| el.child(deferred(menu))))
+            .when(self.volatility_breakout, |el| el.child(filter_button))
+            .when(self.volatility_breakout, |el| el.when_some(filter_menu, |el, menu| el.child(deferred(menu))))
             .child(
                 div()
                     .id("studies-sidebar-scroll")
@@ -1550,6 +1672,9 @@ impl BajangApp {
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
                 this.volatility_breakout = false;
                 this.session_pair_open = false;
+                this.filter_dropdown_open = false;
+                this.base_anchor_open = false;
+                this.stretch_dropdown_open = false;
                 cx.notify();
             },
         );
@@ -1557,6 +1682,9 @@ impl BajangApp {
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
                 this.volatility_breakout = true;
                 this.session_pair_open = false;
+                this.filter_dropdown_open = false;
+                this.base_anchor_open = false;
+                this.stretch_dropdown_open = false;
                 cx.notify();
             },
         );
@@ -2016,6 +2144,7 @@ impl BajangApp {
                     this.session_pair_open = false;
                     this.base_anchor_open = false;
                     this.stretch_dropdown_open = false;
+                    this.filter_dropdown_open = false;
                     this.symbol_dropdown_open = false;
                     this.chart.indicators_open = false;
                     this.chart.demarkers_open = false;
@@ -2118,6 +2247,10 @@ impl BajangApp {
             ("Gap Fill", stats_view::StatsStudy::GapFill),
             ("Opening Candle", stats_view::StatsStudy::OpeningCandle),
             ("Power Hour", stats_view::StatsStudy::PowerHour),
+            (
+                "Volatility Breakout",
+                stats_view::StatsStudy::VolatilityBreakout,
+            ),
         ]
         .into_iter()
         .fold(div().flex().flex_row().gap_1(), |row, (label, study)| {
@@ -2125,6 +2258,10 @@ impl BajangApp {
             let listener = cx.listener(
                 move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                     this.stats_state.study = study;
+                    this.filter_dropdown_open = false;
+                    this.stretch_dropdown_open = false;
+                    this.base_anchor_open = false;
+                    this.session_pair_open = false;
                     cx.notify();
                 },
             );
@@ -2169,6 +2306,9 @@ impl BajangApp {
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.symbol_dropdown_open = !this.symbol_dropdown_open;
                 this.session_pair_open = false;
+                this.filter_dropdown_open = false;
+                this.base_anchor_open = false;
+                this.stretch_dropdown_open = false;
                 cx.notify();
             }));
         let asset_row = self.symbol_dropdown_open.then(|| {
@@ -2370,12 +2510,16 @@ impl BajangApp {
                 .border_color(BORDER)
                 .text_color(TEXT)
                 .child(format!(
-                    "Offset Price ▾ · {}",
-                    stretch_name(self.active_stretch)
+                    "Offset Price ▾ · {} · k={:.2}",
+                    stretch_name(self.active_stretch),
+                    stretch_multiple(self.active_stretch)
                 ))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.stretch_dropdown_open = !this.stretch_dropdown_open;
                     this.session_pair_open = false;
+                    this.base_anchor_open = false;
+                    this.filter_dropdown_open = false;
                     cx.notify();
                 }));
             let menu = self.stretch_dropdown_open.then(|| {
@@ -2393,7 +2537,8 @@ impl BajangApp {
                         .border_1()
                         .border_color(BORDER)
                         .rounded_md()
-                        .shadow_lg(),
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                     |menu, (idx, spec)| {
                         let label = stretch_name(spec);
                         let selected = self.active_stretch == spec;
@@ -2424,6 +2569,50 @@ impl BajangApp {
                                 .on_click(listener),
                         )
                     },
+                )
+            });
+            let menu = menu.map(|menu| {
+                let decrement = cx.listener(
+                    |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                        let k = (stretch_multiple(this.active_stretch) - 0.25).max(0.0);
+                        this.active_stretch = stretch_with_multiple(this.active_stretch, k);
+                        cx.notify();
+                    },
+                );
+                let increment = cx.listener(
+                    |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                        let k = stretch_multiple(this.active_stretch) + 0.25;
+                        this.active_stretch = stretch_with_multiple(this.active_stretch, k);
+                        cx.notify();
+                    },
+                );
+                menu.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .text_xs()
+                        .text_color(TEXT)
+                        .child(
+                            div()
+                                .id("stats-offset-k-dec")
+                                .px_2()
+                                .cursor_pointer()
+                                .child("−")
+                                .on_click(decrement),
+                        )
+                        .child(format!("k × {:.2}", stretch_multiple(self.active_stretch)))
+                        .child(
+                            div()
+                                .id("stats-offset-k-inc")
+                                .px_2()
+                                .cursor_pointer()
+                                .child("+")
+                                .on_click(increment),
+                        ),
                 )
             });
             div()
@@ -2465,6 +2654,274 @@ impl BajangApp {
                         )
                     }),
             );
+        if study_is_vb(self.stats_state.study) {
+            let base_toggle = cx.listener(
+                |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                    this.base_anchor_open = !this.base_anchor_open;
+                    this.session_pair_open = false;
+                    this.stretch_dropdown_open = false;
+                    this.filter_dropdown_open = false;
+                    this.ib_dropdown_open = false;
+                    this.symbol_dropdown_open = false;
+                    this.chart.indicators_open = false;
+                    this.chart.demarkers_open = false;
+                    cx.notify();
+                },
+            );
+            let base_button = div()
+                .id("stats-base-price-toggle")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text_xs()
+                .bg(ROW_ALT)
+                .border_1()
+                .border_color(BORDER)
+                .text_color(TEXT)
+                .child(format!(
+                    "Base Price ▾ · {}",
+                    base_anchor_name(self.base_anchor)
+                ))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(base_toggle);
+            let anchors = [
+                ReferenceAnchor::TodayOpen,
+                ReferenceAnchor::PriorClose,
+                ReferenceAnchor::PriorHigh,
+                ReferenceAnchor::PriorLow,
+                ReferenceAnchor::PriorHl2,
+                ReferenceAnchor::PriorHlc3,
+                ReferenceAnchor::PriorOhlc4,
+                ReferenceAnchor::PriorHlcc4,
+            ];
+            let base_menu = self.base_anchor_open.then(|| {
+                anchors.into_iter().enumerate().fold(
+                    div()
+                        .id("stats-base-price-menu")
+                        .absolute()
+                        .top_full()
+                        .left_0()
+                        .flex()
+                        .flex_col()
+                        .p_1()
+                        .bg(CARD)
+                        .border_1()
+                        .border_color(BORDER)
+                        .rounded_md()
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    |menu, (idx, anchor)| {
+                        let selected = anchor == self.base_anchor;
+                        let listener = cx.listener(
+                            move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                                this.base_anchor = anchor;
+                                this.base_anchor_open = false;
+                                cx.notify();
+                            },
+                        );
+                        menu.child(
+                            div()
+                                .id(format!("stats-base-{idx}"))
+                                .px_2()
+                                .py_1()
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                                .when(!selected, |el| el.text_color(TEXT))
+                                .child(base_anchor_name(anchor))
+                                .on_click(listener),
+                        )
+                    },
+                )
+            });
+            let pair_toggle = cx.listener(
+                |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                    this.session_pair_open = !this.session_pair_open;
+                    this.base_anchor_open = false;
+                    this.stretch_dropdown_open = false;
+                    this.filter_dropdown_open = false;
+                    this.ib_dropdown_open = false;
+                    this.symbol_dropdown_open = false;
+                    this.chart.indicators_open = false;
+                    this.chart.demarkers_open = false;
+                    cx.notify();
+                },
+            );
+            let pair_button = div()
+                .id("stats-session-pair-toggle")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text_xs()
+                .bg(ROW_ALT)
+                .border_1()
+                .border_color(BORDER)
+                .text_color(TEXT)
+                .child(format!("Session ▾ · {}", self.chart.session_pair.label()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(pair_toggle);
+            let pair_menu = self.session_pair_open.then(|| {
+                bajang_core::sessions::SessionPair::ALL
+                    .into_iter()
+                    .enumerate()
+                    .fold(
+                        div()
+                            .id("stats-session-pair-menu")
+                            .absolute()
+                            .top_full()
+                            .left_0()
+                            .flex()
+                            .flex_col()
+                            .p_1()
+                            .bg(CARD)
+                            .border_1()
+                            .border_color(BORDER)
+                            .rounded_md()
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                        |menu, (idx, pair)| {
+                            let selected = pair == self.chart.session_pair;
+                            let listener = cx.listener(
+                                move |this: &mut Self,
+                                      _: &ClickEvent,
+                                      _,
+                                      cx: &mut Context<Self>| {
+                                    this.chart.session_pair = pair;
+                                    this.session_pair_open = false;
+                                    cx.notify();
+                                },
+                            );
+                            menu.child(
+                                div()
+                                    .id(format!("stats-pair-{idx}"))
+                                    .px_2()
+                                    .py_1()
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                                    .when(!selected, |el| el.text_color(TEXT))
+                                    .child(pair.label())
+                                    .on_click(listener),
+                            )
+                        },
+                    )
+            });
+            let filter_toggle = cx.listener(
+                |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                    this.filter_dropdown_open = !this.filter_dropdown_open;
+                    this.base_anchor_open = false;
+                    this.session_pair_open = false;
+                    this.stretch_dropdown_open = false;
+                    this.ib_dropdown_open = false;
+                    this.levels_dropdown_open = false;
+                    this.symbol_dropdown_open = false;
+                    this.chart.indicators_open = false;
+                    this.chart.demarkers_open = false;
+                    cx.notify();
+                },
+            );
+            let filter_button = div()
+                .id("stats-filter-toggle")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text_xs()
+                .bg(ROW_ALT)
+                .border_1()
+                .border_color(BORDER)
+                .text_color(TEXT)
+                .child(format!(
+                    "Filter ▾ · {}",
+                    breakout_filter_name(self.active_filter)
+                ))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(filter_toggle);
+            let filter_menu = self.filter_dropdown_open.then(|| {
+                [
+                    BreakoutFilter::None,
+                    BreakoutFilter::Nr4,
+                    BreakoutFilter::Nr7,
+                    BreakoutFilter::InsideDay,
+                    BreakoutFilter::Adx14Above20,
+                    BreakoutFilter::Adx14Below20,
+                ]
+                .into_iter()
+                .enumerate()
+                .fold(
+                    div()
+                        .id("stats-filter-menu")
+                        .absolute()
+                        .top_full()
+                        .left_0()
+                        .flex()
+                        .flex_col()
+                        .p_1()
+                        .bg(CARD)
+                        .border_1()
+                        .border_color(BORDER)
+                        .rounded_md()
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    |menu, (idx, filter)| {
+                        let selected = filter == self.active_filter;
+                        let listener = cx.listener(
+                            move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                                this.active_filter = filter;
+                                this.filter_dropdown_open = false;
+                                cx.notify();
+                            },
+                        );
+                        menu.child(
+                            div()
+                                .id(format!("stats-filter-{idx}"))
+                                .px_2()
+                                .py_1()
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                                .when(!selected, |el| el.text_color(TEXT))
+                                .child(breakout_filter_name(filter))
+                                .on_click(listener),
+                        )
+                    },
+                )
+            });
+            controls = controls.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .relative()
+                            .child(base_button)
+                            .when_some(base_menu, |el, m| el.child(deferred(m))),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .child(pair_button)
+                            .when_some(pair_menu, |el, m| el.child(deferred(m))),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .child(filter_button)
+                            .when_some(filter_menu, |el, m| el.child(deferred(m))),
+                    ),
+            );
+        }
         let session = self.stats_state.session;
         let day_by_day_open = self.stats_state.day_by_day_open;
         let study = self.stats_state.study;
@@ -2542,6 +2999,20 @@ impl BajangApp {
                     stats_view::compute_power_hour_report(bars, self.stats_state.weekday)
                 }),
             ),
+            stats_view::StatsStudy::VolatilityBreakout => (None, None, None, None, None),
+        };
+        let volatility_breakout_report = if study == stats_view::StatsStudy::VolatilityBreakout {
+            self.stats_state.bars().map(|bars| {
+                stats_view::compute_volatility_breakout_report(
+                    bars,
+                    self.chart.session_pair,
+                    self.base_anchor,
+                    self.active_stretch,
+                    self.active_filter,
+                )
+            })
+        } else {
+            None
         };
         let stats_source = if study_is_ib(study) {
             format!(
@@ -2564,6 +3035,7 @@ impl BajangApp {
             gap_report.as_ref(),
             opening_report.as_ref(),
             power_hour_report.as_ref(),
+            volatility_breakout_report.as_ref(),
             cx.listener(|this, _, _, cx| {
                 this.stats_state.day_by_day_open = !this.stats_state.day_by_day_open;
                 cx.notify();
@@ -2612,6 +3084,7 @@ impl BajangApp {
             def.extra,
             self.symbol_dropdown_open,
             self.active_stretch,
+            self.active_filter,
             self.volatility_breakout,
             self.base_anchor,
             self.chart.session_pair,
@@ -2619,6 +3092,9 @@ impl BajangApp {
             |this, cx| {
                 this.symbol_dropdown_open = !this.symbol_dropdown_open;
                 this.session_pair_open = false;
+                this.filter_dropdown_open = false;
+                this.base_anchor_open = false;
+                this.stretch_dropdown_open = false;
                 if this.symbol_dropdown_open {
                     this.chart.indicators_open = false;
                     this.chart.demarkers_open = false;
@@ -2630,6 +3106,7 @@ impl BajangApp {
                 this.session_pair_open = false;
                 this.base_anchor_open = false;
                 this.stretch_dropdown_open = false;
+                this.filter_dropdown_open = false;
                 this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
                 this.chart.demarkers_open = false;
@@ -2658,6 +3135,7 @@ impl BajangApp {
                 this.session_pair_open = false;
                 this.base_anchor_open = false;
                 this.stretch_dropdown_open = false;
+                this.filter_dropdown_open = false;
                 this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
                 this.chart.demarkers_open = false;
@@ -2806,6 +3284,7 @@ impl BajangApp {
                 this.base_anchor_open = false;
                 this.ib_dropdown_open = false;
                 this.stretch_dropdown_open = false;
+                this.filter_dropdown_open = false;
                 this.symbol_dropdown_open = false;
                 let key = drawings::DrawingStore::key(
                     this.chart.active_symbol(),
@@ -2924,6 +3403,7 @@ impl BajangApp {
             |this, cx| {
                 this.chart.indicators_open = !this.chart.indicators_open;
                 this.session_pair_open = false;
+                this.filter_dropdown_open = false;
                 if this.chart.indicators_open {
                     this.chart.demarkers_open = false;
                     this.symbol_dropdown_open = false;
@@ -3048,6 +3528,9 @@ impl BajangApp {
             |this, cx| {
                 this.chart.demarkers_open = !this.chart.demarkers_open;
                 this.session_pair_open = false;
+                this.filter_dropdown_open = false;
+                this.base_anchor_open = false;
+                this.stretch_dropdown_open = false;
                 if this.chart.demarkers_open {
                     this.chart.indicators_open = false;
                     this.symbol_dropdown_open = false;
