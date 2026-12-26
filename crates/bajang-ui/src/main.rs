@@ -1141,6 +1141,7 @@ impl BajangApp {
         let anchor_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
                 this.base_anchor_open = !this.base_anchor_open;
+                this.session_pair_open = false;
                 cx.notify();
             },
         );
@@ -1164,6 +1165,12 @@ impl BajangApp {
         let session_pair_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
                 this.session_pair_open = !this.session_pair_open;
+                this.base_anchor_open = false;
+                this.ib_dropdown_open = false;
+                this.stretch_dropdown_open = false;
+                this.symbol_dropdown_open = false;
+                this.chart.indicators_open = false;
+                this.chart.demarkers_open = false;
                 cx.notify();
             },
         );
@@ -1274,6 +1281,7 @@ impl BajangApp {
         let ib_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.ib_dropdown_open = !this.ib_dropdown_open;
+                this.session_pair_open = false;
                 cx.notify();
             },
         );
@@ -1334,6 +1342,7 @@ impl BajangApp {
         let stretch_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.stretch_dropdown_open = !this.stretch_dropdown_open;
+                this.session_pair_open = false;
                 cx.notify();
             },
         );
@@ -1540,12 +1549,14 @@ impl BajangApp {
         let ib_strategy = cx.listener(
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
                 this.volatility_breakout = false;
+                this.session_pair_open = false;
                 cx.notify();
             },
         );
         let breakout_strategy = cx.listener(
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
                 this.volatility_breakout = true;
+                this.session_pair_open = false;
                 cx.notify();
             },
         );
@@ -2002,6 +2013,9 @@ impl BajangApp {
                     this.center_view = view;
                     (this.studies_open, this.journal_open) = default_sidebars_for_view(view);
                     this.ib_dropdown_open = false;
+                    this.session_pair_open = false;
+                    this.base_anchor_open = false;
+                    this.stretch_dropdown_open = false;
                     this.symbol_dropdown_open = false;
                     this.chart.indicators_open = false;
                     this.chart.demarkers_open = false;
@@ -2154,6 +2168,7 @@ impl BajangApp {
             .child(format!("{} ▾", current_asset.symbol))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.symbol_dropdown_open = !this.symbol_dropdown_open;
+                this.session_pair_open = false;
                 cx.notify();
             }));
         let asset_row = self.symbol_dropdown_open.then(|| {
@@ -2183,6 +2198,7 @@ impl BajangApp {
                             let changed_asset = this.stats_state.asset_idx != idx;
                             this.stats_state.asset_idx = idx;
                             this.symbol_dropdown_open = false;
+                            this.session_pair_open = false;
                             this.stats_state.ensure_loaded();
                             if changed_asset {
                                 this.apply_asset_session(idx);
@@ -2359,6 +2375,7 @@ impl BajangApp {
                 ))
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     this.stretch_dropdown_open = !this.stretch_dropdown_open;
+                    this.session_pair_open = false;
                     cx.notify();
                 }));
             let menu = self.stretch_dropdown_open.then(|| {
@@ -2601,6 +2618,7 @@ impl BajangApp {
             cx,
             |this, cx| {
                 this.symbol_dropdown_open = !this.symbol_dropdown_open;
+                this.session_pair_open = false;
                 if this.symbol_dropdown_open {
                     this.chart.indicators_open = false;
                     this.chart.demarkers_open = false;
@@ -2609,6 +2627,9 @@ impl BajangApp {
             },
             |this, idx, cx| {
                 this.ib_dropdown_open = false;
+                this.session_pair_open = false;
+                this.base_anchor_open = false;
+                this.stretch_dropdown_open = false;
                 this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
                 this.chart.demarkers_open = false;
@@ -2634,6 +2655,9 @@ impl BajangApp {
             },
             |this, tf: Timeframe, cx| {
                 this.ib_dropdown_open = false;
+                this.session_pair_open = false;
+                this.base_anchor_open = false;
+                this.stretch_dropdown_open = false;
                 this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
                 this.chart.demarkers_open = false;
@@ -2778,6 +2802,10 @@ impl BajangApp {
             |this, pos, cx| {
                 this.chart.demarkers_open = false;
                 this.chart.indicators_open = false;
+                this.session_pair_open = false;
+                this.base_anchor_open = false;
+                this.ib_dropdown_open = false;
+                this.stretch_dropdown_open = false;
                 this.symbol_dropdown_open = false;
                 let key = drawings::DrawingStore::key(
                     this.chart.active_symbol(),
@@ -2895,6 +2923,7 @@ impl BajangApp {
             },
             |this, cx| {
                 this.chart.indicators_open = !this.chart.indicators_open;
+                this.session_pair_open = false;
                 if this.chart.indicators_open {
                     this.chart.demarkers_open = false;
                     this.symbol_dropdown_open = false;
@@ -3018,6 +3047,7 @@ impl BajangApp {
             },
             |this, cx| {
                 this.chart.demarkers_open = !this.chart.demarkers_open;
+                this.session_pair_open = false;
                 if this.chart.demarkers_open {
                     this.chart.indicators_open = false;
                     this.symbol_dropdown_open = false;

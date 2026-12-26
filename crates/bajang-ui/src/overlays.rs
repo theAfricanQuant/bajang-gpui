@@ -368,8 +368,7 @@ pub fn compute_breakout_days(
         .collect()
 }
 
-/// Builds the actual chart intervals. Today Open uses the selected session's
-/// first bar; prior-day anchors use the completed NY trading-day interval.
+/// Builds pair-bounded chart intervals using each completed pair's OHLC and the selected prior-day anchor.
 pub fn compute_breakout_segments(
     bars: &[bajang_core::indicators::OhlcvBar],
     days: &[DailyOhlc],
@@ -378,6 +377,15 @@ pub fn compute_breakout_segments(
     pair: bajang_core::sessions::SessionPair,
 ) -> Vec<BreakoutSegment> {
     use bajang_core::sessions::session_pair_bounds_utc;
+
+    #[derive(Clone, Copy)]
+    struct PairOhlc {
+        open: f64,
+        high: f64,
+        low: f64,
+        close: f64,
+    }
+
     let daily = compute_breakout_days(days, anchor, spec);
     let mut dates: Vec<i64> = bars
         .iter()
@@ -385,65 +393,106 @@ pub fn compute_breakout_segments(
         .collect();
     dates.sort_unstable();
     dates.dedup();
+
     let mut result = Vec::new();
-    for (i, date) in dates.iter().copied().enumerate() {
+    let mut bar_idx = 0;
+    let mut daily_idx = 0;
+    let mut previous_pair: Option<PairOhlc> = None;
+    for date in dates {
         let (start_ts, end_ts) = session_pair_bounds_utc(pair, date);
-        let Some(offset) = daily
-            .iter()
-            .filter(|day| day.day_key <= date)
-            .max_by_key(|day| day.day_key)
-            .and_then(|day| day.offset)
-        else {
+        while bar_idx < bars.len() && bars[bar_idx].timestamp < start_ts {
+            bar_idx += 1;
+        }
+
+        let mut current_pair: Option<PairOhlc> = None;
+        while bar_idx < bars.len() && bars[bar_idx].timestamp < end_ts {
+            let bar = &bars[bar_idx];
+            bar_idx += 1;
+            if bar.timestamp < start_ts
+                || !(bar.open.is_finite()
+                    && bar.high.is_finite()
+                    && bar.low.is_finite()
+                    && bar.close.is_finite())
+            {
+                continue;
+            }
+            match &mut current_pair {
+                Some(pair_ohlc) => {
+                    pair_ohlc.high = pair_ohlc.high.max(bar.high);
+                    pair_ohlc.low = pair_ohlc.low.min(bar.low);
+                    pair_ohlc.close = bar.close;
+                }
+                None => {
+                    current_pair = Some(PairOhlc {
+                        open: bar.open,
+                        high: bar.high,
+                        low: bar.low,
+                        close: bar.close,
+                    });
+                }
+            }
+        }
+        let Some(current_pair) = current_pair else {
             continue;
         };
-        let inside: Vec<_> = bars
-            .iter()
-            .filter(|bar| bar.timestamp >= start_ts && bar.timestamp < end_ts)
-            .collect();
-        let Some(first) = inside.first() else {
-            continue;
-        };
-        let base = if anchor == ReferenceAnchor::TodayOpen {
-            first.open
-        } else {
-            let Some(previous_date) = dates[..i].iter().rev().copied().find(|prev_date| {
-                let (prev_open, prev_close) = session_pair_bounds_utc(pair, *prev_date);
-                bars.iter()
-                    .any(|bar| bar.timestamp >= prev_open && bar.timestamp < prev_close)
-            }) else {
-                continue;
-            };
-            let (prev_open, prev_close) = session_pair_bounds_utc(pair, previous_date);
-            let Some(close_bar) = bars
-                .iter()
-                .rev()
-                .find(|bar| bar.timestamp >= prev_open && bar.timestamp < prev_close)
-            else {
-                continue;
-            };
-            close_bar.close
-        };
-        if !base.is_finite() {
+
+        if days.first().is_none_or(|day| day.day_key > date) {
+            previous_pair = Some(current_pair);
             continue;
         }
-        result.push(BreakoutSegment {
-            day_key: date,
-            base,
-            offset,
-            start_ts,
-            end_ts,
-            session: Some(match pair {
-                bajang_core::sessions::SessionPair::AsianSession
-                | bajang_core::sessions::SessionPair::JpRth => {
-                    bajang_core::sessions::MarketSession::Asian
+        while daily_idx + 1 < days.len() && days[daily_idx + 1].day_key <= date {
+            daily_idx += 1;
+        }
+        let Some(offset) = daily.get(daily_idx).and_then(|day| day.offset) else {
+            previous_pair = Some(current_pair);
+            continue;
+        };
+        let base = match anchor {
+            ReferenceAnchor::TodayOpen => current_pair.open,
+            prior_anchor => {
+                let Some(previous) = previous_pair else {
+                    previous_pair = Some(current_pair);
+                    continue;
+                };
+                match prior_anchor {
+                    ReferenceAnchor::PriorClose => previous.close,
+                    ReferenceAnchor::PriorHigh => previous.high,
+                    ReferenceAnchor::PriorLow => previous.low,
+                    ReferenceAnchor::PriorHl2 => (previous.high + previous.low) / 2.0,
+                    ReferenceAnchor::PriorHlc3 => {
+                        (previous.high + previous.low + previous.close) / 3.0
+                    }
+                    ReferenceAnchor::PriorOhlc4 => {
+                        (previous.open + previous.high + previous.low + previous.close) / 4.0
+                    }
+                    ReferenceAnchor::PriorHlcc4 => {
+                        (previous.high + previous.low + 2.0 * previous.close) / 4.0
+                    }
+                    ReferenceAnchor::TodayOpen => unreachable!(),
                 }
-                bajang_core::sessions::SessionPair::UkRth
-                | bajang_core::sessions::SessionPair::LondonSession => {
-                    bajang_core::sessions::MarketSession::London
-                }
-                _ => bajang_core::sessions::MarketSession::NewYork,
-            }),
-        });
+            }
+        };
+        if base.is_finite() {
+            result.push(BreakoutSegment {
+                day_key: date,
+                base,
+                offset,
+                start_ts,
+                end_ts,
+                session: Some(match pair {
+                    bajang_core::sessions::SessionPair::AsianSession
+                    | bajang_core::sessions::SessionPair::JpRth => {
+                        bajang_core::sessions::MarketSession::Asian
+                    }
+                    bajang_core::sessions::SessionPair::UkRth
+                    | bajang_core::sessions::SessionPair::LondonSession => {
+                        bajang_core::sessions::MarketSession::London
+                    }
+                    _ => bajang_core::sessions::MarketSession::NewYork,
+                }),
+            });
+        }
+        previous_pair = Some(current_pair);
     }
     result
 }
@@ -2097,5 +2146,40 @@ mod tests {
         assert_eq!(segments.len(), 1);
         assert_eq!(segments[0].base, 107.0);
         assert_eq!((segments[0].start_ts, segments[0].end_ts), (open, close));
+    }
+
+    #[::core::prelude::v1::test]
+    fn prior_ohlc_anchors_use_completed_selected_pair_values() {
+        use bajang_core::indicators::OhlcvBar;
+        use bajang_core::sessions::{session_pair_bounds_utc, SessionPair};
+        let prior_date = days_from_civil(2026, 7, 9);
+        let date = days_from_civil(2026, 7, 10);
+        let (prior_open, prior_close) = session_pair_bounds_utc(SessionPair::UkRth, prior_date);
+        let (open, close) = session_pair_bounds_utc(SessionPair::UkRth, date);
+        let bar = |timestamp, o, h, l, c| OhlcvBar {
+            timestamp,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: 1.0,
+        };
+        let bars = vec![
+            bar(prior_open, 100.0, 120.0, 90.0, 110.0),
+            bar(prior_close - 300, 110.0, 130.0, 85.0, 105.0),
+            bar(open, 140.0, 145.0, 135.0, 142.0),
+            bar(close - 300, 142.0, 150.0, 138.0, 148.0),
+        ];
+        let days = bajang_core::stretch::aggregate_ny_days(&bars);
+        let base_for = |anchor| {
+            compute_breakout_segments(&bars, &days, anchor, StretchSpec::None, SessionPair::UkRth)
+                .last()
+                .unwrap()
+                .base
+        };
+        assert_eq!(base_for(ReferenceAnchor::PriorClose), 105.0);
+        assert_eq!(base_for(ReferenceAnchor::PriorHigh), 130.0);
+        assert_eq!(base_for(ReferenceAnchor::PriorLow), 85.0);
+        assert_eq!(base_for(ReferenceAnchor::PriorHl2), 107.5);
     }
 }

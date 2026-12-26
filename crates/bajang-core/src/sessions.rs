@@ -67,7 +67,7 @@ pub fn default_session_pair_for_symbol(symbol: &str) -> SessionPair {
 
 fn is_fx_symbol(symbol: &str) -> bool {
     let compact: String = symbol.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    compact.len() == 6 && !matches!(compact.as_str(), "US5000" | "US1000")
+    compact.len() == 6
 }
 
 /// Resolves local session bounds for a UTC civil date represented as days since epoch.
@@ -312,6 +312,7 @@ mod tests {
         check(SessionPair::JpRth, 7, 0, 6 * hour + 30 * 60);
         check(SessionPair::JpRth, 12, 0, 6 * hour + 30 * 60);
         check(SessionPair::AsianSession, 7, 0, 9 * hour);
+        check(SessionPair::AsianSession, 12, 0, 9 * hour);
     }
 
     #[test]
