@@ -3135,6 +3135,7 @@ impl BajangApp {
                 this.session_pair_open = false;
                 this.base_anchor_open = false;
                 this.stretch_dropdown_open = false;
+                this.filter_dropdown_open = false;
                 this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
                 this.chart.demarkers_open = false;
@@ -3527,6 +3528,9 @@ impl BajangApp {
             |this, cx| {
                 this.chart.demarkers_open = !this.chart.demarkers_open;
                 this.session_pair_open = false;
+                this.filter_dropdown_open = false;
+                this.base_anchor_open = false;
+                this.stretch_dropdown_open = false;
                 if this.chart.demarkers_open {
                     this.chart.indicators_open = false;
                     this.symbol_dropdown_open = false;

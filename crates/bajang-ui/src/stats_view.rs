@@ -353,7 +353,7 @@ pub fn aggregate_volatility_breakout_days(
     };
     let mut returns: Vec<f64> = result.days.iter().filter_map(|d| d.return_points).collect();
     returns.sort_by(|a, b| b.total_cmp(a));
-    if result.total_return != 0.0 {
+    if result.total_return > 0.0 {
         result.top10_share =
             Some(returns.into_iter().take(10).sum::<f64>() / result.total_return * 100.0);
     }
@@ -1936,6 +1936,21 @@ mod tests {
         );
         assert_eq!(r.total_sessions, 0);
         assert!(r.days.is_empty());
+    }
+
+    #[test]
+    fn volatility_breakout_top10_share_is_undefined_for_negative_net_profit() {
+        use crate::stats_view::{
+            aggregate_volatility_breakout_days, BreakoutOutcome, BreakoutTradeDay,
+        };
+        let report = aggregate_volatility_breakout_days(vec![BreakoutTradeDay {
+            date: 1,
+            year: 2024,
+            outcome: BreakoutOutcome::DownOnly,
+            return_points: Some(-2.5),
+        }]);
+        assert_eq!(report.total_return, -2.5);
+        assert_eq!(report.top10_share, None);
     }
 
     #[test]
