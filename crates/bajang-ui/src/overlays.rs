@@ -801,6 +801,7 @@ pub fn compute_overlays(
 ) -> OverlayComputation {
     let ib_bars = clamp_ib_bars(ib_bars);
     let is_illustrative = study.provenance_kind == "illustrative";
+    let asian_range = study.study_key == "asian-range";
 
     if is_illustrative || is_offline_fixture {
         return compute_fixture_overlays(study, bars, is_illustrative);
@@ -814,7 +815,7 @@ pub fn compute_overlays(
         };
     }
 
-    if bars.len() < ib_bars {
+    if !asian_range && bars.len() < ib_bars {
         return OverlayComputation {
             overlays: Vec::new(),
             status_chip: Some(format!("Need {ib_bars}+ 5m bars for IB{ib_bars}")),
@@ -871,7 +872,6 @@ pub fn compute_overlays(
             continue;
         };
 
-        let asian_range = study.study_key == "asian-range";
         let close_ts = new_york_close_utc(day);
         let ib_end_idx = if asian_range {
             let (_, asian_close) = bajang_core::sessions::session_pair_bounds_utc(
@@ -894,7 +894,10 @@ pub fn compute_overlays(
             .min(close_ts);
         let range_bars = ib_end_idx.saturating_sub(ib_start_idx);
         let session_len = close_idx - ib_start_idx;
-        if session_len < ib_bars || range_bars == 0 || range_bars > session_len {
+        if (!asian_range && session_len < ib_bars)
+            || range_bars == 0
+            || range_bars > session_len
+        {
             saw_partial_session = true;
             continue;
         }
