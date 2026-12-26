@@ -85,11 +85,43 @@ fn build_study_defs() -> Vec<StudyDef> {
     let mut defs = vec![
         session("London Open", august_london_study()),
         session("New York Open", august_new_york_study()),
+        session("Asian Range", asian_range_study()),
     ];
     for study in ExtraStudy::ALL {
         defs.push(extra(study.label(), study));
     }
     defs
+}
+
+fn asian_range_study() -> Study {
+    Study {
+        study_key: "asian-range".into(),
+        instrument: "FX".into(),
+        session_name: "Asian Range".into(),
+        timezone: "Asia/Tokyo".into(),
+        cutoff_time: "09:00".into(),
+        price_digits: 5,
+        provenance_kind: "live",
+        sessions: Vec::new(),
+    }
+}
+
+fn default_ib_study_for_symbol(defs: &[StudyDef], symbol: &str) -> usize {
+    if bajang_core::sessions::is_fx_symbol(symbol) {
+        defs.iter()
+            .position(|def| def.label == "Asian Range")
+            .unwrap_or(0)
+    } else {
+        study_index_for_session(defs, default_session_for_symbol(symbol))
+    }
+}
+
+fn default_vb_offset() -> StretchSpec {
+    StretchSpec::WilliamsPriorDayRange { multiple: 0.5 }
+}
+
+fn default_ib_offset() -> StretchSpec {
+    StretchSpec::None
 }
 
 fn default_session_for_symbol(symbol: &str) -> IbSession {
@@ -298,6 +330,7 @@ struct BajangApp {
     ib_dropdown_open: bool,
     stretch_dropdown_open: bool,
     active_stretch: StretchSpec,
+    vb_stretch: StretchSpec,
     filter_dropdown_open: bool,
     active_filter: BreakoutFilter,
     levels_dropdown_open: bool,
@@ -331,9 +364,10 @@ impl BajangApp {
             bajang_core::sessions::default_session_pair_for_symbol(asset.symbol);
         self.stats_state.session = session;
 
-        self.active_study = study_index_for_session(&self.defs, session);
-        self.london_open_enabled = session != IbSession::NewYork;
-        self.ny_open_enabled = session == IbSession::NewYork;
+        self.active_study = default_ib_study_for_symbol(&self.defs, asset.symbol);
+        let is_fx = bajang_core::sessions::is_fx_symbol(asset.symbol);
+        self.london_open_enabled = !is_fx && session != IbSession::NewYork;
+        self.ny_open_enabled = !is_fx && session == IbSession::NewYork;
         if let Some(study) = self.defs[self.active_study].study.as_ref() {
             self.chart.on_study_changed(study);
         }
@@ -348,8 +382,7 @@ impl BajangApp {
             let symbol = nav_rail::safe_asset(self.chart.symbol_index)
                 .map(|asset| asset.symbol)
                 .unwrap_or("XAUUSD");
-            self.active_study =
-                study_index_for_session(&self.defs, default_session_for_symbol(symbol));
+            self.active_study = default_ib_study_for_symbol(&self.defs, symbol);
         }
     }
 
@@ -383,7 +416,7 @@ impl BajangApp {
         entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
         let stats = compute_journal_stats(&entries);
         let defs = build_study_defs();
-        let default_study = study_index_for_session(&defs, default_session_for_symbol("XAUUSD"));
+        let default_study = default_ib_study_for_symbol(&defs, "XAUUSD");
         let mut chart = ChartState::new(
             defs[default_study]
                 .study
@@ -433,7 +466,8 @@ impl BajangApp {
             studies_open: true,
             ib_dropdown_open: false,
             stretch_dropdown_open: false,
-            active_stretch: StretchSpec::None,
+            active_stretch: default_ib_offset(),
+            vb_stretch: default_vb_offset(),
             filter_dropdown_open: false,
             active_filter: BreakoutFilter::None,
             levels_dropdown_open: false,
@@ -763,20 +797,22 @@ impl BajangApp {
     /// Left study rail: clickable study list + active overlays.
     fn render_study_rail(&mut self, cx: &mut Context<Self>) -> Div {
         self.normalize_active_study();
+        let active_stretch = if self.volatility_breakout {
+            self.vb_stretch
+        } else {
+            self.active_stretch
+        };
         let items = self
             .defs
             .iter()
             .enumerate()
-            .filter(|(_, def)| {
-                def.study.is_some()
-                    && (!self.volatility_breakout
-                        || matches!(def.label, "London Open" | "New York Open"))
-            })
+            .filter(|(_, def)| def.study.is_some() && !self.volatility_breakout)
             .fold(div().flex().flex_col().gap_1(), |col, (index, def)| {
                 let title = def.label;
                 let session_enabled = match def.label {
                     "London Open" => self.london_open_enabled,
                     "New York Open" => self.ny_open_enabled,
+                    "Asian Range" => self.defs[self.active_study].label == "Asian Range",
                     _ => index == self.active_study,
                 };
                 let active = if matches!(def.label, "London Open" | "New York Open") {
@@ -788,6 +824,8 @@ impl BajangApp {
                     Some(study) => (
                         if def.label == "New York Open" {
                             "New York session".to_string()
+                        } else if def.label == "Asian Range" {
+                            "Asian session · full range".to_string()
                         } else {
                             "London session".to_string()
                         },
@@ -821,6 +859,10 @@ impl BajangApp {
                                 this.active_study =
                                     study_index_for_session(&this.defs, IbSession::London);
                             }
+                        } else {
+                            this.active_study = index;
+                            this.london_open_enabled = false;
+                            this.ny_open_enabled = false;
                         }
                         this.status = None;
                         if let Some(study) = &this.defs[index].study {
@@ -1393,10 +1435,7 @@ impl BajangApp {
             .border_1()
             .border_color(BORDER)
             .text_color(TEXT)
-            .child(format!(
-                "Offset Price ▾ · {}",
-                stretch_name(self.active_stretch)
-            ))
+            .child(format!("Offset Price ▾ · {}", stretch_name(active_stretch)))
             .on_click(stretch_toggle);
         let stretch_menu = self.stretch_dropdown_open.then(|| {
             let presets = if self.volatility_breakout {
@@ -1435,14 +1474,18 @@ impl BajangApp {
                     .shadow_lg()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 |menu, (idx, spec)| {
-                    let selected = self.active_stretch == spec;
+                    let selected = active_stretch == spec;
                     let label = stretch_name(spec);
                     let listener = cx.listener(
                         move |this: &mut Self,
                               _: &ClickEvent,
                               _: &mut Window,
                               cx: &mut Context<Self>| {
-                            this.active_stretch = spec;
+                            if this.volatility_breakout {
+                                this.vb_stretch = spec;
+                            } else {
+                                this.active_stretch = spec;
+                            }
                             this.stretch_dropdown_open = false;
                             cx.notify();
                         },
@@ -1465,18 +1508,18 @@ impl BajangApp {
                     )
                 },
             );
-            if self.volatility_breakout && self.active_stretch != StretchSpec::None {
+            if self.volatility_breakout && active_stretch != StretchSpec::None {
                 let decrement = cx.listener(
                     |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                        let next = (stretch_multiple(this.active_stretch) - 0.25).max(0.0);
-                        this.active_stretch = stretch_with_multiple(this.active_stretch, next);
+                        let next = (stretch_multiple(this.vb_stretch) - 0.25).max(0.0);
+                        this.vb_stretch = stretch_with_multiple(this.vb_stretch, next);
                         cx.notify();
                     },
                 );
                 let increment = cx.listener(
                     |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                        let next = stretch_multiple(this.active_stretch) + 0.25;
-                        this.active_stretch = stretch_with_multiple(this.active_stretch, next);
+                        let next = stretch_multiple(this.vb_stretch) + 0.25;
+                        this.vb_stretch = stretch_with_multiple(this.vb_stretch, next);
                         cx.notify();
                     },
                 );
@@ -1498,7 +1541,7 @@ impl BajangApp {
                                 .child("−")
                                 .on_click(decrement),
                         )
-                        .child(format!("k × {:.2}", stretch_multiple(self.active_stretch)))
+                        .child(format!("k × {:.2}", stretch_multiple(active_stretch)))
                         .child(
                             div()
                                 .id("offset-k-increment")
@@ -1642,10 +1685,6 @@ impl BajangApp {
                     .gap_4()
                     .overflow_y_scroll()
                     .child(items)
-                    .when(self.volatility_breakout, |el| el.child(
-                        div().px_2().text_xs().text_color(MUTED)
-                            .child("Selected Session defines the Open and Close bounds for breakout anchors. Override it to test any pair on any ticker."),
-                    ))
                     .child(
                         div()
                             .mt_3()
@@ -2229,6 +2268,12 @@ impl BajangApp {
     fn render_stats_view(&mut self, cx: &mut Context<Self>) -> Div {
         let asset_idx = self.stats_state.asset_idx;
         let window = self.stats_state.window;
+        let selected_stretch =
+            if self.stats_state.study == stats_view::StatsStudy::VolatilityBreakout {
+                self.vb_stretch
+            } else {
+                self.active_stretch
+            };
         if !self.stats_state.has_cached_result(asset_idx, window) {
             self.scan_market(asset_idx, window, cx);
         }
@@ -2511,8 +2556,8 @@ impl BajangApp {
                 .text_color(TEXT)
                 .child(format!(
                     "Offset Price ▾ · {} · k={:.2}",
-                    stretch_name(self.active_stretch),
-                    stretch_multiple(self.active_stretch)
+                    stretch_name(selected_stretch),
+                    stretch_multiple(selected_stretch)
                 ))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -2541,13 +2586,19 @@ impl BajangApp {
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                     |menu, (idx, spec)| {
                         let label = stretch_name(spec);
-                        let selected = self.active_stretch == spec;
+                        let selected = selected_stretch == spec;
                         let listener = cx.listener(
                             move |this: &mut Self,
                                   _: &ClickEvent,
                                   _: &mut Window,
                                   cx: &mut Context<Self>| {
-                                this.active_stretch = spec;
+                                if this.stats_state.study
+                                    == stats_view::StatsStudy::VolatilityBreakout
+                                {
+                                    this.vb_stretch = spec;
+                                } else {
+                                    this.active_stretch = spec;
+                                }
                                 this.stretch_dropdown_open = false;
                                 cx.notify();
                             },
@@ -2574,15 +2625,37 @@ impl BajangApp {
             let menu = menu.map(|menu| {
                 let decrement = cx.listener(
                     |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                        let k = (stretch_multiple(this.active_stretch) - 0.25).max(0.0);
-                        this.active_stretch = stretch_with_multiple(this.active_stretch, k);
+                        let current = if this.stats_state.study
+                            == stats_view::StatsStudy::VolatilityBreakout
+                        {
+                            this.vb_stretch
+                        } else {
+                            this.active_stretch
+                        };
+                        let k = (stretch_multiple(current) - 0.25).max(0.0);
+                        if this.stats_state.study == stats_view::StatsStudy::VolatilityBreakout {
+                            this.vb_stretch = stretch_with_multiple(current, k);
+                        } else {
+                            this.active_stretch = stretch_with_multiple(current, k);
+                        }
                         cx.notify();
                     },
                 );
                 let increment = cx.listener(
                     |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                        let k = stretch_multiple(this.active_stretch) + 0.25;
-                        this.active_stretch = stretch_with_multiple(this.active_stretch, k);
+                        let current = if this.stats_state.study
+                            == stats_view::StatsStudy::VolatilityBreakout
+                        {
+                            this.vb_stretch
+                        } else {
+                            this.active_stretch
+                        };
+                        let k = stretch_multiple(current) + 0.25;
+                        if this.stats_state.study == stats_view::StatsStudy::VolatilityBreakout {
+                            this.vb_stretch = stretch_with_multiple(current, k);
+                        } else {
+                            this.active_stretch = stretch_with_multiple(current, k);
+                        }
                         cx.notify();
                     },
                 );
@@ -2604,7 +2677,7 @@ impl BajangApp {
                                 .child("−")
                                 .on_click(decrement),
                         )
-                        .child(format!("k × {:.2}", stretch_multiple(self.active_stretch)))
+                        .child(format!("k × {:.2}", stretch_multiple(selected_stretch)))
                         .child(
                             div()
                                 .id("stats-offset-k-inc")
@@ -3007,7 +3080,7 @@ impl BajangApp {
                     bars,
                     self.chart.session_pair,
                     self.base_anchor,
-                    self.active_stretch,
+                    self.vb_stretch,
                     self.active_filter,
                 )
             })
@@ -3018,7 +3091,7 @@ impl BajangApp {
             format!(
                 "{} · Offset Price: {}",
                 self.stats_state.source_label,
-                stretch_name(self.active_stretch)
+                stretch_name(selected_stretch)
             )
         } else {
             self.stats_state.source_label.clone()
@@ -3083,7 +3156,11 @@ impl BajangApp {
             &enabled_studies,
             def.extra,
             self.symbol_dropdown_open,
-            self.active_stretch,
+            if self.volatility_breakout {
+                self.vb_stretch
+            } else {
+                self.active_stretch
+            },
             self.active_filter,
             self.volatility_breakout,
             self.base_anchor,
@@ -3945,11 +4022,13 @@ fn format_scanner_range(value: f64) -> String {
 #[cfg(test)]
 mod scanner_tests {
     use super::{
-        build_study_defs, default_session_for_symbol, default_sidebars_for_view,
+        build_study_defs, default_ib_offset, default_ib_study_for_symbol,
+        default_session_for_symbol, default_sidebars_for_view, default_vb_offset,
         format_scanner_range, scanner_likely_outcome,
     };
     use crate::nav_rail::AppView;
     use bajang_core::ib_stats::{IbSession, IbStatsReport};
+    use bajang_core::stretch::StretchSpec;
 
     fn report(
         total_days: usize,
@@ -4000,13 +4079,38 @@ mod scanner_tests {
     }
 
     #[test]
-    fn studies_sidebar_contains_only_london_and_new_york_sessions() {
+    fn ib_studies_include_asian_range_with_session_cards() {
         let visible: Vec<_> = build_study_defs()
             .into_iter()
             .filter(|def| def.study.is_some())
             .map(|def| def.label)
             .collect();
-        assert_eq!(visible, vec!["London Open", "New York Open"]);
+        assert_eq!(visible, vec!["London Open", "New York Open", "Asian Range"]);
+    }
+
+    #[test]
+    fn ib_defaults_fx_to_asian_range_and_preserves_gold_and_index_defaults() {
+        let defs = build_study_defs();
+        let label = |symbol| defs[default_ib_study_for_symbol(&defs, symbol)].label;
+        for symbol in ["EURUSD", "GBPUSD", "USDJPY"] {
+            assert_eq!(label(symbol), "Asian Range", "{symbol}");
+        }
+        assert_eq!(label("XAUUSD"), "London Open");
+        assert_eq!(label("US500"), "New York Open");
+        assert_eq!(label("DE40"), "London Open");
+    }
+
+    #[test]
+    fn volatility_breakout_offset_defaults_to_half_williams_range() {
+        assert_eq!(
+            default_vb_offset(),
+            StretchSpec::WilliamsPriorDayRange { multiple: 0.5 }
+        );
+        assert_eq!(
+            default_ib_offset(),
+            StretchSpec::None,
+            "IB offset default remains None"
+        );
     }
 
     #[test]

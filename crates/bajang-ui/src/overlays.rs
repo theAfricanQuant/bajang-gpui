@@ -196,6 +196,16 @@ pub fn study_style(study: &Study) -> StudyOverlayStyle {
             badge_bg: with_alpha(accent, 0.18),
             ext_color: with_alpha(accent, 0.65),
         }
+    } else if study.study_key == "asian-range" {
+        let accent = c(0x2dd4bf);
+        StudyOverlayStyle {
+            short_name: "Asian Range",
+            accent,
+            box_fill: with_alpha(accent, 0.12),
+            box_border: with_alpha(accent, 0.42),
+            badge_bg: with_alpha(accent, 0.18),
+            ext_color: with_alpha(accent, 0.65),
+        }
     } else if study.study_key.contains("ny-open") {
         let accent = c(0xfbbf24); // Amber for New York Open
         StudyOverlayStyle {
@@ -278,6 +288,13 @@ pub fn study_session_start_utc_minutes(study: &Study, utc_day: i64) -> Option<i6
         return None;
     }
     let (year, _, _) = civil_from_days(utc_day);
+    if study.study_key == "asian-range" {
+        let (open, _) = bajang_core::sessions::session_pair_bounds_utc(
+            bajang_core::sessions::SessionPair::AsianSession,
+            utc_day,
+        );
+        return Some(open.rem_euclid(86_400) / 60);
+    }
     if study.study_key.contains("ny-open") {
         let ts_edt_open = utc_day * 86_400 + (13 * 60 + 30) * 60;
         if is_us_dst(year, ts_edt_open) {
@@ -296,7 +313,9 @@ pub fn study_session_start_utc_minutes(study: &Study, utc_day: i64) -> Option<i6
 }
 
 fn study_session_local_label(study: &Study) -> &'static str {
-    if study.study_key.contains("ny-open") {
+    if study.study_key == "asian-range" {
+        "Asian Range"
+    } else if study.study_key.contains("ny-open") {
         "09:30 ET"
     } else {
         "08:00 UK"
@@ -782,6 +801,7 @@ pub fn compute_overlays(
 ) -> OverlayComputation {
     let ib_bars = clamp_ib_bars(ib_bars);
     let is_illustrative = study.provenance_kind == "illustrative";
+    let asian_range = study.study_key == "asian-range";
 
     if is_illustrative || is_offline_fixture {
         return compute_fixture_overlays(study, bars, is_illustrative);
@@ -795,7 +815,7 @@ pub fn compute_overlays(
         };
     }
 
-    if bars.len() < ib_bars {
+    if !asian_range && bars.len() < ib_bars {
         return OverlayComputation {
             overlays: Vec::new(),
             status_chip: Some(format!("Need {ib_bars}+ 5m bars for IB{ib_bars}")),
@@ -853,6 +873,17 @@ pub fn compute_overlays(
         };
 
         let close_ts = new_york_close_utc(day);
+        let ib_end_idx = if asian_range {
+            let (_, asian_close) = bajang_core::sessions::session_pair_bounds_utc(
+                bajang_core::sessions::SessionPair::AsianSession,
+                day,
+            );
+            (ib_start_idx..run_end)
+                .find(|idx| bars[*idx].timestamp >= asian_close)
+                .unwrap_or(run_end)
+        } else {
+            ib_start_idx.saturating_add(ib_bars)
+        };
         let close_idx = (ib_start_idx..run_end)
             .find(|idx| bars[*idx].timestamp >= close_ts)
             .unwrap_or(run_end);
@@ -861,8 +892,12 @@ pub fn compute_overlays(
             .map(|bar| bar.timestamp)
             .unwrap_or_else(|| bars[run_end - 1].timestamp + 300)
             .min(close_ts);
+        let range_bars = ib_end_idx.saturating_sub(ib_start_idx);
         let session_len = close_idx - ib_start_idx;
-        if session_len < ib_bars {
+        if (!asian_range && session_len < ib_bars)
+            || range_bars == 0
+            || range_bars > session_len
+        {
             saw_partial_session = true;
             continue;
         }
@@ -877,38 +912,39 @@ pub fn compute_overlays(
             .map(|b| (to_price_units(b.high, scale), to_price_units(b.low, scale)))
             .collect();
 
-        let ib_high_u = pairs[..ib_bars].iter().map(|p| p.0).max().unwrap_or(0);
-        let ib_low_u = pairs[..ib_bars].iter().map(|p| p.1).min().unwrap_or(0);
+        let range_count = if asian_range { range_bars } else { ib_bars };
+        let ib_high_u = pairs[..range_count].iter().map(|p| p.0).max().unwrap_or(0);
+        let ib_low_u = pairs[..range_count].iter().map(|p| p.1).min().unwrap_or(0);
         let (half_ext_up, half_ext_down) = half_extensions_from_units(ib_high_u, ib_low_u, scale);
 
         // When ib_bars == 12 with non-empty post-IB bars, reuse
         // `bajang_core::studies::measure_ib12` for exact IB High/Low levels and
         // 0.5x extension reach (leaving `measure_ib12` untouched). Live break
         // markers and outcome classification ALWAYS use close-confirmed breaks.
-        let (ib_high, ib_low, reached_half_ib_ext) = if ib_bars == IB_BARS && pairs.len() > IB_BARS
-        {
-            let m = measure_ib12(&pairs, digits);
-            (m.ib_high, m.ib_low, m.reached_half_ib_ext)
-        } else if pairs.len() == ib_bars {
-            (ib_high_u as f64 / scale, ib_low_u as f64 / scale, false)
-        } else {
-            let later = &pairs[ib_bars..];
-            let post_high_u = later.iter().map(|p| p.0).max().unwrap_or(ib_high_u);
-            let post_low_u = later.iter().map(|p| p.1).min().unwrap_or(ib_low_u);
-            let width = (ib_high_u as i128) - (ib_low_u as i128);
-            let up_reach = (post_high_u as i128) - (ib_high_u as i128);
-            let dn_reach = (ib_low_u as i128) - (post_low_u as i128);
-            let reached_half_ib_ext = 2 * up_reach.max(dn_reach) >= width;
-            (
-                ib_high_u as f64 / scale,
-                ib_low_u as f64 / scale,
-                reached_half_ib_ext,
-            )
-        };
+        let (ib_high, ib_low, reached_half_ib_ext) =
+            if !asian_range && ib_bars == IB_BARS && pairs.len() > IB_BARS {
+                let m = measure_ib12(&pairs, digits);
+                (m.ib_high, m.ib_low, m.reached_half_ib_ext)
+            } else if pairs.len() == range_count {
+                (ib_high_u as f64 / scale, ib_low_u as f64 / scale, false)
+            } else {
+                let later = &pairs[range_count..];
+                let post_high_u = later.iter().map(|p| p.0).max().unwrap_or(ib_high_u);
+                let post_low_u = later.iter().map(|p| p.1).min().unwrap_or(ib_low_u);
+                let width = (ib_high_u as i128) - (ib_low_u as i128);
+                let up_reach = (post_high_u as i128) - (ib_high_u as i128);
+                let dn_reach = (ib_low_u as i128) - (post_low_u as i128);
+                let reached_half_ib_ext = 2 * up_reach.max(dn_reach) >= width;
+                (
+                    ib_high_u as f64 / scale,
+                    ib_low_u as f64 / scale,
+                    reached_half_ib_ext,
+                )
+            };
 
         let (outcome, first_break_up_idx, first_break_down_idx) = detect_close_breaks(
             session_bars,
-            ib_bars,
+            range_count,
             ib_high_u,
             ib_low_u,
             ib_start_idx,
@@ -920,7 +956,7 @@ pub fn compute_overlays(
             study_label: style.short_name,
             is_fixture: false,
             ib_start_idx,
-            ib_end_idx: ib_start_idx + ib_bars,
+            ib_end_idx: ib_start_idx + range_count,
             session_end_idx: close_idx,
             session_end_ts: bounded_close_ts,
             ib_high,
@@ -979,6 +1015,14 @@ pub fn format_header_badge(
         Outcome::NoBreak => "No Break",
         Outcome::Excluded => "Excluded",
     };
+    if study.study_key == "asian-range" {
+        return format!(
+            "Asian Range · H {} · L {} · {}",
+            format_price_fn(ov.ib_high),
+            format_price_fn(ov.ib_low),
+            outcome_label
+        );
+    }
     format!(
         "{} IB{ib_bars} · H {} · L {} · {}",
         style.short_name,
@@ -1537,6 +1581,59 @@ mod tests {
             close,
             volume: 100.0,
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn asian_range_uses_full_asian_bounds_and_extends_to_ny_close() {
+        use bajang_core::sessions::{session_pair_bounds_utc, SessionPair};
+        let day = days_from_civil(2026, 6, 15);
+        let (asian_open, asian_close) = session_pair_bounds_utc(SessionPair::AsianSession, day);
+        let ny_close = new_york_close_utc(day);
+        let mut bars = Vec::new();
+        let mut ts = asian_open;
+        while ts < ny_close {
+            let (high, low, close) = if ts == asian_open + 2 * 3_600 {
+                (1.20, 0.90, 1.0)
+            } else if ts == asian_close {
+                (1.30, 0.95, 1.25)
+            } else {
+                (1.05, 0.98, 1.0)
+            };
+            bars.push(make_bar(ts, 1.0, high, low, close));
+            ts += 300;
+        }
+        let study = Study {
+            study_key: "asian-range".into(),
+            instrument: "FX".into(),
+            session_name: "Asian Range".into(),
+            timezone: "Asia/Tokyo".into(),
+            cutoff_time: "09:00".into(),
+            price_digits: 5,
+            provenance_kind: "live",
+            sessions: Vec::new(),
+        };
+        let comp = compute_overlays(&study, Timeframe::M5, &bars, false, DEFAULT_IB_BARS);
+        let ov = comp.latest().expect("Asian session should compute");
+        assert_eq!(bars[ov.ib_start_idx].timestamp, asian_open);
+        assert_eq!(bars[ov.ib_end_idx].timestamp, asian_close);
+        assert_eq!(ov.session_end_ts, ny_close);
+        assert_eq!((ov.ib_high, ov.ib_low), (1.20, 0.90));
+        assert_eq!(ov.first_break_up_idx, Some(ov.ib_end_idx));
+        let levels = OverlayLevels {
+            quad_25: true,
+            quad_50: true,
+            quad_75: true,
+            ext_05: true,
+            ..OverlayLevels::default()
+        };
+        assert_eq!(
+            selected_overlay_prices(ov, levels),
+            vec![0.975, 1.05, 1.125, 1.35, 0.75]
+        );
+        assert!(
+            format_header_badge(&study, &comp, DEFAULT_IB_BARS, |p| format!("{p:.2}"))
+                .starts_with("Asian Range · H 1.20 · L 0.90")
+        );
     }
 
     #[::core::prelude::v1::test]

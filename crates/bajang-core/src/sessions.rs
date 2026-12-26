@@ -65,9 +65,13 @@ pub fn default_session_pair_for_symbol(symbol: &str) -> SessionPair {
     }
 }
 
-fn is_fx_symbol(symbol: &str) -> bool {
-    let compact: String = symbol.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    compact.len() == 6
+pub fn is_fx_symbol(symbol: &str) -> bool {
+    let normalized = symbol.to_ascii_uppercase();
+    let compact: String = normalized
+        .chars()
+        .filter(|c| c.is_ascii_alphabetic())
+        .collect();
+    compact.len() == 6 && !matches!(compact.as_str(), "XAUUSD" | "XAGUSD")
 }
 
 /// Resolves local session bounds for a UTC civil date represented as days since epoch.
@@ -286,6 +290,18 @@ mod tests {
                 SessionPair::LondonSession
             );
         }
+    }
+
+    #[test]
+    fn fx_symbol_helper_recognizes_currency_pairs() {
+        assert!(is_fx_symbol("EURUSD"));
+        assert!(is_fx_symbol("eur/usd"));
+        assert!(is_fx_symbol("eurusd"));
+        assert!(!is_fx_symbol("XAUUSD"));
+        assert!(!is_fx_symbol("xauusd"));
+        assert!(!is_fx_symbol("US500"));
+        assert!(!is_fx_symbol("xagusd"));
+        assert!(!is_fx_symbol("xAgUsD"));
     }
 
     #[test]
