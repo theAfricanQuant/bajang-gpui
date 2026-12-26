@@ -1006,6 +1006,9 @@ pub fn format_header_badge(
     let ib_bars = clamp_ib_bars(ib_bars);
     let style = study_style(study);
     let Some(ov) = computation.latest() else {
+        if study.study_key == "asian-range" {
+            return "Asian Range".to_string();
+        }
         return format!("{} IB{ib_bars}", style.short_name);
     };
     let outcome_label = match ov.outcome {
@@ -1584,13 +1587,16 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn asian_range_uses_full_asian_bounds_and_extends_to_ny_close() {
+    fn asian_range_plots_all_layers_on_realistic_ny_to_ny_m5_bars() {
         use bajang_core::sessions::{session_pair_bounds_utc, SessionPair};
-        let day = days_from_civil(2026, 6, 15);
+        // USDJPY / XAUUSD feeds use a continuous M5 stream around the NY close.
+        // November 19, 2026 is a weekday after the US DST transition, so the
+        // full UTC trading day runs 22:00 on the 18th through 22:00 on the 19th.
+        let day = days_from_civil(2026, 11, 19);
         let (asian_open, asian_close) = session_pair_bounds_utc(SessionPair::AsianSession, day);
         let ny_close = new_york_close_utc(day);
         let mut bars = Vec::new();
-        let mut ts = asian_open;
+        let mut ts = ny_close - 86_400;
         while ts < ny_close {
             let (high, low, close) = if ts == asian_open + 2 * 3_600 {
                 (1.20, 0.90, 1.0)
@@ -1614,6 +1620,8 @@ mod tests {
         };
         let comp = compute_overlays(&study, Timeframe::M5, &bars, false, DEFAULT_IB_BARS);
         let ov = comp.latest().expect("Asian session should compute");
+        assert_eq!(bars.first().unwrap().timestamp, ny_close - 86_400);
+        assert_eq!(bars.len(), 288);
         assert_eq!(bars[ov.ib_start_idx].timestamp, asian_open);
         assert_eq!(bars[ov.ib_end_idx].timestamp, asian_close);
         assert_eq!(ov.session_end_ts, ny_close);
@@ -1630,9 +1638,41 @@ mod tests {
             selected_overlay_prices(ov, levels),
             vec![0.975, 1.05, 1.125, 1.35, 0.75]
         );
+        let toggles = OverlayToggles {
+            session_box: true,
+            ib_levels: true,
+            break_markers: true,
+            levels,
+            half_ext: true,
+            quadrants: true,
+            ext_1x: false,
+        };
+        let visible = visible_overlay_levels(&comp.overlays, &(0..bars.len()), &toggles);
+        assert!(visible.contains(&ov.ib_high) && visible.contains(&ov.ib_low));
+        assert!(ov
+            .first_break_up_idx
+            .is_some_and(|idx| (0..bars.len()).contains(&idx)));
+        assert!(ov.ib_end_idx > ov.ib_start_idx); // visible session box span
+        assert_eq!(
+            selected_overlay_prices(ov, levels).len(),
+            5 // quadrants + both 0.5x extensions
+        );
         assert!(
             format_header_badge(&study, &comp, DEFAULT_IB_BARS, |p| format!("{p:.2}"))
                 .starts_with("Asian Range · H 1.20 · L 0.90")
+        );
+        assert_eq!(
+            format_header_badge(
+                &study,
+                &OverlayComputation {
+                    overlays: Vec::new(),
+                    status_chip: None,
+                    is_illustrative: false,
+                },
+                DEFAULT_IB_BARS,
+                |p| format!("{p:.2}")
+            ),
+            "Asian Range"
         );
     }
 
