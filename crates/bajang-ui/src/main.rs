@@ -1447,7 +1447,7 @@ impl BajangApp {
                     .child(items)
                     .when(self.volatility_breakout, |el| el.child(
                         div().px_2().text_xs().text_color(MUTED)
-                            .child("London and New York toggles are visual context only; they do not change the daily Base Price."),
+                            .child("Today Open uses each enabled session open (London / 09:30 NY). Prior Close & prior-day anchors use NY Close (17:00 ET)."),
                     ))
                     .child(
                         div()
@@ -2531,6 +2531,8 @@ impl BajangApp {
             self.active_stretch,
             self.volatility_breakout,
             self.base_anchor,
+            self.london_open_enabled,
+            self.ny_open_enabled,
             cx,
             |this, cx| {
                 this.symbol_dropdown_open = !this.symbol_dropdown_open;

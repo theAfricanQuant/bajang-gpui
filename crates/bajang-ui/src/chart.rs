@@ -1024,6 +1024,8 @@ pub fn render_chart_panel<V: 'static>(
     active_stretch: StretchSpec,
     volatility_breakout: bool,
     base_anchor: ReferenceAnchor,
+    london_open_enabled: bool,
+    ny_open_enabled: bool,
     cx: &mut Context<V>,
     on_toggle_symbol_dropdown: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_select_symbol: impl Fn(&mut V, usize, &mut Context<V>) + 'static + Clone,
@@ -1202,11 +1204,32 @@ pub fn render_chart_panel<V: 'static>(
     if volatility_breakout {
         let bars = state.raw_m5.as_deref().unwrap_or(&state.bars);
         let days = aggregate_ny_days(&crate::extra_studies::to_ohlcv_bars(bars));
-        let latest = crate::overlays::compute_breakout_days(&days, base_anchor, active_stretch)
-            .last()
-            .copied();
-        study_badge_text = match latest.and_then(|day| day.base.map(|base| (base, day.offset))) {
-            Some((base, Some(offset))) => {
+        let latest = crate::overlays::compute_breakout_segments(
+            &crate::extra_studies::to_ohlcv_bars(bars),
+            &days,
+            base_anchor,
+            active_stretch,
+            london_open_enabled,
+            ny_open_enabled,
+        )
+        .last()
+        .copied();
+        study_badge_text = match latest {
+            Some(day) => {
+                let base = day.base;
+                let offset = day.offset;
+                let label = if base_anchor == ReferenceAnchor::TodayOpen
+                    && london_open_enabled
+                    && ny_open_enabled
+                {
+                    "LDN + NY VB"
+                } else {
+                    match day.session {
+                    Some(bajang_core::sessions::MarketSession::London) => "LDN VB",
+                    Some(bajang_core::sessions::MarketSession::NewYork) => "NY VB",
+                    _ => "VB",
+                    }
+                };
                 let k = match active_stretch {
                     StretchSpec::None => None,
                     StretchSpec::WilliamsPriorDayRange { multiple }
@@ -1216,18 +1239,19 @@ pub fn render_chart_panel<V: 'static>(
                 };
                 match k {
                     Some(k) => format!(
-                        "VB · {} · {} (k={k})",
+                        "{} · {} · {} (k={k})",
+                        label,
                         format_price(base),
                         format_price(base + offset)
                     ),
                     None => format!(
-                        "VB · {} · {}",
+                        "{} · {} · {}",
+                        label,
                         format_price(base),
                         format_price(base + offset)
                     ),
                 }
             }
-            Some((base, None)) => format!("VB · {} · No offset", format_price(base)),
             None => "VB · No data".to_string(),
         };
     }
@@ -2437,7 +2461,14 @@ pub fn render_chart_panel<V: 'static>(
             let bars = state.raw_m5.as_deref().unwrap_or(&state.bars);
             let source = crate::extra_studies::to_ohlcv_bars(bars);
             let days = aggregate_ny_days(&source);
-            crate::overlays::compute_breakout_days(&days, base_anchor, active_stretch)
+            crate::overlays::compute_breakout_segments(
+                &source,
+                &days,
+                base_anchor,
+                active_stretch,
+                london_open_enabled,
+                ny_open_enabled,
+            )
         }
     } else {
         Vec::new()
@@ -3066,11 +3097,9 @@ pub fn render_chart_panel<V: 'static>(
 
             if volatility_breakout && studies_allowed_for_tf(tf) {
                 for day in &breakout_for_canvas {
-                    let (Some(base), Some(offset)) = (day.base, day.offset) else {
-                        continue;
-                    };
-                    let start_ts = crate::overlays::new_york_close_utc(day.day_key - 1);
-                    let end_ts = crate::overlays::new_york_close_utc(day.day_key);
+                    let (base, offset) = (day.base, day.offset);
+                    let start_ts = day.start_ts;
+                    let end_ts = day.end_ts;
                     let first = visible_bars
                         .iter()
                         .position(|bar| bar.timestamp >= start_ts);
@@ -3085,6 +3114,11 @@ pub fn render_chart_panel<V: 'static>(
                     let x2 = plot_left + (last + 1) as f32 * slot_w;
                     let upper = base + offset;
                     let lower = base - offset;
+                    let segment_color = match day.session {
+                        Some(bajang_core::sessions::MarketSession::London) => c(0x60a5fa),
+                        Some(bajang_core::sessions::MarketSession::NewYork) => c(0xfbbf24),
+                        _ => overlay_style.accent,
+                    };
                     if toggles_for_canvas.session_box {
                         let y = scale.price_to_y(base);
                         if y >= plot_top && y <= plot_top + price_area_h {
@@ -3096,7 +3130,7 @@ pub fn render_chart_panel<V: 'static>(
                                 1.6,
                                 8.0,
                                 0.0,
-                                with_alpha(overlay_style.accent, 0.9),
+                                with_alpha(segment_color, 0.9),
                             );
                         }
                     }
@@ -3112,7 +3146,7 @@ pub fn render_chart_panel<V: 'static>(
                                     1.25,
                                     5.0,
                                     4.0,
-                                    with_alpha(overlay_style.accent, 0.72),
+                                    with_alpha(segment_color, 0.72),
                                 );
                             }
                         }
@@ -3135,15 +3169,15 @@ pub fn render_chart_panel<V: 'static>(
                                         1.0,
                                         3.0,
                                         4.0,
-                                        with_alpha(overlay_style.accent, 0.5),
+                                        with_alpha(segment_color, 0.5),
                                     );
                                 }
                             }
                         }
                     }
                     if toggles_for_canvas.break_markers {
-                        let day_start = crate::overlays::new_york_close_utc(day.day_key - 1);
-                        let day_end = crate::overlays::new_york_close_utc(day.day_key);
+                        let day_start = day.start_ts;
+                        let day_end = day.end_ts;
                         let marker = breakout_source_for_canvas
                             .iter()
                             .filter(|bar| bar.timestamp >= day_start && bar.timestamp < day_end)
