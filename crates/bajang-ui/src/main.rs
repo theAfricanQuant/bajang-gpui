@@ -3148,7 +3148,15 @@ impl BajangApp {
         let enabled_studies = if self.volatility_breakout {
             Vec::new()
         } else {
-            enabled_studies
+            let mut studies = enabled_studies;
+            if active_study.study_key == "asian-range"
+                && !studies
+                    .iter()
+                    .any(|study| study.study_key == active_study.study_key)
+            {
+                studies.push(active_study);
+            }
+            studies
         };
         render_chart_panel(
             &self.chart,
