@@ -542,7 +542,7 @@ pub fn normalize_equity_points(values: &[f64]) -> Option<NormalizedEquityCurve> 
     let min = finite.iter().copied().fold(f64::INFINITY, f64::min);
     let max = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let span = max - min;
-    let is_positive = (end - start) >= 0.0;
+    let is_positive = end >= start;
 
     if finite.len() == 1 {
         return Some(NormalizedEquityCurve {
@@ -556,7 +556,7 @@ pub fn normalize_equity_points(values: &[f64]) -> Option<NormalizedEquityCurve> 
         });
     }
 
-    if span <= f64::EPSILON {
+    if span.is_finite() && span <= f64::EPSILON {
         let denom = (finite.len() - 1) as f32;
         let points = (0..finite.len())
             .map(|i| ((i as f32 / denom).clamp(0.0, 1.0), 0.5))
@@ -572,17 +572,35 @@ pub fn normalize_equity_points(values: &[f64]) -> Option<NormalizedEquityCurve> 
         });
     }
 
+    let normalize_y = |v: f64| -> f32 {
+        let y = if span.is_finite() {
+            (v - min) / span
+        } else {
+            let half_span = (max * 0.5) - (min * 0.5);
+            if half_span.is_finite() && half_span > 0.0 {
+                ((v * 0.5) - (min * 0.5)) / half_span
+            } else {
+                0.5
+            }
+        };
+        let y_f32 = y as f32;
+        if y_f32.is_finite() {
+            y_f32.clamp(0.0, 1.0)
+        } else {
+            0.5
+        }
+    };
+
     let denom = (finite.len() - 1) as f32;
     let points = finite
         .iter()
         .enumerate()
         .map(|(i, v)| {
             let x = (i as f32 / denom).clamp(0.0, 1.0);
-            let y = (((*v - min) / span) as f32).clamp(0.0, 1.0);
-            (x, y)
+            (x, normalize_y(*v))
         })
         .collect();
-    let baseline_y = (((start - min) / span) as f32).clamp(0.0, 1.0);
+    let baseline_y = normalize_y(start);
 
     Some(NormalizedEquityCurve {
         points,
@@ -1298,6 +1316,20 @@ mod tests {
             .points
             .iter()
             .all(|(x, y)| x.is_finite() && y.is_finite() && (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y)));
+    }
+
+    #[test]
+    fn equity_curve_normalization_handles_extreme_finite_values() {
+        let extreme = normalize_equity_points(&[f64::MIN, f64::MAX]).expect("extreme curve");
+        assert!(extreme.is_positive);
+        assert_eq!(extreme.points.len(), 2);
+        assert!(extreme.baseline_y.is_finite());
+        assert!((0.0..=1.0).contains(&extreme.baseline_y));
+        assert!((extreme.points[0].1 - 0.0).abs() < 1e-6);
+        assert!((extreme.points[1].1 - 1.0).abs() < 1e-6);
+        assert!(extreme.points.iter().all(|(x, y)| {
+            x.is_finite() && y.is_finite() && (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y)
+        }));
     }
 
     #[test]
