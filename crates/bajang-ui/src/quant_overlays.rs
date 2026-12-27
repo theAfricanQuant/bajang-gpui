@@ -10,6 +10,11 @@ use gpui::*;
 use crate::overlays::{paint_dashed_hline, with_alpha};
 use crate::theme::{ACCENT, ACCENT_DARK, CARD, DOWN_FG, NEUTRAL_FG, TEXT, UP_FG, WARN_FG};
 
+/// Base half-size (in pixels) of rendered entry/exit markers.
+pub const MARKER_RADIUS: f32 = 4.5;
+/// Maximum distance (in pixels) from a marker center to any triangle/diamond vertex.
+pub const MARKER_EXTENT: f32 = MARKER_RADIUS + 1.0;
+
 /// Pixel bounds of the price plot area used when projecting `ChartPayload`
 /// primitives onto the chart canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -225,6 +230,9 @@ fn project_band(
     if x1 - x0 < 2.0 {
         x1 = (x0 + 2.0).min(bounds.plot_right());
     }
+    if x1 <= x0 {
+        return None;
+    }
 
     let y_a = price_to_y(band.y_low);
     let y_b = price_to_y(band.y_high);
@@ -233,11 +241,14 @@ fn project_band(
     }
     let raw_top = y_a.min(y_b);
     let raw_bottom = y_a.max(y_b);
-    if raw_bottom < bounds.plot_top || raw_top > bounds.plot_bottom() {
+    if raw_bottom <= bounds.plot_top || raw_top >= bounds.plot_bottom() {
         return None;
     }
     let y_top = raw_top.max(bounds.plot_top);
-    let y_bottom = raw_bottom.min(bounds.plot_bottom()).max(y_top + 1.0);
+    let y_bottom = raw_bottom.min(bounds.plot_bottom());
+    if y_bottom <= y_top {
+        return None;
+    }
     let (fill, border, label_color) = band_style(&band.role);
 
     Some(DrawBand {
@@ -308,8 +319,16 @@ fn project_marker(
     if !y.is_finite() || y < bounds.plot_top || y > bounds.plot_bottom() {
         return None;
     }
+    let min_x = bounds.plot_left + MARKER_EXTENT;
+    let max_x = bounds.plot_right() - MARKER_EXTENT;
+    let min_y = bounds.plot_top + MARKER_EXTENT;
+    let max_y = bounds.plot_bottom() - MARKER_EXTENT;
+    if min_x > max_x || min_y > max_y {
+        return None;
+    }
     let x = timestamp_to_x(ts, bar_timestamps, bounds.plot_left, bounds.plot_width)
-        .clamp(bounds.plot_left, bounds.plot_right());
+        .clamp(min_x, max_x);
+    let y = y.clamp(min_y, max_y);
     let (side, color) = marker_style(&marker.side);
 
     Some(DrawMarker {
@@ -491,32 +510,37 @@ pub fn paint_quant_bands(
 ) {
     let plot_bottom = plot_top + plot_height;
     for band in &draw_list.bands {
-        let w = (band.x1 - band.x0).max(1.0);
-        let h = (band.y_bottom - band.y_top).max(1.0);
+        let y_top = band.y_top.max(plot_top);
+        let y_bottom = band.y_bottom.min(plot_bottom);
+        let w = band.x1 - band.x0;
+        let h = y_bottom - y_top;
+        if w <= 0.0 || h <= 0.0 {
+            continue;
+        }
         window.paint_quad(fill(
-            Bounds::new(point(px(band.x0), px(band.y_top)), size(px(w), px(h))),
+            Bounds::new(point(px(band.x0), px(y_top)), size(px(w), px(h))),
             band.fill,
         ));
         // Top & bottom subtle borders
         window.paint_quad(fill(
-            Bounds::new(point(px(band.x0), px(band.y_top)), size(px(w), px(1.0))),
+            Bounds::new(point(px(band.x0), px(y_top)), size(px(w), px(1.0))),
             band.border,
         ));
         window.paint_quad(fill(
             Bounds::new(
-                point(px(band.x0), px((band.y_bottom - 1.0).max(band.y_top))),
+                point(px(band.x0), px((y_bottom - 1.0).max(y_top))),
                 size(px(w), px(1.0)),
             ),
             band.border,
         ));
         // Left & right subtle borders
         window.paint_quad(fill(
-            Bounds::new(point(px(band.x0), px(band.y_top)), size(px(1.0), px(h))),
+            Bounds::new(point(px(band.x0), px(y_top)), size(px(1.0), px(h))),
             band.border,
         ));
         window.paint_quad(fill(
             Bounds::new(
-                point(px((band.x1 - 1.0).max(band.x0)), px(band.y_top)),
+                point(px((band.x1 - 1.0).max(band.x0)), px(y_top)),
                 size(px(1.0), px(h)),
             ),
             band.border,
@@ -535,7 +559,7 @@ pub fn paint_quant_bands(
             let line = window
                 .text_system()
                 .shape_line(label, px(9.5), &[run], None);
-            let ty = (band.y_top + 2.0).clamp(plot_top, (plot_bottom - 12.0).max(plot_top));
+            let ty = (y_top + 2.0).clamp(plot_top, (plot_bottom - 12.0).max(plot_top));
             let _ = line.paint(
                 point(px(band.x0 + 4.0), px(ty)),
                 px(11.0),
@@ -620,30 +644,37 @@ pub fn paint_quant_foreground(
     }
 
     // 3. Entry/exit markers
+    let clamp_x = |vx: f32| vx.clamp(plot_left, plot_right);
+    let clamp_y = |vy: f32| vy.clamp(plot_top, plot_bottom);
     for marker in &draw_list.markers {
-        let r = 4.5_f32;
+        let r = MARKER_RADIUS;
+        let mx = marker.x.clamp(plot_left + MARKER_EXTENT, (plot_right - MARKER_EXTENT).max(plot_left));
+        let my = marker.y.clamp(plot_top + MARKER_EXTENT, (plot_bottom - MARKER_EXTENT).max(plot_top));
+        if plot_width < MARKER_EXTENT * 2.0 || plot_height < MARKER_EXTENT * 2.0 {
+            continue;
+        }
         let mut path = PathBuilder::fill();
         match marker.side {
             MarkerSide::Long => {
                 // Upward triangle
-                path.move_to(point(px(marker.x), px(marker.y - r - 1.0)));
-                path.line_to(point(px(marker.x - r), px(marker.y + r)));
-                path.line_to(point(px(marker.x + r), px(marker.y + r)));
+                path.move_to(point(px(clamp_x(mx)), px(clamp_y(my - r - 1.0))));
+                path.line_to(point(px(clamp_x(mx - r)), px(clamp_y(my + r))));
+                path.line_to(point(px(clamp_x(mx + r)), px(clamp_y(my + r))));
                 path.close();
             }
             MarkerSide::Short => {
                 // Downward triangle
-                path.move_to(point(px(marker.x), px(marker.y + r + 1.0)));
-                path.line_to(point(px(marker.x - r), px(marker.y - r)));
-                path.line_to(point(px(marker.x + r), px(marker.y - r)));
+                path.move_to(point(px(clamp_x(mx)), px(clamp_y(my + r + 1.0))));
+                path.line_to(point(px(clamp_x(mx - r)), px(clamp_y(my - r))));
+                path.line_to(point(px(clamp_x(mx + r)), px(clamp_y(my - r))));
                 path.close();
             }
             MarkerSide::Exit | MarkerSide::Neutral => {
                 // Diamond
-                path.move_to(point(px(marker.x), px(marker.y - r)));
-                path.line_to(point(px(marker.x + r), px(marker.y)));
-                path.line_to(point(px(marker.x), px(marker.y + r)));
-                path.line_to(point(px(marker.x - r), px(marker.y)));
+                path.move_to(point(px(clamp_x(mx)), px(clamp_y(my - r))));
+                path.line_to(point(px(clamp_x(mx + r)), px(clamp_y(my))));
+                path.line_to(point(px(clamp_x(mx)), px(clamp_y(my + r))));
+                path.line_to(point(px(clamp_x(mx - r)), px(clamp_y(my))));
                 path.close();
             }
         }
@@ -654,7 +685,7 @@ pub fn paint_quant_foreground(
         // Crisp dark outline center dot for readability
         window.paint_quad(fill(
             Bounds::new(
-                point(px(marker.x - 1.0), px(marker.y - 1.0)),
+                point(px(clamp_x(mx - 1.0)), px(clamp_y(my - 1.0))),
                 size(px(2.0), px(2.0)),
             ),
             ACCENT_DARK,
@@ -663,13 +694,11 @@ pub fn paint_quant_foreground(
         if !marker.label.is_empty() {
             let text_str = marker.label.clone();
             let est_w = (text_str.len() as f32 * 5.8 + 8.0).clamp(24.0, 120.0);
-            let pill_x = (marker.x - est_w * 0.5).clamp(plot_left + 1.0, (plot_right - est_w - 1.0).max(plot_left + 1.0));
+            let pill_x = (mx - est_w * 0.5).clamp(plot_left + 1.0, (plot_right - est_w - 1.0).max(plot_left + 1.0));
             let pill_y = match marker.side {
-                MarkerSide::Long => (marker.y + r + 3.0).min((plot_bottom - 14.0).max(plot_top)),
-                MarkerSide::Short => (marker.y - r - 17.0).max(plot_top),
-                MarkerSide::Exit | MarkerSide::Neutral => {
-                    (marker.y - r - 16.0).max(plot_top)
-                }
+                MarkerSide::Long => (my + r + 3.0).min((plot_bottom - 14.0).max(plot_top)),
+                MarkerSide::Short => (my - r - 17.0).max(plot_top),
+                MarkerSide::Exit | MarkerSide::Neutral => (my - r - 16.0).max(plot_top),
             };
             window.paint_quad(fill(
                 Bounds::new(point(px(pill_x), px(pill_y)), size(px(est_w), px(13.0))),
@@ -707,7 +736,7 @@ pub fn paint_quant_foreground(
 mod tests {
     use super::{
         build_draw_list, clip_time_range, segment_style, timestamp_to_x, visible_payload_prices,
-        MarkerSide, QuantOverlayBounds,
+        MarkerSide, QuantOverlayBounds, MARKER_EXTENT,
     };
     use crate::theme::{ACCENT, DOWN_FG, NEUTRAL_FG, UP_FG, WARN_FG};
     use bajang_core::quant_contract::ChartPayload;
@@ -963,5 +992,109 @@ mod tests {
         let (lower_color, lower_dashed) = segment_style("lower", "Lower");
         assert_eq!(lower_color, DOWN_FG);
         assert!(lower_dashed);
+    }
+
+    #[test]
+    fn marker_bounds_are_clamped_within_plot_edges() {
+        let payload: ChartPayload = serde_json::from_value(json!({
+            "segments": [],
+            "bands": [],
+            "series": [],
+            "markers": [
+                {
+                    "ts_utc": "1970-01-01T00:01:40Z", // left edge
+                    "price": 200.0,                   // top edge (y=10)
+                    "side": "long",
+                    "label": "TopLeft"
+                },
+                {
+                    "ts_utc": "1970-01-01T00:03:20Z", // right edge
+                    "price": 100.0,                   // bottom edge (y=110)
+                    "side": "short",
+                    "label": "BottomRight"
+                }
+            ]
+        }))
+        .expect("deserialize edge marker payload");
+
+        let b = bounds();
+        let ts = [100, 150, 200];
+        let dl = build_draw_list(Some(&payload), true, &ts, b, linear_price_to_y);
+        assert_eq!(dl.markers.len(), 2);
+        for m in &dl.markers {
+            assert!(m.x - MARKER_EXTENT >= b.plot_left);
+            assert!(m.x + MARKER_EXTENT <= b.plot_right());
+            assert!(m.y - MARKER_EXTENT >= b.plot_top);
+            assert!(m.y + MARKER_EXTENT <= b.plot_bottom());
+        }
+
+        // Plot smaller than 2 * MARKER_EXTENT skips markers so geometry cannot overflow.
+        let tiny = QuantOverlayBounds {
+            plot_left: 0.0,
+            plot_width: 8.0,
+            plot_top: 10.0,
+            plot_height: 8.0,
+        };
+        let dl_tiny = build_draw_list(Some(&payload), true, &ts, tiny, linear_price_to_y);
+        assert!(dl_tiny.markers.is_empty());
+    }
+
+    #[test]
+    fn degenerate_and_out_of_bounds_bands_are_clipped_or_skipped() {
+        let payload: ChartPayload = serde_json::from_value(json!({
+            "segments": [],
+            "markers": [],
+            "series": [],
+            "bands": [
+                {
+                    // Completely above plot top (y_low=220 -> y=-10, y_high=240 -> y=-30)
+                    "t0": "1970-01-01T00:01:40Z",
+                    "t1": "1970-01-01T00:03:20Z",
+                    "y_low": 220.0,
+                    "y_high": 240.0,
+                    "label": "Above",
+                    "role": "ib_formation"
+                },
+                {
+                    // Flush at plot bottom (y=110) — zero height inside plot
+                    "t0": "1970-01-01T00:01:40Z",
+                    "t1": "1970-01-01T00:03:20Z",
+                    "y_low": 100.0,
+                    "y_high": 100.0,
+                    "label": "FlushBottom",
+                    "role": "bullish_ib"
+                },
+                {
+                    // Partially below plot bottom (y_low=80 -> y=130, y_high=100.5 -> y=109.5)
+                    "t0": "1970-01-01T00:01:40Z",
+                    "t1": "1970-01-01T00:03:20Z",
+                    "y_low": 80.0,
+                    "y_high": 100.5,
+                    "label": "TinyBottom",
+                    "role": "bearish_ib"
+                },
+                {
+                    // Completely below plot bottom (y_low=50 -> y=160, y_high=80 -> y=130)
+                    "t0": "1970-01-01T00:01:40Z",
+                    "t1": "1970-01-01T00:03:20Z",
+                    "y_low": 50.0,
+                    "y_high": 80.0,
+                    "label": "Below",
+                    "role": "no_trade"
+                }
+            ]
+        }))
+        .expect("deserialize degenerate band payload");
+
+        let b = bounds();
+        let ts = [100, 150, 200];
+        let dl = build_draw_list(Some(&payload), true, &ts, b, linear_price_to_y);
+        assert_eq!(dl.bands.len(), 1);
+        let tiny = &dl.bands[0];
+        assert_eq!(tiny.label, "TinyBottom");
+        assert!(tiny.y_top >= b.plot_top);
+        assert!(tiny.y_bottom <= b.plot_bottom());
+        assert!(tiny.y_bottom > tiny.y_top);
+        assert!((tiny.y_bottom - tiny.y_top - 0.5).abs() < 1e-4);
     }
 }
