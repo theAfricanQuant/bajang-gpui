@@ -39,8 +39,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
-    build_chart_handoff, extract_report_metrics, normalize_ib_terminology, offline_card,
-    verdict_badge, RunState, SidecarLoadState, StrategiesHomeState,
+    build_chart_handoff, extract_report_metrics, format_k_pill, format_stop_r_pill,
+    normalize_ib_terminology, offline_card, verdict_badge, IbMode, RunState, SidecarLoadState,
+    StrategiesHomeState, ATR_WINDOWS, IB_BARS_OPTIONS, OFFSET_K_VALUES, STOP_R_OPTIONS,
 };
 use theme::*;
 
@@ -2239,7 +2240,287 @@ impl BajangApp {
             ),
         };
 
-        div()
+        let mut param_cards = Vec::new();
+        if self.strategies_home.has_breakout_selected() {
+            let cur_atr = self.strategies_home.breakout_params.atr_window;
+            let cur_k = self.strategies_home.breakout_params.k;
+            let atr_pills = ATR_WINDOWS.iter().copied().fold(
+                div().flex().flex_row().flex_wrap().items_center().gap_1(),
+                |row, window| {
+                    let selected = cur_atr == window;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.set_atr_window(window);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("param-atr-{window}"))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(window.to_string())
+                            .on_click(listener),
+                    )
+                },
+            );
+            let k_pills = OFFSET_K_VALUES.iter().copied().fold(
+                div().flex().flex_row().flex_wrap().items_center().gap_1(),
+                |row, k| {
+                    let selected = (cur_k - k).abs() < f64::EPSILON;
+                    let label = format_k_pill(k);
+                    let id = format!("param-k-{}", label.replace('.', "_"));
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.set_offset_k(k);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(id)
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(label)
+                            .on_click(listener),
+                    )
+                },
+            );
+            param_cards.push(
+                div()
+                    .id("params-panel-breakout")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded_lg()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .child("Volatility Breakout · Base Price + Offset"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(MUTED)
+                                            .whitespace_nowrap()
+                                            .child("ATR Window"),
+                                    )
+                                    .child(atr_pills),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(MUTED)
+                                            .whitespace_nowrap()
+                                            .child("Offset (k)"),
+                                    )
+                                    .child(k_pills),
+                            ),
+                    ),
+            );
+        }
+
+        if self.strategies_home.has_ib_selected() {
+            let cur_mode = self.strategies_home.ib_params.ib_mode;
+            let cur_bars = self.strategies_home.ib_params.ib_bars;
+            let cur_stop = self.strategies_home.ib_params.stop_r;
+            let mode_pills = IbMode::ALL.iter().copied().fold(
+                div().flex().flex_row().flex_wrap().items_center().gap_1(),
+                |row, mode| {
+                    let selected = cur_mode == mode;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.set_ib_mode(mode);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("param-ib-mode-{}", mode.as_str()))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(mode.label())
+                            .on_click(listener),
+                    )
+                },
+            );
+            let bars_pills = IB_BARS_OPTIONS.iter().copied().fold(
+                div().flex().flex_row().flex_wrap().items_center().gap_1(),
+                |row, bars| {
+                    let selected = cur_bars == bars;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.set_ib_bars(bars);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("param-ib-bars-{bars}"))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(bars.to_string())
+                            .on_click(listener),
+                    )
+                },
+            );
+            let stop_pills = STOP_R_OPTIONS.iter().copied().fold(
+                div().flex().flex_row().flex_wrap().items_center().gap_1(),
+                |row, stop_r| {
+                    let selected = (cur_stop - stop_r).abs() < f64::EPSILON;
+                    let label = format_stop_r_pill(stop_r);
+                    let id = format!("param-ib-stop-{}", label.replace('.', "_"));
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.set_stop_r(stop_r);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(id)
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(label)
+                            .on_click(listener),
+                    )
+                },
+            );
+            param_cards.push(
+                div()
+                    .id("params-panel-ib")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_2p5()
+                    .rounded_lg()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .child("Initial Balance · Bullish IB / Bearish IB"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(MUTED)
+                                            .whitespace_nowrap()
+                                            .child("IB Mode"),
+                                    )
+                                    .child(mode_pills),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(MUTED)
+                                            .whitespace_nowrap()
+                                            .child("IB Bars"),
+                                    )
+                                    .child(bars_pills),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(MUTED)
+                                            .whitespace_nowrap()
+                                            .child("Stop (×R)"),
+                                    )
+                                    .child(stop_pills),
+                            ),
+                    ),
+            );
+        }
+
+        let mut section = div()
             .flex()
             .flex_col()
             .gap_3()
@@ -2247,7 +2528,19 @@ impl BajangApp {
             .border_b_1()
             .border_color(BORDER)
             .child(heading)
-            .child(strategies_block)
+            .child(strategies_block);
+
+        if !param_cards.is_empty() {
+            section = section.child(
+                param_cards
+                    .into_iter()
+                    .fold(div().flex().flex_row().flex_wrap().gap_2(), |row, card| {
+                        row.child(card)
+                    }),
+            );
+        }
+
+        section
             .child(
                 div()
                     .flex()
