@@ -10,13 +10,15 @@ use bajang_core::quant_contract::{
     ChartPayload, CostParams, EngineRequest, EngineResponse, StrategyDescriptor, StrategyRunResult,
 };
 use bajang_core::quant_sidecar::BIN_ENV_VAR;
-use gpui::{div, prelude::*, px, Div, FontWeight, Rgba};
+use gpui::{
+    canvas, div, fill, point, prelude::*, px, size, Bounds, Div, FontWeight, PathBuilder, Rgba,
+};
 use serde_json::Value;
 
 use crate::nav_rail::AppView;
 use crate::theme::{
-    ACCENT, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, NEUTRAL_FG, TEXT, UP_BG, UP_FG,
-    WARN_BG, WARN_FG,
+    ACCENT, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, NEUTRAL_FG, ROW_ALT, TEXT, UP_BG,
+    UP_FG, WARN_BG, WARN_FG,
 };
 
 /// Status message shown on Home when no `bajang-quant` binary is available.
@@ -58,6 +60,15 @@ pub enum RunState {
 pub const ATR_WINDOWS: &[u32] = &[5, 10, 14, 20, 40];
 /// Available Offset (k) presets for Volatility Breakout.
 pub const OFFSET_K_VALUES: &[f64] = &[0.25, 0.5, 0.75, 1.0];
+/// Trading weekday pills for `Volatility Breakout` matching `bajang-quant`'s
+/// `weekday.num_days_from_monday()` numbering (`0=Mon .. 4=Fri`, `5=Sat`, `6=Sun`).
+pub const WEEKDAYS: &[(u8, &str)] = &[
+    (0, "Mon"),
+    (1, "Tue"),
+    (2, "Wed"),
+    (3, "Thu"),
+    (4, "Fri"),
+];
 /// Available IB duration presets (in bars) for Initial Balance.
 pub const IB_BARS_OPTIONS: &[u32] = &[6, 12, 18];
 /// Available stop presets (multiples of IB range R) for Initial Balance.
@@ -96,6 +107,9 @@ impl IbMode {
 pub struct BreakoutParams {
     pub atr_window: u32,
     pub k: f64,
+    /// Enabled trading weekdays indexed by `weekday.num_days_from_monday()`
+    /// (`0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri`). All 5 enabled by default.
+    pub enabled_dows: [bool; 5],
 }
 
 impl Default for BreakoutParams {
@@ -103,16 +117,45 @@ impl Default for BreakoutParams {
         Self {
             atr_window: 5,
             k: 0.25,
+            enabled_dows: [true; 5],
         }
     }
 }
 
 impl BreakoutParams {
+    /// Returns unchecked weekday indices in `bajang-quant` numbering (`0=Mon .. 4=Fri`).
+    pub fn exclude_dows(&self) -> Vec<u8> {
+        self.enabled_dows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, enabled)| (!enabled).then_some(idx as u8))
+            .collect()
+    }
+
+    /// Returns `true` when weekday `dow` (`0=Mon .. 4=Fri`) is enabled.
+    pub fn is_dow_enabled(&self, dow: u8) -> bool {
+        self.enabled_dows
+            .get(dow as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Toggle weekday `dow` (`0=Mon .. 4=Fri`). Out-of-range values are ignored.
+    pub fn toggle_dow(&mut self, dow: u8) {
+        if let Some(slot) = self.enabled_dows.get_mut(dow as usize) {
+            *slot = !*slot;
+        }
+    }
+
     pub fn to_json(&self) -> Value {
-        serde_json::json!({
-            "atr_window": self.atr_window,
-            "k": self.k,
-        })
+        let mut obj = serde_json::Map::new();
+        obj.insert("atr_window".to_string(), serde_json::json!(self.atr_window));
+        obj.insert("k".to_string(), serde_json::json!(self.k));
+        let excluded = self.exclude_dows();
+        if !excluded.is_empty() {
+            obj.insert("exclude_dows".to_string(), serde_json::json!(excluded));
+        }
+        Value::Object(obj)
     }
 }
 
@@ -282,6 +325,11 @@ impl StrategiesHomeState {
         self.breakout_params.k = k;
     }
 
+    /// Toggle a trading weekday (`0=Mon .. 4=Fri`) for Volatility Breakout.
+    pub fn toggle_breakout_dow(&mut self, dow: u8) {
+        self.breakout_params.toggle_dow(dow);
+    }
+
     /// Set `IB Mode` for Initial Balance.
     pub fn set_ib_mode(&mut self, mode: IbMode) {
         self.ib_params.ib_mode = mode;
@@ -394,13 +442,256 @@ impl VerdictKind {
 }
 
 /// Pre-formatted summary metrics displayed on a compact Report Card.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReportMetrics {
     pub pnl: String,
+    pub pnl_value: Option<f64>,
     pub win_rate: String,
     pub np_dd: String,
     pub trades: String,
     pub max_dd: String,
+}
+
+/// Optional robustness metrics extracted from `StrategyRunResult::robustness`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RobustnessStats {
+    pub k_ratio: Option<String>,
+    pub sqn: Option<String>,
+    pub dsr: Option<String>,
+}
+
+impl RobustnessStats {
+    pub fn is_empty(&self) -> bool {
+        self.k_ratio.is_none() && self.sqn.is_none() && self.dsr.is_none()
+    }
+}
+
+/// Extract displayable K-Ratio, SQN, and DSR from a `robustness` JSON payload.
+pub fn extract_robustness_stats(robustness: &Value) -> RobustnessStats {
+    let core = robustness.get("core_metrics").unwrap_or(robustness);
+    let fmt = |keys: &[&str]| {
+        find_f64(core, keys)
+            .or_else(|| find_f64(robustness, keys))
+            .filter(|v| v.is_finite())
+            .map(|v| format!("{v:.2}"))
+    };
+    RobustnessStats {
+        k_ratio: fmt(&["k_ratio"]),
+        sqn: fmt(&["sqn"]),
+        dsr: fmt(&["deflated_sharpe_ratio", "dsr"]),
+    }
+}
+
+/// Normalized equity curve in `[0.0, 1.0]` coordinates (`y = 0.0` min, `y = 1.0` max).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NormalizedEquityCurve {
+    pub points: Vec<(f32, f32)>,
+    pub baseline_y: f32,
+    pub is_positive: bool,
+    pub min: f64,
+    pub max: f64,
+    pub start: f64,
+    pub end: f64,
+}
+
+/// Extract finite equity values from `StrategyRunResult::equity`.
+///
+/// Supports `bajang-quant`'s `[{ "net_equity": ... }]` objects, `[ts, val]` pairs,
+/// and plain numeric arrays.
+pub fn extract_equity_values(equity: &Value) -> Vec<f64> {
+    let Some(arr) = equity.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            if let Some(n) = item.as_f64() {
+                return n.is_finite().then_some(n);
+            }
+            if let Some(pair) = item.as_array() {
+                return pair
+                    .get(1)
+                    .or_else(|| pair.first())
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite());
+            }
+            if let Some(obj) = item.as_object() {
+                for key in ["net_equity", "equity", "gross_equity", "value", "y"] {
+                    if let Some(v) = obj.get(key).and_then(Value::as_f64) {
+                        if v.is_finite() {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .collect()
+}
+
+/// Normalize raw equity values into clamped `[0.0, 1.0]` plotting coordinates.
+///
+/// Returns `None` when there are no finite points. Never produces `NaN` or
+/// divides by zero on single-point or flat curves.
+pub fn normalize_equity_points(values: &[f64]) -> Option<NormalizedEquityCurve> {
+    let finite: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return None;
+    }
+    let start = finite[0];
+    let end = *finite.last().unwrap_or(&start);
+    let min = finite.iter().copied().fold(f64::INFINITY, f64::min);
+    let max = finite.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let span = max - min;
+    let is_positive = (end - start) >= 0.0;
+
+    if finite.len() == 1 {
+        return Some(NormalizedEquityCurve {
+            points: vec![(0.5, 0.5)],
+            baseline_y: 0.5,
+            is_positive: true,
+            min,
+            max,
+            start,
+            end,
+        });
+    }
+
+    if span <= f64::EPSILON {
+        let denom = (finite.len() - 1) as f32;
+        let points = (0..finite.len())
+            .map(|i| ((i as f32 / denom).clamp(0.0, 1.0), 0.5))
+            .collect();
+        return Some(NormalizedEquityCurve {
+            points,
+            baseline_y: 0.5,
+            is_positive,
+            min,
+            max,
+            start,
+            end,
+        });
+    }
+
+    let denom = (finite.len() - 1) as f32;
+    let points = finite
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let x = (i as f32 / denom).clamp(0.0, 1.0);
+            let y = (((*v - min) / span) as f32).clamp(0.0, 1.0);
+            (x, y)
+        })
+        .collect();
+    let baseline_y = (((start - min) / span) as f32).clamp(0.0, 1.0);
+
+    Some(NormalizedEquityCurve {
+        points,
+        baseline_y,
+        is_positive,
+        min,
+        max,
+        start,
+        end,
+    })
+}
+
+/// Compact inline equity curve sparkline for Home Report Cards.
+pub fn equity_sparkline(equity: &Value, pnl_override: Option<f64>) -> Div {
+    let values = extract_equity_values(equity);
+    let normalized = normalize_equity_points(&values);
+
+    let Some(curve) = normalized else {
+        return div()
+            .w_full()
+            .h(px(64.))
+            .rounded_md()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .text_color(MUTED)
+            .child("No equity curve");
+    };
+
+    let is_positive = pnl_override
+        .filter(|v| v.is_finite())
+        .map(|v| v >= 0.0)
+        .unwrap_or(curve.is_positive);
+    let line_color = if is_positive { UP_FG } else { DOWN_FG };
+
+    div()
+        .w_full()
+        .h(px(64.))
+        .rounded_md()
+        .bg(ROW_ALT)
+        .border_1()
+        .border_color(BORDER)
+        .overflow_hidden()
+        .child(
+            canvas(
+                move |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let pad_x = 6.0_f32;
+                    let pad_y = 6.0_f32;
+                    let left = f32::from(bounds.origin.x) + pad_x;
+                    let top = f32::from(bounds.origin.y) + pad_y;
+                    let w = (f32::from(bounds.size.width) - pad_x * 2.0).max(1.0);
+                    let h = (f32::from(bounds.size.height) - pad_y * 2.0).max(1.0);
+
+                    // Subtle dashed start-equity reference line.
+                    let base_y = top + (1.0 - curve.baseline_y.clamp(0.0, 1.0)) * h;
+                    let dash_color = Rgba {
+                        r: MUTED.r,
+                        g: MUTED.g,
+                        b: MUTED.b,
+                        a: 0.45,
+                    };
+                    let mut x = left;
+                    let right = left + w;
+                    let dash = 4.0_f32;
+                    let gap = 3.0_f32;
+                    while x < right {
+                        let seg_w = (right - x).min(dash);
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(x), px(base_y)), size(px(seg_w), px(1.0))),
+                            dash_color,
+                        ));
+                        x += dash + gap;
+                    }
+
+                    if curve.points.len() == 1 {
+                        let (nx, ny) = curve.points[0];
+                        let cx = left + nx.clamp(0.0, 1.0) * w;
+                        let cy = top + (1.0 - ny.clamp(0.0, 1.0)) * h;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(cx - 2.5), px(cy - 2.5)), size(px(5.0), px(5.0))),
+                            line_color,
+                        ));
+                        return;
+                    }
+
+                    let mut builder = PathBuilder::stroke(px(1.5));
+                    let mut iter = curve.points.iter().copied();
+                    if let Some((nx0, ny0)) = iter.next() {
+                        let x0 = left + nx0.clamp(0.0, 1.0) * w;
+                        let y0 = top + (1.0 - ny0.clamp(0.0, 1.0)) * h;
+                        builder.move_to(point(px(x0), px(y0)));
+                        for (nx, ny) in iter {
+                            let px_x = left + nx.clamp(0.0, 1.0) * w;
+                            let px_y = top + (1.0 - ny.clamp(0.0, 1.0)) * h;
+                            builder.line_to(point(px(px_x), px(px_y)));
+                        }
+                        if let Ok(path) = builder.build() {
+                            window.paint_path(path, line_color);
+                        }
+                    }
+                },
+            )
+            .size_full(),
+        )
 }
 
 fn find_f64(value: &Value, keys: &[&str]) -> Option<f64> {
@@ -445,35 +736,50 @@ fn format_win_rate(v: f64) -> String {
 
 /// Extract display metrics from a [`StrategyRunResult::summary`] JSON object.
 pub fn extract_report_metrics(summary: &Value) -> ReportMetrics {
-    let pnl = find_f64(summary, &["net_pnl", "pnl", "total_pnl"])
+    let pnl_value = find_f64(summary, &["total_net_pnl", "net_pnl", "pnl", "total_pnl"])
+        .filter(|v| v.is_finite());
+    let pnl = pnl_value
         .map(format_signed_money)
         .unwrap_or_else(|| "—".to_string());
     let win_rate = find_f64(summary, &["win_rate", "win_rate_pct", "winrate"])
+        .filter(|v| v.is_finite())
         .map(format_win_rate)
         .unwrap_or_else(|| "—".to_string());
     let np_dd = find_f64(
         summary,
         &[
+            "np_dd_ratio_net",
             "np_dd",
             "net_profit_to_max_dd",
             "recovery_factor",
             "return_over_dd",
         ],
     )
+    .filter(|v| v.is_finite())
     .map(|v| format!("{v:.2}"))
     .unwrap_or_else(|| "—".to_string());
     let trades = find_u64(
         summary,
-        &["trades", "trade_count", "num_trades", "total_trades"],
+        &["trade_count", "trades", "num_trades", "total_trades"],
     )
     .map(|n| n.to_string())
     .unwrap_or_else(|| "—".to_string());
-    let max_dd = find_f64(summary, &["max_dd", "max_drawdown", "max_drawdown_pct"])
-        .map(|v| format!("{v:.2}"))
-        .unwrap_or_else(|| "—".to_string());
+    let max_dd = find_f64(
+        summary,
+        &[
+            "max_drawdown_net",
+            "max_dd",
+            "max_drawdown",
+            "max_drawdown_pct",
+        ],
+    )
+    .filter(|v| v.is_finite())
+    .map(|v| format!("{v:.2}"))
+    .unwrap_or_else(|| "—".to_string());
 
     ReportMetrics {
         pnl,
+        pnl_value,
         win_rate,
         np_dd,
         trades,
@@ -896,5 +1202,151 @@ mod tests {
         assert_eq!(format_stop_r_pill(0.0), "0");
         assert_eq!(format_stop_r_pill(0.25), "0.25");
         assert_eq!(format_stop_r_pill(0.5), "0.5");
+    }
+
+    #[test]
+    fn default_all_weekdays_enabled_omits_exclude_dows() {
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        state.toggle_strategy("breakout");
+        assert_eq!(state.breakout_params.enabled_dows, [true; 5]);
+        assert!(state.breakout_params.exclude_dows().is_empty());
+
+        let req = state.build_request().expect("request");
+        let params = req.params.get("breakout").expect("breakout params");
+        assert!(params.get("exclude_dows").is_none());
+    }
+
+    #[test]
+    fn toggling_thu_off_emits_bajang_quant_exclude_dows_index() {
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        state.toggle_strategy("breakout");
+        // bajang-quant numbering: 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri
+        state.toggle_breakout_dow(3);
+        assert!(!state.breakout_params.is_dow_enabled(3));
+        assert!(state.breakout_params.is_dow_enabled(0));
+        assert_eq!(state.breakout_params.exclude_dows(), vec![3]);
+
+        let req = state.build_request().expect("request");
+        assert_eq!(
+            req.params.get("breakout"),
+            Some(&json!({ "atr_window": 5, "k": 0.25, "exclude_dows": [3] }))
+        );
+
+        // Preserved across strategy toggles.
+        state.toggle_strategy("breakout");
+        state.toggle_strategy("ib");
+        assert!(!state.build_request().expect("ib req").params.contains_key("breakout"));
+        state.toggle_strategy("breakout");
+        let restored = state.build_request().expect("restored req");
+        assert_eq!(
+            restored
+                .params
+                .get("breakout")
+                .and_then(|v| v.get("exclude_dows")),
+            Some(&json!([3]))
+        );
+
+        // Re-enabling Thu removes exclude_dows again.
+        state.toggle_breakout_dow(3);
+        let clean = state.build_request().expect("clean req");
+        assert!(clean
+            .params
+            .get("breakout")
+            .and_then(|v| v.get("exclude_dows"))
+            .is_none());
+    }
+
+    #[test]
+    fn equity_curve_normalization_handles_edge_cases_safely() {
+        // Empty
+        assert!(normalize_equity_points(&[]).is_none());
+
+        // Single point -> finite, clamped, no div-by-zero
+        let single = normalize_equity_points(&[100_000.0]).expect("single curve");
+        assert_eq!(single.points.len(), 1);
+        assert_eq!(single.points[0], (0.5, 0.5));
+        assert_eq!(single.baseline_y, 0.5);
+        assert!(single.is_positive);
+
+        // Flat curve -> all y == 0.5, x spans [0.0, 1.0]
+        let flat = normalize_equity_points(&[100_000.0, 100_000.0, 100_000.0]).expect("flat");
+        assert_eq!(flat.points.len(), 3);
+        assert!((flat.points[0].0 - 0.0).abs() < 1e-6);
+        assert!((flat.points[1].0 - 0.5).abs() < 1e-6);
+        assert!((flat.points[2].0 - 1.0).abs() < 1e-6);
+        assert!(flat.points.iter().all(|(_, y)| (*y - 0.5).abs() < 1e-6));
+        assert!(flat.baseline_y.is_finite());
+
+        // Rising curve
+        let rising = normalize_equity_points(&[100.0, 120.0, 150.0]).expect("rising");
+        assert!(rising.is_positive);
+        assert!((rising.points[0].1 - 0.0).abs() < 1e-6);
+        assert!((rising.points[1].1 - 0.4).abs() < 1e-6);
+        assert!((rising.points[2].1 - 1.0).abs() < 1e-6);
+        assert!((rising.baseline_y - 0.0).abs() < 1e-6);
+
+        // Falling curve + non-finite filtering
+        let falling = normalize_equity_points(&[200.0, f64::NAN, 150.0, f64::INFINITY, 100.0])
+            .expect("falling");
+        assert!(!falling.is_positive);
+        assert_eq!(falling.points.len(), 3);
+        assert!((falling.points[0].1 - 1.0).abs() < 1e-6);
+        assert!((falling.points[1].1 - 0.5).abs() < 1e-6);
+        assert!((falling.points[2].1 - 0.0).abs() < 1e-6);
+        assert!((falling.baseline_y - 1.0).abs() < 1e-6);
+        assert!(falling
+            .points
+            .iter()
+            .all(|(x, y)| x.is_finite() && y.is_finite() && (0.0..=1.0).contains(x) && (0.0..=1.0).contains(y)));
+    }
+
+    #[test]
+    fn extract_equity_values_supports_quant_objects_and_pairs() {
+        let obj_eq = json!([
+            { "idx": 0, "net_equity": 100000.0 },
+            { "idx": 1, "net_equity": 100450.5 },
+            { "idx": 2, "net_equity": 100200.0 }
+        ]);
+        assert_eq!(
+            extract_equity_values(&obj_eq),
+            vec![100_000.0, 100_450.5, 100_200.0]
+        );
+
+        let pair_eq = json!([[1741617000, 100000.0], [1741622400, 101250.5]]);
+        assert_eq!(extract_equity_values(&pair_eq), vec![100_000.0, 101_250.5]);
+
+        let num_eq = json!([10.0, 12.5, 11.0]);
+        assert_eq!(extract_equity_values(&num_eq), vec![10.0, 12.5, 11.0]);
+    }
+
+    #[test]
+    fn extract_robustness_and_backtest_summary_fields() {
+        let metrics = extract_report_metrics(&json!({
+            "total_net_pnl": 1825.25,
+            "win_rate": 0.58,
+            "np_dd_ratio_net": 3.12,
+            "trade_count": 24,
+            "max_drawdown_net": 585.0
+        }));
+        assert_eq!(metrics.pnl, "+$1825.25");
+        assert_eq!(metrics.pnl_value, Some(1825.25));
+        assert_eq!(metrics.win_rate, "58.0%");
+        assert_eq!(metrics.np_dd, "3.12");
+        assert_eq!(metrics.trades, "24");
+        assert_eq!(metrics.max_dd, "585.00");
+
+        let rob = extract_robustness_stats(&json!({
+            "core_metrics": {
+                "k_ratio": 1.42,
+                "sqn": 2.15,
+                "deflated_sharpe_ratio": 0.89
+            }
+        }));
+        assert!(!rob.is_empty());
+        assert_eq!(rob.k_ratio.as_deref(), Some("1.42"));
+        assert_eq!(rob.sqn.as_deref(), Some("2.15"));
+        assert_eq!(rob.dsr.as_deref(), Some("0.89"));
+
+        assert!(extract_robustness_stats(&json!({})).is_empty());
     }
 }

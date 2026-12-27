@@ -39,9 +39,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
-    build_chart_handoff, extract_report_metrics, format_k_pill, format_stop_r_pill,
-    normalize_ib_terminology, offline_card, verdict_badge, IbMode, RunState, SidecarLoadState,
-    StrategiesHomeState, ATR_WINDOWS, IB_BARS_OPTIONS, OFFSET_K_VALUES, STOP_R_OPTIONS,
+    build_chart_handoff, equity_sparkline, extract_report_metrics, extract_robustness_stats,
+    format_k_pill, format_stop_r_pill, normalize_ib_terminology, offline_card, verdict_badge,
+    IbMode, RunState, SidecarLoadState, StrategiesHomeState, ATR_WINDOWS, IB_BARS_OPTIONS,
+    OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
 };
 use theme::*;
 
@@ -2142,12 +2143,18 @@ impl BajangApp {
                 div().flex().flex_row().flex_wrap().gap_2(),
                 |grid, (idx, result)| {
                     let metrics = extract_report_metrics(&result.summary);
+                    let robustness = extract_robustness_stats(&result.robustness);
+                    let pnl_color = match metrics.pnl_value {
+                        Some(v) if v >= 0.0 => UP_FG,
+                        Some(_) => DOWN_FG,
+                        None => TEXT,
+                    };
                     let result_for_click = result.clone();
                     let view_listener =
                         cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                             this.apply_chart_handoff(result_for_click.clone(), cx);
                         });
-                    let metric_cell = |label: &'static str, value: String| {
+                    let metric_cell = |label: &'static str, value: String, color: Rgba| {
                         div()
                             .flex()
                             .flex_col()
@@ -2158,83 +2165,104 @@ impl BajangApp {
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(TEXT)
+                                    .text_color(color)
                                     .child(value),
                             )
                     };
-                    grid.child(
-                        div()
-                            .id(format!("report-card-{idx}"))
-                            .w(px(360.))
+                    let mut card = div()
+                        .id(format!("report-card-{idx}"))
+                        .w(px(360.))
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(CARD)
+                        .border_1()
+                        .border_color(BORDER)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(TEXT)
+                                                .child(result.ticker.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(MUTED)
+                                                .child(result.strategy_id.clone()),
+                                        ),
+                                )
+                                .child(verdict_badge(&result.verdict)),
+                        )
+                        .child(equity_sparkline(&result.equity, metrics.pnl_value))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_3()
+                                .child(metric_cell("Net PnL", metrics.pnl, pnl_color))
+                                .child(metric_cell("Win Rate", metrics.win_rate, TEXT))
+                                .child(metric_cell("NP/DD", metrics.np_dd, TEXT))
+                                .child(metric_cell("Max DD", metrics.max_dd, TEXT))
+                                .child(metric_cell("Trades", metrics.trades, TEXT)),
+                        );
+                    if !robustness.is_empty() {
+                        let mut rob_row = div()
                             .flex()
-                            .flex_col()
-                            .gap_2p5()
-                            .p_3()
-                            .rounded_lg()
-                            .bg(CARD)
-                            .border_1()
-                            .border_color(BORDER)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(TEXT)
-                                                    .child(result.ticker.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(MUTED)
-                                                    .child(result.strategy_id.clone()),
-                                            ),
-                                    )
-                                    .child(verdict_badge(&result.verdict)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_3()
-                                    .child(metric_cell("PnL", metrics.pnl))
-                                    .child(metric_cell("Win Rate", metrics.win_rate))
-                                    .child(metric_cell("NP/DD", metrics.np_dd))
-                                    .child(metric_cell("Trades", metrics.trades))
-                                    .child(metric_cell("Max DD", metrics.max_dd)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .justify_end()
-                                    .child(
-                                        div()
-                                            .id(format!("report-view-chart-{idx}"))
-                                            .px_2p5()
-                                            .py_1()
-                                            .rounded_md()
-                                            .cursor_pointer()
-                                            .bg(ACCENT)
-                                            .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(ACCENT_DARK)
-                                            .child("View on Chart")
-                                            .on_click(view_listener),
-                                    ),
-                            ),
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_3()
+                            .pt_1()
+                            .border_t_1()
+                            .border_color(BORDER);
+                        if let Some(k_ratio) = robustness.k_ratio {
+                            rob_row = rob_row.child(metric_cell("K-Ratio", k_ratio, MUTED));
+                        }
+                        if let Some(sqn) = robustness.sqn {
+                            rob_row = rob_row.child(metric_cell("SQN", sqn, MUTED));
+                        }
+                        if let Some(dsr) = robustness.dsr {
+                            rob_row = rob_row.child(metric_cell("DSR", dsr, MUTED));
+                        }
+                        card = card.child(rob_row);
+                    }
+                    grid.child(
+                        card.child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .id(format!("report-view-chart-{idx}"))
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(ACCENT)
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(ACCENT_DARK)
+                                        .child("View on Chart")
+                                        .on_click(view_listener),
+                                ),
+                        ),
                     )
                 },
             ),
@@ -2284,6 +2312,33 @@ impl BajangApp {
                     row.child(
                         div()
                             .id(id)
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(label)
+                            .on_click(listener),
+                    )
+                },
+            );
+            let dow_pills = WEEKDAYS.iter().copied().fold(
+                div().flex().flex_row().flex_wrap().items_center().gap_1(),
+                |row, (dow, label)| {
+                    let selected = self.strategies_home.breakout_params.is_dow_enabled(dow);
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.toggle_breakout_dow(dow);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("param-dow-{dow}"))
                             .px_2()
                             .py_0p5()
                             .rounded_md()
@@ -2354,6 +2409,21 @@ impl BajangApp {
                                             .child("Offset (k)"),
                                     )
                                     .child(k_pills),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(MUTED)
+                                            .whitespace_nowrap()
+                                            .child("Days"),
+                                    )
+                                    .child(dow_pills),
                             ),
                     ),
             );
