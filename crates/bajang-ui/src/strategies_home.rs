@@ -1153,6 +1153,77 @@ pub fn offline_card() -> Div {
         .child(div().text_xs().text_color(MUTED).child(offline_hint()))
 }
 
+/// Convert a raw sidecar strategy category ID into a clean human-readable label.
+///
+/// Drops duplicate raw IDs from strategy card footers so cards show labels like
+/// `Breakout` or `Opening Range` instead of `breakout · breakout`.
+pub fn format_strategy_category_label(category: &str) -> String {
+    let trimmed = category.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "breakout" => "Breakout".to_string(),
+        "opening_range" => "Opening Range".to_string(),
+        "volatility_breakout" => "Volatility Breakout".to_string(),
+        "mean_reversion" => "Mean Reversion".to_string(),
+        "" => "Strategy".to_string(),
+        _ => trimmed
+            .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let mut chars = part.chars();
+                match chars.next() {
+                    Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    }
+}
+
+/// First-run onboarding steps displayed below the ticker/Run Report row
+/// before any report has been executed.
+pub const EMPTY_STATE_STEPS: &[(&str, &str)] = &[
+    ("1. Pick a strategy", "Volatility Breakout or Initial Balance"),
+    (
+        "2. Tune & select markets",
+        "Start Unfiltered Strategy before adding filters",
+    ),
+    (
+        "3. Run Report & inspect",
+        "Compare equity curves & robustness checks, then click View on Chart",
+    ),
+];
+
+/// Clean 3-step empty state rendered below the ticker/Run Report row when `RunState::Idle`.
+pub fn empty_report_state() -> Div {
+    EMPTY_STATE_STEPS.iter().fold(
+        div().flex().flex_row().flex_wrap().gap_2(),
+        |row, (title, detail)| {
+            row.child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .child(*title),
+                    )
+                    .child(div().text_xs().text_color(MUTED).child(*detail)),
+            )
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1771,5 +1842,36 @@ mod tests {
         assert_eq!(rob.dsr.as_deref(), Some("0.89"));
 
         assert!(extract_robustness_stats(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn strategy_category_labels_are_human_readable() {
+        assert_eq!(format_strategy_category_label("breakout"), "Breakout");
+        assert_eq!(
+            format_strategy_category_label("opening_range"),
+            "Opening Range"
+        );
+        assert_eq!(
+            format_strategy_category_label("volatility_breakout"),
+            "Volatility Breakout"
+        );
+        assert_eq!(
+            format_strategy_category_label("mean_reversion"),
+            "Mean Reversion"
+        );
+        assert_eq!(format_strategy_category_label("trend_follow"), "Trend Follow");
+        assert_eq!(format_strategy_category_label(""), "Strategy");
+    }
+
+    #[test]
+    fn empty_state_steps_cover_first_run_workflow() {
+        assert_eq!(EMPTY_STATE_STEPS.len(), 3);
+        assert_eq!(EMPTY_STATE_STEPS[0].0, "1. Pick a strategy");
+        assert!(EMPTY_STATE_STEPS[0].1.contains("Volatility Breakout"));
+        assert!(EMPTY_STATE_STEPS[0].1.contains("Initial Balance"));
+        assert_eq!(EMPTY_STATE_STEPS[1].0, "2. Tune & select markets");
+        assert!(EMPTY_STATE_STEPS[1].1.contains("Unfiltered Strategy"));
+        assert_eq!(EMPTY_STATE_STEPS[2].0, "3. Run Report & inspect");
+        assert!(EMPTY_STATE_STEPS[2].1.contains("View on Chart"));
     }
 }

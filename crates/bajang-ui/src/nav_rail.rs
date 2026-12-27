@@ -3,8 +3,8 @@ use bajang_data::fortress::{FortressAsset, FORTRESS_ASSETS};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AppView {
-    Home,
     #[default]
+    Home,
     Chart,
     Stats,
 }
@@ -21,8 +21,8 @@ pub fn safe_asset(index: usize) -> Option<FortressAsset> {
 mod tests {
     use super::*;
     #[test]
-    fn default_view_is_chart() {
-        assert_eq!(AppView::default(), AppView::Chart);
+    fn default_view_is_home() {
+        assert_eq!(AppView::default(), AppView::Home);
     }
     #[test]
     fn count_matches_fortress_assets() {
