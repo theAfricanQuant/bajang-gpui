@@ -4,6 +4,7 @@
 //! Uses `bajang_core::quant_sidecar::QuantSidecar` when installed; stays
 //! cleanly offline with zero private dependencies when `bajang-quant` is absent.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bajang_core::quant_contract::{
@@ -11,7 +12,8 @@ use bajang_core::quant_contract::{
 };
 use bajang_core::quant_sidecar::BIN_ENV_VAR;
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, size, Bounds, Div, FontWeight, PathBuilder, Rgba,
+    canvas, div, fill, point, prelude::*, px, relative, size, Bounds, Div, FontWeight,
+    PathBuilder, Rgba,
 };
 use serde_json::Value;
 
@@ -400,6 +402,85 @@ pub fn format_stop_r_pill(stop_r: f64) -> String {
     }
 }
 
+/// Execution mode toggle for Home report runs (`Single` vs `Grid Sweep`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunMode {
+    #[default]
+    Single,
+    GridSweep,
+}
+
+impl RunMode {
+    pub const ALL: &'static [Self] = &[Self::Single, Self::GridSweep];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Single => "Single",
+            Self::GridSweep => "Grid Sweep",
+        }
+    }
+}
+
+/// Sort options for Home Report Cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReportSort {
+    #[default]
+    NpDd,
+    NetPnl,
+    WinRate,
+    KRatio,
+    Sqn,
+    MaxDd,
+    Trades,
+}
+
+impl ReportSort {
+    pub const ALL: &'static [Self] = &[
+        Self::NpDd,
+        Self::NetPnl,
+        Self::WinRate,
+        Self::KRatio,
+        Self::Sqn,
+        Self::MaxDd,
+        Self::Trades,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NpDd => "NP/DD",
+            Self::NetPnl => "Net PnL",
+            Self::WinRate => "Win Rate",
+            Self::KRatio => "K-Ratio",
+            Self::Sqn => "SQN",
+            Self::MaxDd => "Max DD",
+            Self::Trades => "Trades",
+        }
+    }
+
+    pub fn is_ascending(self) -> bool {
+        matches!(self, Self::MaxDd)
+    }
+}
+
+/// Equity curve window toggle (`IS Only` vs `IS + OOS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EquityView {
+    IsOnly,
+    #[default]
+    IsPlusOos,
+}
+
+impl EquityView {
+    pub const ALL: &'static [Self] = &[Self::IsOnly, Self::IsPlusOos];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::IsOnly => "IS Only",
+            Self::IsPlusOos => "IS + OOS",
+        }
+    }
+}
+
 /// Pure UI-agnostic state for the Home "Strategies & Reports" view.
 #[derive(Debug, Clone)]
 pub struct StrategiesHomeState {
@@ -409,6 +490,9 @@ pub struct StrategiesHomeState {
     pub selected_tickers: BTreeSet<String>,
     pub breakout_params: BreakoutParams,
     pub ib_params: IbParams,
+    pub run_mode: RunMode,
+    pub sort_by: ReportSort,
+    pub equity_view: EquityView,
     pub run_state: RunState,
     pub last_schema_version: Option<String>,
 }
@@ -430,6 +514,9 @@ impl StrategiesHomeState {
             selected_tickers,
             breakout_params: BreakoutParams::default(),
             ib_params: IbParams::default(),
+            run_mode: RunMode::default(),
+            sort_by: ReportSort::default(),
+            equity_view: EquityView::default(),
             run_state: RunState::Idle,
             last_schema_version: None,
         }
@@ -571,21 +658,41 @@ impl StrategiesHomeState {
         self.ib_params.stop_r = stop_r;
     }
 
+    /// Set `RunMode` (`Single` vs `GridSweep`).
+    pub fn set_run_mode(&mut self, mode: RunMode) {
+        self.run_mode = mode;
+    }
+
+    /// Set `ReportSort` ordering for Home Report Cards.
+    pub fn set_sort_by(&mut self, sort: ReportSort) {
+        self.sort_by = sort;
+    }
+
+    /// Set `EquityView` (`IS Only` vs `IS + OOS`) for Home Report Card sparklines.
+    pub fn set_equity_view(&mut self, view: EquityView) {
+        self.equity_view = view;
+    }
+
     /// Build a deterministic [`EngineRequest`] from the current selection.
     pub fn build_request(&self) -> Option<EngineRequest> {
         if self.selected_strategies.is_empty() || self.selected_tickers.is_empty() {
             return None;
         }
+        let sweep = self.run_mode == RunMode::GridSweep;
         let mut params = BTreeMap::new();
         for id in &self.selected_strategies {
-            match classify_strategy_study(id) {
-                StudyMatch::Breakout => {
-                    params.insert(id.clone(), self.breakout_params.to_json());
+            let mut strategy_params = match classify_strategy_study(id) {
+                StudyMatch::Breakout => Some(self.breakout_params.to_json()),
+                StudyMatch::InitialBalance => Some(self.ib_params.to_json()),
+                StudyMatch::None => sweep.then(|| serde_json::json!({})),
+            };
+            if let Some(Value::Object(ref mut obj)) = strategy_params {
+                if sweep {
+                    obj.insert("sweep".to_string(), serde_json::json!(true));
                 }
-                StudyMatch::InitialBalance => {
-                    params.insert(id.clone(), self.ib_params.to_json());
-                }
-                StudyMatch::None => {}
+            }
+            if let Some(val) = strategy_params {
+                params.insert(id.clone(), val);
             }
         }
         Some(EngineRequest {
@@ -687,6 +794,7 @@ pub struct RobustnessStats {
 }
 
 impl RobustnessStats {
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.k_ratio.is_none() && self.sqn.is_none() && self.dsr.is_none()
     }
@@ -839,12 +947,55 @@ pub fn normalize_equity_points(values: &[f64]) -> Option<NormalizedEquityCurve> 
     })
 }
 
-/// Compact inline equity curve sparkline for Home Report Cards.
-pub fn equity_sparkline(equity: &Value, pnl_override: Option<f64>) -> Div {
-    let values = extract_equity_values(equity);
-    let normalized = normalize_equity_points(&values);
+/// Compute the IS/OOS split index clamped safely to `0..=len`.
+///
+/// Uses `explicit` when provided, otherwise falls back to `(len * 7) / 10`.
+pub fn compute_is_split_index(len: usize, explicit: Option<usize>) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    explicit.unwrap_or((len * 7) / 10).min(len)
+}
+
+/// Slice raw equity values down to the In-Sample portion `values[..split]`.
+pub fn slice_is_equity(values: &[f64], explicit: Option<usize>) -> &[f64] {
+    let split = compute_is_split_index(values.len(), explicit);
+    &values[..split]
+}
+
+/// Compute the normalized `[0.0, 1.0]` X-position of the IS/OOS demarcation line.
+///
+/// Returns `None` when fewer than 2 points exist (no split line to draw).
+/// Out-of-bounds `explicit` indices clamp safely into `[0.0, 1.0]`.
+pub fn compute_split_fraction(len: usize, explicit: Option<usize>) -> Option<f32> {
+    if len <= 1 {
+        return None;
+    }
+    let split = compute_is_split_index(len, explicit).min(len - 1);
+    let frac = split as f32 / (len - 1) as f32;
+    Some(frac.clamp(0.0, 1.0))
+}
+
+/// Compact inline equity curve sparkline for Home Report Cards with IS/OOS support.
+pub fn equity_sparkline_with_view(
+    equity: &Value,
+    pnl_override: Option<f64>,
+    equity_view: EquityView,
+    is_split_index: Option<usize>,
+) -> Div {
+    let raw_values = extract_equity_values(equity);
+    let values: &[f64] = match equity_view {
+        EquityView::IsOnly => slice_is_equity(&raw_values, is_split_index),
+        EquityView::IsPlusOos => &raw_values,
+    };
+    let normalized = normalize_equity_points(values);
 
     let Some(curve) = normalized else {
+        let msg = if equity_view == EquityView::IsOnly && !raw_values.is_empty() {
+            "No IS equity points"
+        } else {
+            "No equity curve"
+        };
         return div()
             .w_full()
             .h(px(64.))
@@ -857,16 +1008,26 @@ pub fn equity_sparkline(equity: &Value, pnl_override: Option<f64>) -> Div {
             .justify_center()
             .text_xs()
             .text_color(MUTED)
-            .child("No equity curve");
+            .child(msg);
     };
 
-    let is_positive = pnl_override
-        .filter(|v| v.is_finite())
-        .map(|v| v >= 0.0)
-        .unwrap_or(curve.is_positive);
+    let split_frac = match equity_view {
+        EquityView::IsPlusOos => compute_split_fraction(curve.points.len(), is_split_index),
+        EquityView::IsOnly => None,
+    };
+
+    let is_positive = if equity_view == EquityView::IsOnly {
+        curve.is_positive
+    } else {
+        pnl_override
+            .filter(|v| v.is_finite())
+            .map(|v| v >= 0.0)
+            .unwrap_or(curve.is_positive)
+    };
     let line_color = if is_positive { UP_FG } else { DOWN_FG };
 
-    div()
+    let mut container = div()
+        .relative()
         .w_full()
         .h(px(64.))
         .rounded_md()
@@ -906,6 +1067,29 @@ pub fn equity_sparkline(equity: &Value, pnl_override: Option<f64>) -> Div {
                         x += dash + gap;
                     }
 
+                    // Crisp vertical dashed IS/OOS demarcation line in IS + OOS mode.
+                    if let Some(frac) = split_frac {
+                        let split_x = (left + frac.clamp(0.0, 1.0) * w).clamp(left, right);
+                        let split_color = Rgba {
+                            r: WARN_FG.r,
+                            g: WARN_FG.g,
+                            b: WARN_FG.b,
+                            a: 0.65,
+                        };
+                        let mut y = f32::from(bounds.origin.y) + 2.0;
+                        let bottom = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - 2.0;
+                        let v_dash = 3.0_f32;
+                        let v_gap = 3.0_f32;
+                        while y < bottom {
+                            let seg_h = (bottom - y).min(v_dash);
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(split_x), px(y)), size(px(1.0), px(seg_h))),
+                                split_color,
+                            ));
+                            y += v_dash + v_gap;
+                        }
+                    }
+
                     if curve.points.len() == 1 {
                         let (nx, ny) = curve.points[0];
                         let cx = left + nx.clamp(0.0, 1.0) * w;
@@ -935,7 +1119,67 @@ pub fn equity_sparkline(equity: &Value, pnl_override: Option<f64>) -> Div {
                 },
             )
             .size_full(),
-        )
+        );
+
+    if equity_view == EquityView::IsOnly {
+        container = container.child(
+            div()
+                .absolute()
+                .top(px(3.))
+                .left(px(6.))
+                .text_color(Rgba {
+                    r: MUTED.r,
+                    g: MUTED.g,
+                    b: MUTED.b,
+                    a: 0.75,
+                })
+                .text_size(px(9.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("IS"),
+        );
+    } else if let Some(frac) = split_frac {
+        let pct = (frac * 100.0).clamp(12.0, 88.0);
+        container = container
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(px(6.))
+                    .text_color(Rgba {
+                        r: MUTED.r,
+                        g: MUTED.g,
+                        b: MUTED.b,
+                        a: 0.75,
+                    })
+                    .text_size(px(9.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("IS"),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .left(relative(pct / 100.0))
+                    .pl(px(4.))
+                    .text_color(Rgba {
+                        r: WARN_FG.r,
+                        g: WARN_FG.g,
+                        b: WARN_FG.b,
+                        a: 0.85,
+                    })
+                    .text_size(px(9.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("OOS"),
+            );
+    }
+
+    container
+}
+
+/// Compact inline equity curve sparkline for Home Report Cards (defaults to `IS + OOS`).
+#[allow(dead_code)]
+pub fn equity_sparkline(equity: &Value, pnl_override: Option<f64>) -> Div {
+    equity_sparkline_with_view(equity, pnl_override, EquityView::IsPlusOos, None)
 }
 
 fn find_f64(value: &Value, keys: &[&str]) -> Option<f64> {
@@ -1153,6 +1397,257 @@ pub fn offline_card() -> Div {
         .child(div().text_xs().text_color(MUTED).child(offline_hint()))
 }
 
+/// Format a compact chip list summarizing a report card's exact parameters.
+///
+/// Falls back gracefully to a clean strategy label when `params` is `None`.
+pub fn format_param_chips(strategy_id: &str, params: Option<&Value>) -> Vec<String> {
+    let fallback_label = || -> String {
+        match classify_strategy_study(strategy_id) {
+            StudyMatch::Breakout => "Volatility Breakout".to_string(),
+            StudyMatch::InitialBalance => "Initial Balance".to_string(),
+            StudyMatch::None => format_strategy_category_label(strategy_id),
+        }
+    };
+
+    let Some(obj) = params.and_then(Value::as_object) else {
+        return vec![fallback_label()];
+    };
+
+    let mut chips = Vec::new();
+    let is_breakout = classify_strategy_study(strategy_id) == StudyMatch::Breakout
+        || obj.contains_key("base_price")
+        || obj.contains_key("offset_mode");
+    let is_ib = classify_strategy_study(strategy_id) == StudyMatch::InitialBalance
+        || obj.contains_key("ib_mode")
+        || obj.contains_key("ib_bars");
+
+    if is_breakout {
+        let mut parts = Vec::new();
+        if let Some(base) = obj.get("base_price").and_then(Value::as_str) {
+            let label = match base {
+                "session_open" => "Session Open",
+                "prev_close" => "Prev Close",
+                "prev_high" => "Prev High",
+                "prev_low" => "Prev Low",
+                other => other,
+            };
+            parts.push(label.to_string());
+        }
+        if let Some(mode) = obj.get("offset_mode").and_then(Value::as_str) {
+            let label = match mode {
+                "atr" => match obj.get("atr_window").and_then(Value::as_u64) {
+                    Some(w) => format!("ATR({w})"),
+                    None => "ATR".to_string(),
+                },
+                "prev_range" => "Prev Range".to_string(),
+                "sheldon" => "Sheldon".to_string(),
+                "crabel" => "Crabel".to_string(),
+                other => format_strategy_category_label(other),
+            };
+            parts.push(label);
+        }
+        if let Some(k) = obj.get("k").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            parts.push(format!("k={k:.2}"));
+        }
+        if let Some(dir) = obj.get("direction").and_then(Value::as_str) {
+            let label = match dir {
+                "both" => "Both",
+                "long" => "Long",
+                "short" => "Short",
+                other => other,
+            };
+            parts.push(label.to_string());
+        }
+        if let Some(exit) = obj.get("exit_mode").and_then(Value::as_str) {
+            let label = match exit {
+                "eod" => "EOD".to_string(),
+                "max_bars" => match obj.get("max_bars").and_then(Value::as_u64) {
+                    Some(bars) => format!("Max {bars}b"),
+                    None => "Max Bars".to_string(),
+                },
+                other => format_strategy_category_label(other),
+            };
+            parts.push(label);
+        }
+        if obj.get("weekend_exit").and_then(Value::as_bool) == Some(true) {
+            parts.push("Wknd Exit".to_string());
+        }
+        if !parts.is_empty() {
+            chips.push(parts.join(" · "));
+        } else {
+            chips.push(fallback_label());
+        }
+    } else if is_ib {
+        let mut parts = Vec::new();
+        if let Some(mode) = obj.get("ib_mode").and_then(Value::as_str) {
+            let label = match mode {
+                "breakout" => "IB Breakout",
+                "reversal" => "IB Reversal",
+                "both" => "IB Both",
+                other => other,
+            };
+            parts.push(label.to_string());
+        }
+        if let Some(bars) = obj.get("ib_bars").and_then(Value::as_u64) {
+            parts.push(format!("{bars} bars"));
+        }
+        if let Some(stop) = obj.get("stop_r").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            if stop.abs() < f64::EPSILON {
+                parts.push("Stop 0R".to_string());
+            } else {
+                parts.push(format!("Stop {stop:.2}R"));
+            }
+        }
+        if !parts.is_empty() {
+            chips.push(parts.join(" · "));
+        } else {
+            chips.push(fallback_label());
+        }
+    } else {
+        chips.push(fallback_label());
+    }
+
+    if let Some(stage) = obj.get("filter_stage").and_then(Value::as_str) {
+        match stage {
+            "unfiltered" => chips.push("Unfiltered".to_string()),
+            "filtered" => chips.push("Filtered".to_string()),
+            other => chips.push(format_strategy_category_label(other)),
+        }
+    }
+
+    if let Some(arr) = obj.get("exclude_dows").and_then(Value::as_array) {
+        let day_names: Vec<&'static str> = arr
+            .iter()
+            .filter_map(Value::as_u64)
+            .filter_map(|d| match d {
+                0 => Some("Mon"),
+                1 => Some("Tue"),
+                2 => Some("Wed"),
+                3 => Some("Thu"),
+                4 => Some("Fri"),
+                5 => Some("Sat"),
+                6 => Some("Sun"),
+                _ => None,
+            })
+            .collect();
+        if !day_names.is_empty() {
+            chips.push(format!("Excl: {}", day_names.join(", ")));
+        }
+    }
+
+    chips
+}
+
+/// Extract numeric sort key for a [`StrategyRunResult`] according to [`ReportSort`].
+///
+/// Non-finite (`NaN`, `±inf`) and missing values return `None` so callers always
+/// sort them cleanly to the end.
+fn sort_key_for_result(result: &StrategyRunResult, sort: ReportSort) -> Option<f64> {
+    let core = result.robustness.get("core_metrics").unwrap_or(&result.robustness);
+    match sort {
+        ReportSort::NpDd => find_f64(
+            &result.summary,
+            &[
+                "np_dd_ratio_net",
+                "np_dd",
+                "net_profit_to_max_dd",
+                "recovery_factor",
+                "return_over_dd",
+            ],
+        )
+        .filter(|v| v.is_finite()),
+        ReportSort::NetPnl => {
+            find_f64(&result.summary, &["total_net_pnl", "net_pnl", "pnl", "total_pnl"])
+                .filter(|v| v.is_finite())
+        }
+        ReportSort::WinRate => {
+            find_f64(&result.summary, &["win_rate", "win_rate_pct", "winrate"])
+                .filter(|v| v.is_finite())
+                .map(|v| if (0.0..=1.0).contains(&v) { v * 100.0 } else { v })
+        }
+        ReportSort::KRatio => find_f64(core, &["k_ratio"])
+            .or_else(|| find_f64(&result.robustness, &["k_ratio"]))
+            .filter(|v| v.is_finite()),
+        ReportSort::Sqn => find_f64(core, &["sqn"])
+            .or_else(|| find_f64(&result.robustness, &["sqn"]))
+            .filter(|v| v.is_finite()),
+        ReportSort::MaxDd => find_f64(
+            &result.summary,
+            &[
+                "max_drawdown_net",
+                "max_dd",
+                "max_drawdown",
+                "max_drawdown_pct",
+            ],
+        )
+        .filter(|v| v.is_finite())
+        .map(f64::abs),
+        ReportSort::Trades => find_u64(
+            &result.summary,
+            &["trade_count", "trades", "num_trades", "total_trades"],
+        )
+        .map(|n| n as f64),
+    }
+}
+
+/// Sort report results stably by `sort`, preserving original indices for IDs and ties.
+///
+/// Missing and `NaN`/infinite values always sort last regardless of direction.
+pub fn sort_report_results(
+    results: &[StrategyRunResult],
+    sort: ReportSort,
+) -> Vec<(usize, &StrategyRunResult)> {
+    let mut indexed: Vec<(usize, &StrategyRunResult)> = results.iter().enumerate().collect();
+    let asc = sort.is_ascending();
+    indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+        let ord = match (sort_key_for_result(a, sort), sort_key_for_result(b, sort)) {
+            (Some(va), Some(vb)) => {
+                if asc {
+                    va.total_cmp(&vb)
+                } else {
+                    vb.total_cmp(&va)
+                }
+            }
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        };
+        ord.then_with(|| idx_a.cmp(idx_b))
+    });
+    indexed
+}
+
+/// Small chip row summarizing a report card's exact parameters under its header.
+pub fn param_chips_row(strategy_id: &str, params: Option<&Value>) -> Div {
+    let chips = format_param_chips(strategy_id, params);
+    chips.into_iter().fold(
+        div().flex().flex_row().flex_wrap().items_center().gap_1(),
+        |row, chip| {
+            let (fg, bg, border) = if chip == "Filtered" || chip.starts_with("Excl:") {
+                (WARN_FG, WARN_BG, BORDER)
+            } else if chip == "Unfiltered" {
+                (NEUTRAL_FG, NEUTRAL_BG, BORDER)
+            } else {
+                (TEXT, ROW_ALT, BORDER)
+            };
+            row.child(
+                div()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(fg)
+                    .whitespace_nowrap()
+                    .child(chip),
+            )
+        },
+    )
+}
+
 /// Convert a raw sidecar strategy category ID into a clean human-readable label.
 ///
 /// Drops duplicate raw IDs from strategy card footers so cards show labels like
@@ -1278,6 +1773,8 @@ mod tests {
         StrategyRunResult {
             ticker: ticker.to_string(),
             strategy_id: strategy_id.to_string(),
+            params: None,
+            is_split_index: None,
             summary: json!({
                 "net_pnl": 1420.75,
                 "win_rate": 0.625,
@@ -1873,5 +2370,229 @@ mod tests {
         assert!(EMPTY_STATE_STEPS[1].1.contains("Unfiltered Strategy"));
         assert_eq!(EMPTY_STATE_STEPS[2].0, "3. Run Report & inspect");
         assert!(EMPTY_STATE_STEPS[2].1.contains("View on Chart"));
+    }
+
+    #[test]
+    fn sorting_report_results_covers_every_option_and_nan_safety() {
+        let mut r1 = sample_result("XAUUSD", "volatility_breakout", "Strong", false);
+        r1.summary = json!({
+            "total_net_pnl": 1000.0,
+            "win_rate": 0.60,
+            "np_dd_ratio_net": 2.0,
+            "max_drawdown_net": 500.0,
+            "trade_count": 30
+        });
+        r1.robustness = json!({ "core_metrics": { "k_ratio": 1.2, "sqn": 1.8 } });
+
+        let mut r2 = sample_result("EURUSD", "volatility_breakout", "Strong", false);
+        r2.summary = json!({
+            "total_net_pnl": 2500.0,
+            "win_rate": 0.45,
+            "np_dd_ratio_net": 5.0,
+            "max_drawdown_net": 200.0,
+            "trade_count": 15
+        });
+        r2.robustness = json!({ "core_metrics": { "k_ratio": 2.5, "sqn": 1.1 } });
+
+        let mut r3 = sample_result("US500", "ib_breakout", "Weak", false);
+        r3.summary = json!({
+            "total_net_pnl": -300.0,
+            "win_rate": 0.72,
+            "np_dd_ratio_net": f64::NAN,
+            "max_drawdown_net": 900.0,
+            "trade_count": 60
+        });
+        r3.robustness = json!({ "core_metrics": { "k_ratio": -0.4, "sqn": 2.9 } });
+
+        let mut r4 = sample_result("NAS100", "ib_breakout", "Unknown", false);
+        r4.summary = json!({});
+        r4.robustness = json!({});
+
+        let results = vec![r1, r2, r3, r4];
+        let tickers_for = |sort| -> Vec<&str> {
+            sort_report_results(&results, sort)
+                .into_iter()
+                .map(|(_, r)| r.ticker.as_str())
+                .collect()
+        };
+
+        // NP/DD desc: EURUSD (5.0), XAUUSD (2.0), then NaN/missing (US500, NAS100) preserving order
+        assert_eq!(
+            tickers_for(ReportSort::NpDd),
+            vec!["EURUSD", "XAUUSD", "US500", "NAS100"]
+        );
+        // Net PnL desc
+        assert_eq!(
+            tickers_for(ReportSort::NetPnl),
+            vec!["EURUSD", "XAUUSD", "US500", "NAS100"]
+        );
+        // Win Rate desc
+        assert_eq!(
+            tickers_for(ReportSort::WinRate),
+            vec!["US500", "XAUUSD", "EURUSD", "NAS100"]
+        );
+        // K-Ratio desc
+        assert_eq!(
+            tickers_for(ReportSort::KRatio),
+            vec!["EURUSD", "XAUUSD", "US500", "NAS100"]
+        );
+        // SQN desc
+        assert_eq!(
+            tickers_for(ReportSort::Sqn),
+            vec!["US500", "XAUUSD", "EURUSD", "NAS100"]
+        );
+        // Max DD asc (lowest first), missing last
+        assert_eq!(
+            tickers_for(ReportSort::MaxDd),
+            vec!["EURUSD", "XAUUSD", "US500", "NAS100"]
+        );
+        // Trades desc
+        assert_eq!(
+            tickers_for(ReportSort::Trades),
+            vec!["US500", "XAUUSD", "EURUSD", "NAS100"]
+        );
+    }
+
+    #[test]
+    fn param_chips_format_breakout_modes_ib_and_fallback() {
+        let vb_atr = json!({
+            "filter_stage": "unfiltered",
+            "base_price": "session_open",
+            "offset_mode": "atr",
+            "atr_window": 5,
+            "k": 0.25,
+            "direction": "both",
+            "exit_mode": "eod"
+        });
+        assert_eq!(
+            format_param_chips("volatility_breakout", Some(&vb_atr)),
+            vec!["Session Open · ATR(5) · k=0.25 · Both · EOD", "Unfiltered"]
+        );
+
+        let vb_prev_range = json!({
+            "filter_stage": "filtered",
+            "base_price": "prev_high",
+            "offset_mode": "prev_range",
+            "k": 0.75,
+            "direction": "short",
+            "exit_mode": "eod",
+            "exclude_dows": [1, 3]
+        });
+        assert_eq!(
+            format_param_chips("vb_custom", Some(&vb_prev_range)),
+            vec![
+                "Prev High · Prev Range · k=0.75 · Short · EOD",
+                "Filtered",
+                "Excl: Tue, Thu"
+            ]
+        );
+
+        let vb_sheldon = json!({
+            "filter_stage": "unfiltered",
+            "base_price": "prev_close",
+            "offset_mode": "sheldon",
+            "k": 0.5,
+            "direction": "long",
+            "exit_mode": "max_bars",
+            "max_bars": 8
+        });
+        assert_eq!(
+            format_param_chips("volatility_breakout", Some(&vb_sheldon)),
+            vec!["Prev Close · Sheldon · k=0.50 · Long · Max 8b", "Unfiltered"]
+        );
+
+        let vb_crabel = json!({
+            "base_price": "prev_low",
+            "offset_mode": "crabel",
+            "k": 1.0,
+            "direction": "both",
+            "exit_mode": "max_bars",
+            "max_bars": 5,
+            "weekend_exit": true
+        });
+        assert_eq!(
+            format_param_chips("volatility_breakout", Some(&vb_crabel)),
+            vec!["Prev Low · Crabel · k=1.00 · Both · Max 5b · Wknd Exit"]
+        );
+
+        let ib_both = json!({
+            "ib_mode": "both",
+            "ib_bars": 12,
+            "stop_r": 0.25
+        });
+        assert_eq!(
+            format_param_chips("ib_breakout", Some(&ib_both)),
+            vec!["IB Both · 12 bars · Stop 0.25R"]
+        );
+
+        // Fallback when params is None
+        assert_eq!(
+            format_param_chips("volatility_breakout", None),
+            vec!["Volatility Breakout"]
+        );
+        assert_eq!(
+            format_param_chips("ib_retest", None),
+            vec!["Initial Balance"]
+        );
+    }
+
+    #[test]
+    fn is_oos_slicing_and_split_fraction_clamp_safely() {
+        // Empty
+        assert_eq!(compute_is_split_index(0, None), 0);
+        assert_eq!(slice_is_equity(&[], None), &[] as &[f64]);
+        assert_eq!(compute_split_fraction(0, None), None);
+        assert_eq!(compute_split_fraction(0, Some(5)), None);
+
+        // 1-point
+        assert_eq!(compute_is_split_index(1, None), 0);
+        assert_eq!(compute_is_split_index(1, Some(1)), 1);
+        assert_eq!(compute_split_fraction(1, None), None);
+        assert_eq!(compute_split_fraction(1, Some(0)), None);
+
+        // Normal 10-point curve: default 70/30 -> index 7
+        let eq: Vec<f64> = (0..10).map(|i| 100.0 + i as f64).collect();
+        assert_eq!(compute_is_split_index(10, None), 7);
+        assert_eq!(slice_is_equity(&eq, None).len(), 7);
+        let frac = compute_split_fraction(10, None).expect("split frac");
+        assert!((frac - (7.0 / 9.0)).abs() < 1e-6);
+
+        // Explicit valid split index
+        assert_eq!(slice_is_equity(&eq, Some(4)).len(), 4);
+        let exp_frac = compute_split_fraction(10, Some(4)).expect("explicit frac");
+        assert!((exp_frac - (4.0 / 9.0)).abs() < 1e-6);
+
+        // Out-of-bounds explicit split index clamps safely
+        assert_eq!(compute_is_split_index(10, Some(999)), 10);
+        assert_eq!(slice_is_equity(&eq, Some(999)).len(), 10);
+        assert_eq!(compute_split_fraction(10, Some(999)), Some(1.0));
+        assert_eq!(compute_split_fraction(10, Some(0)), Some(0.0));
+    }
+
+    #[test]
+    fn grid_sweep_toggle_emits_sweep_true_in_engine_request() {
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        state.toggle_strategy("volatility_breakout");
+        state.toggle_strategy("ib_breakout");
+
+        // Single mode (default) omits sweep
+        assert_eq!(state.run_mode, RunMode::Single);
+        let single_req = state.build_request().expect("single req");
+        assert!(single_req.params["volatility_breakout"]
+            .get("sweep")
+            .is_none());
+        assert!(single_req.params["ib_breakout"].get("sweep").is_none());
+
+        // Grid Sweep mode emits sweep: true on every selected strategy
+        state.set_run_mode(RunMode::GridSweep);
+        let sweep_req = state.build_request().expect("sweep req");
+        assert_eq!(
+            sweep_req.params["volatility_breakout"].get("sweep"),
+            Some(&json!(true))
+        );
+        assert_eq!(
+            sweep_req.params["ib_breakout"].get("sweep"),
+            Some(&json!(true))
+        );
     }
 }
