@@ -40,15 +40,17 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
     active_strategy_title, backtest_assumptions_strip, build_chart_handoff,
-    empty_profitable_message, empty_report_state, equity_sparkline_with_meta,
-    extract_report_metrics, extract_robustness_stats, filter_and_sort_reports, filter_stage_badge,
-    format_compact_count_label, format_k_pill, format_stop_r_pill,
-    format_strategy_category_label, normalize_ib_terminology, offline_card, param_chips_row,
-    run_button_label, should_show_runner, show_fortress_terminal, show_ib_workspace,
-    show_vb_workspace, verdict_badge, BasePrice, CostMode, EquityView, ExitMode, FilterStage,
-    IbMode, OffsetMode, ReportSort, RunMode, RunState, SidecarLoadState, StrategiesHomeState,
-    TradeDirection, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS, OFFSET_K_VALUES,
-    STOP_R_OPTIONS, WEEKDAYS,
+    classify_strategy_study, compute_metric_delta, delta_badge, empty_profitable_message,
+    empty_report_state, equity_sparkline_with_meta, extract_raw_robustness_metrics,
+    extract_raw_summary_metrics, extract_report_metrics, extract_robustness_stats,
+    filter_and_sort_reports, filter_stage_badge, format_compact_count_label, format_k_pill,
+    format_stop_r_pill, format_strategy_category_label, normalize_ib_terminology, offline_card,
+    param_chips_row, run_button_label, should_show_runner, show_fortress_terminal,
+    show_ib_workspace, show_vb_workspace, verdict_badge, AdxSmaFilterMode, BasePrice, CostMode,
+    DeltaFormat, EquityView, ExitMode, FilterRunState, FilterStage, IbMode, OffsetMode,
+    ReportSort, RunMode, RunState, SidecarLoadState, StrategiesHomeState, StudyMatch,
+    TradeDirection, ADX_SMA_PERIODS, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS,
+    OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
 };
 use theme::*;
 
@@ -633,6 +635,25 @@ impl BajangApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.strategies_home.apply_run_result(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_filtered_lab(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.strategies_home.begin_filtered_run() else {
+            return;
+        };
+        let sidecar = self.quant_sidecar.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { sidecar.run_json(&request).map_err(|e| e.to_string()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.strategies_home.apply_filtered_run_result(result);
                 cx.notify();
             });
         })
@@ -2082,6 +2103,759 @@ impl BajangApp {
                 .child(strategies_block);
         }
 
+        if let Some(lab) = self.strategies_home.picked_lab.clone() {
+            let back_to_results = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                this.strategies_home.clear_picked_card();
+                cx.notify();
+            });
+            let cur_equity_view = self.strategies_home.equity_view;
+            let equity_view_pills = EquityView::ALL.iter().copied().fold(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .p_0p5()
+                    .rounded_md()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER),
+                |seg, view| {
+                    let selected = cur_equity_view == view;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.set_equity_view(view);
+                        cx.notify();
+                    });
+                    seg.child(
+                        div()
+                            .id(format!("lab-equity-view-{}", view.label()))
+                            .px_2p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                            .when(!selected, |el| {
+                                el.text_color(MUTED).hover(|s| s.text_color(TEXT))
+                            })
+                            .child(view.label())
+                            .on_click(listener),
+                    )
+                },
+            );
+
+            let header = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .id("lab-back-to-results")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .whitespace_nowrap()
+                                        .bg(ROW_ALT)
+                                        .border_1()
+                                        .border_color(BORDER)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(TEXT)
+                                        .hover(|s| s.border_color(ACCENT))
+                                        .child("← Back to Results")
+                                        .on_click(back_to_results),
+                                )
+                                .child(
+                                    div()
+                                        .text_lg()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(TEXT)
+                                        .child(format!(
+                                            "{} · Picked Strategy · Filter Lab",
+                                            lab.baseline.ticker
+                                        )),
+                                ),
+                        )
+                        .child(equity_view_pills),
+                )
+                .child(param_chips_row(
+                    &lab.baseline.strategy_id,
+                    lab.baseline.params.as_ref(),
+                ));
+
+            let dow_pills = WEEKDAYS.iter().copied().fold(
+                div().flex().flex_row().items_center().gap_1(),
+                |row, (dow, label)| {
+                    let enabled = lab.is_dow_enabled(dow);
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        if let Some(l) = this.strategies_home.picked_lab.as_mut() {
+                            l.toggle_dow(dow);
+                        }
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("lab-dow-{dow}"))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if enabled { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if enabled { ACCENT } else { BORDER })
+                            .text_color(if enabled { ACCENT_DARK } else { MUTED })
+                            .hover(|s| {
+                                if enabled {
+                                    s
+                                } else {
+                                    s.border_color(ACCENT).text_color(TEXT)
+                                }
+                            })
+                            .child(label)
+                            .on_click(listener),
+                    )
+                },
+            );
+
+            let adx_mode_pills = AdxSmaFilterMode::ALL.iter().copied().fold(
+                div().flex().flex_row().items_center().gap_1(),
+                |row, mode| {
+                    let selected = lab.adx_sma_mode == mode;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        if let Some(l) = this.strategies_home.picked_lab.as_mut() {
+                            l.set_adx_sma_mode(mode);
+                        }
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("lab-adx-mode-{}", mode.label()))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .hover(|s| {
+                                if selected {
+                                    s
+                                } else {
+                                    s.border_color(ACCENT).text_color(TEXT)
+                                }
+                            })
+                            .child(mode.label())
+                            .on_click(listener),
+                    )
+                },
+            );
+
+            let adx_period_pills = (lab.adx_sma_mode != AdxSmaFilterMode::Off).then(|| {
+                ADX_SMA_PERIODS.iter().copied().fold(
+                    div().flex().flex_row().items_center().gap_1(),
+                    |row, period| {
+                        let selected = lab.adx_sma_period == period;
+                        let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                            if let Some(l) = this.strategies_home.picked_lab.as_mut() {
+                                l.set_adx_sma_period(period);
+                            }
+                            cx.notify();
+                        });
+                        row.child(
+                            div()
+                                .id(format!("lab-adx-period-{period}"))
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .bg(if selected { ACCENT } else { ROW_ALT })
+                                .border_1()
+                                .border_color(if selected { ACCENT } else { BORDER })
+                                .text_color(if selected { ACCENT_DARK } else { MUTED })
+                                .hover(|s| {
+                                    if selected {
+                                        s
+                                    } else {
+                                        s.border_color(ACCENT).text_color(TEXT)
+                                    }
+                                })
+                                .child(period.to_string())
+                                .on_click(listener),
+                        )
+                    },
+                )
+            });
+
+            let cost_pills = CostMode::ALL.iter().copied().fold(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .p_0p5()
+                    .rounded_md()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER),
+                |seg, mode| {
+                    let selected = lab.cost_mode == mode;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        if let Some(l) = this.strategies_home.picked_lab.as_mut() {
+                            l.set_cost_mode(mode);
+                        }
+                        cx.notify();
+                    });
+                    seg.child(
+                        div()
+                            .id(format!("lab-cost-{}", mode.label()))
+                            .px_2p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                            .when(!selected, |el| {
+                                el.text_color(MUTED).hover(|s| s.text_color(TEXT))
+                            })
+                            .child(mode.label())
+                            .on_click(listener),
+                    )
+                },
+            );
+
+            let can_run_filtered = self.strategies_home.can_run_filtered();
+            let is_running_filtered = matches!(lab.run_state, FilterRunState::Running);
+            let run_filtered_listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                if this.strategies_home.can_run_filtered() {
+                    this.run_filtered_lab(cx);
+                }
+            });
+
+            let filter_bar = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(MUTED)
+                                        .whitespace_nowrap()
+                                        .child("Trading Days"),
+                                )
+                                .child(dow_pills),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(MUTED)
+                                        .whitespace_nowrap()
+                                        .child("ADX vs SMA"),
+                                )
+                                .child(adx_mode_pills)
+                                .children(adx_period_pills),
+                        )
+                        .child(cost_pills),
+                )
+                .child(
+                    div()
+                        .id("lab-run-filtered")
+                        .px_3p5()
+                        .py_1p5()
+                        .rounded_md()
+                        .whitespace_nowrap()
+                        .bg(if can_run_filtered { ACCENT } else { ROW_ALT })
+                        .border_1()
+                        .border_color(if can_run_filtered { ACCENT } else { BORDER })
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(if can_run_filtered {
+                            ACCENT_DARK
+                        } else {
+                            MUTED
+                        })
+                        .when(can_run_filtered, |el| el.cursor_pointer())
+                        .child(if is_running_filtered {
+                            "Running…"
+                        } else {
+                            "Run Filtered Test"
+                        })
+                        .on_click(run_filtered_listener),
+                );
+
+            let base_metrics = extract_report_metrics(&lab.baseline.summary);
+            let base_raw = extract_raw_summary_metrics(&lab.baseline.summary);
+            let base_rob = extract_robustness_stats(&lab.baseline.robustness);
+            let base_rob_raw = extract_raw_robustness_metrics(&lab.baseline.robustness);
+            let base_pnl_color = match base_metrics.pnl_value {
+                Some(v) if v >= 0.0 => UP_FG,
+                Some(_) => DOWN_FG,
+                None => TEXT,
+            };
+            let base_for_chart = lab.baseline.clone();
+            let base_chart_listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                this.apply_chart_handoff(base_for_chart.clone(), cx);
+            });
+
+            let metric_cell_with_delta =
+                |label: &'static str,
+                 value: String,
+                 color: Rgba,
+                 delta: Option<strategies_home::MetricDelta>| {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .min_w(px(72.))
+                        .child(div().text_xs().text_color(MUTED).child(label))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color)
+                                        .child(value),
+                                )
+                                .children(delta_badge(delta)),
+                        )
+                };
+
+            let baseline_card = div()
+                .flex_1()
+                .min_w(px(320.))
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .p_3p5()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(TEXT)
+                                .child("Unfiltered Baseline"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .children(filter_stage_badge(lab.baseline.params.as_ref()))
+                                .child(verdict_badge(&lab.baseline.verdict)),
+                        ),
+                )
+                .child(equity_sparkline_with_meta(
+                    &lab.baseline.equity,
+                    base_metrics.pnl_value,
+                    cur_equity_view,
+                    lab.baseline.is_split_index,
+                    lab.baseline.run_meta.as_ref(),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .child(metric_cell_with_delta("Net PnL", base_metrics.pnl, base_pnl_color, None))
+                        .child(metric_cell_with_delta("Win Rate", base_metrics.win_rate, TEXT, None))
+                        .child(metric_cell_with_delta("NP/DD", base_metrics.np_dd, TEXT, None))
+                        .child(metric_cell_with_delta("Max DD", base_metrics.max_dd, TEXT, None)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .pt_1p5()
+                        .border_t_1()
+                        .border_color(BORDER)
+                        .child(metric_cell_with_delta("Trades", base_metrics.trades, TEXT, None))
+                        .child(metric_cell_with_delta(
+                            "K-Ratio",
+                            base_rob.k_ratio.unwrap_or_else(|| "—".to_string()),
+                            MUTED,
+                            None,
+                        ))
+                        .child(metric_cell_with_delta(
+                            "SQN",
+                            base_rob.sqn.unwrap_or_else(|| "—".to_string()),
+                            MUTED,
+                            None,
+                        ))
+                        .child(metric_cell_with_delta(
+                            "DSR",
+                            base_rob.dsr.unwrap_or_else(|| "—".to_string()),
+                            MUTED,
+                            None,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("lab-baseline-view-chart")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(ROW_ALT)
+                                .border_1()
+                                .border_color(BORDER)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(TEXT)
+                                .hover(|s| s.border_color(ACCENT))
+                                .child("View on Chart")
+                                .on_click(base_chart_listener),
+                        ),
+                );
+
+            let filtered_card = match &lab.run_state {
+                FilterRunState::Idle => div()
+                    .flex_1()
+                    .min_w(px(320.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .p_6()
+                    .rounded_lg()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(TEXT)
+                            .child("Filtered Result"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(MUTED)
+                            .child("Choose filters above and click Run Filtered Test to compare against the baseline."),
+                    ),
+                FilterRunState::Running => div()
+                    .flex_1()
+                    .min_w(px(320.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .p_6()
+                    .rounded_lg()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(MUTED)
+                            .child("Running filtered backtest & robustness gauntlet…"),
+                    ),
+                FilterRunState::Error(err) => div()
+                    .flex_1()
+                    .min_w(px(320.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3p5()
+                    .rounded_lg()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(TEXT)
+                            .child("Filtered Result"),
+                    )
+                    .child(status_banner(
+                        DOWN_BG,
+                        DOWN_FG,
+                        format!("Filtered run failed: {err}"),
+                    )),
+                FilterRunState::Done(filtered) => {
+                    let f_metrics = extract_report_metrics(&filtered.summary);
+                    let f_raw = extract_raw_summary_metrics(&filtered.summary);
+                    let f_rob = extract_robustness_stats(&filtered.robustness);
+                    let f_rob_raw = extract_raw_robustness_metrics(&filtered.robustness);
+                    let f_pnl_color = match f_metrics.pnl_value {
+                        Some(v) if v >= 0.0 => UP_FG,
+                        Some(_) => DOWN_FG,
+                        None => TEXT,
+                    };
+                    let f_for_chart = (**filtered).clone();
+                    let f_chart_listener =
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                            this.apply_chart_handoff(f_for_chart.clone(), cx);
+                        });
+
+                    div()
+                        .flex_1()
+                        .min_w(px(320.))
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .p_3p5()
+                        .rounded_lg()
+                        .bg(CARD)
+                        .border_1()
+                        .border_color(ACCENT)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(TEXT)
+                                        .child("Filtered Result"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .children(filter_stage_badge(filtered.params.as_ref()))
+                                        .child(verdict_badge(&filtered.verdict)),
+                                ),
+                        )
+                        .child(equity_sparkline_with_meta(
+                            &filtered.equity,
+                            f_metrics.pnl_value,
+                            cur_equity_view,
+                            filtered.is_split_index,
+                            filtered.run_meta.as_ref(),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .child(metric_cell_with_delta(
+                                    "Net PnL",
+                                    f_metrics.pnl,
+                                    f_pnl_color,
+                                    compute_metric_delta(
+                                        base_raw.net_pnl,
+                                        f_raw.net_pnl,
+                                        DeltaFormat::Money,
+                                        true,
+                                    ),
+                                ))
+                                .child(metric_cell_with_delta(
+                                    "Win Rate",
+                                    f_metrics.win_rate,
+                                    TEXT,
+                                    compute_metric_delta(
+                                        base_raw.win_rate_pct,
+                                        f_raw.win_rate_pct,
+                                        DeltaFormat::PercentPoints,
+                                        true,
+                                    ),
+                                ))
+                                .child(metric_cell_with_delta(
+                                    "NP/DD",
+                                    f_metrics.np_dd,
+                                    TEXT,
+                                    compute_metric_delta(
+                                        base_raw.np_dd,
+                                        f_raw.np_dd,
+                                        DeltaFormat::Ratio,
+                                        true,
+                                    ),
+                                ))
+                                .child(metric_cell_with_delta(
+                                    "Max DD",
+                                    f_metrics.max_dd,
+                                    TEXT,
+                                    compute_metric_delta(
+                                        base_raw.max_dd,
+                                        f_raw.max_dd,
+                                        DeltaFormat::Money,
+                                        false,
+                                    ),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_2()
+                                .pt_1p5()
+                                .border_t_1()
+                                .border_color(BORDER)
+                                .child(metric_cell_with_delta(
+                                    "Trades",
+                                    f_metrics.trades,
+                                    TEXT,
+                                    compute_metric_delta(
+                                        base_raw.trades,
+                                        f_raw.trades,
+                                        DeltaFormat::Count,
+                                        true,
+                                    ),
+                                ))
+                                .child(metric_cell_with_delta(
+                                    "K-Ratio",
+                                    f_rob.k_ratio.unwrap_or_else(|| "—".to_string()),
+                                    MUTED,
+                                    compute_metric_delta(
+                                        base_rob_raw.k_ratio,
+                                        f_rob_raw.k_ratio,
+                                        DeltaFormat::Ratio,
+                                        true,
+                                    ),
+                                ))
+                                .child(metric_cell_with_delta(
+                                    "SQN",
+                                    f_rob.sqn.unwrap_or_else(|| "—".to_string()),
+                                    MUTED,
+                                    compute_metric_delta(
+                                        base_rob_raw.sqn,
+                                        f_rob_raw.sqn,
+                                        DeltaFormat::Ratio,
+                                        true,
+                                    ),
+                                ))
+                                .child(metric_cell_with_delta(
+                                    "DSR",
+                                    f_rob.dsr.unwrap_or_else(|| "—".to_string()),
+                                    MUTED,
+                                    compute_metric_delta(
+                                        base_rob_raw.dsr,
+                                        f_rob_raw.dsr,
+                                        DeltaFormat::Ratio,
+                                        true,
+                                    ),
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .justify_end()
+                                .child(
+                                    div()
+                                        .id("lab-filtered-view-chart")
+                                        .px_2p5()
+                                        .py_1()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .bg(ACCENT)
+                                        .text_xs()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(ACCENT_DARK)
+                                        .child("View on Chart")
+                                        .on_click(f_chart_listener),
+                                ),
+                        )
+                }
+            };
+
+            return div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(header)
+                .child(filter_bar)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_3()
+                        .child(baseline_card)
+                        .child(filtered_card),
+                );
+        }
+
         let back_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
             this.strategies_home.back_to_strategies();
             cx.notify();
@@ -2580,6 +3354,14 @@ impl BajangApp {
                             Some(_) => DOWN_FG,
                             None => TEXT,
                         };
+                        let is_vb_card =
+                            classify_strategy_study(&result.strategy_id) == StudyMatch::Breakout;
+                        let result_for_pick = result.clone();
+                        let pick_listener =
+                            cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                                this.strategies_home.pick_card(result_for_pick.clone());
+                                cx.notify();
+                            });
                         let result_for_click = result.clone();
                         let view_listener =
                             cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
@@ -2702,6 +3484,23 @@ impl BajangApp {
                                     .flex()
                                     .flex_row()
                                     .justify_end()
+                                    .gap_2()
+                                    .when(is_vb_card, |row| {
+                                        row.child(
+                                            div()
+                                                .id(format!("report-pick-{idx}"))
+                                                .px_2p5()
+                                                .py_1()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .bg(ACCENT)
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(ACCENT_DARK)
+                                                .child("Pick")
+                                                .on_click(pick_listener),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .id(format!("report-view-chart-{idx}"))
@@ -2709,10 +3508,20 @@ impl BajangApp {
                                             .py_1()
                                             .rounded_md()
                                             .cursor_pointer()
-                                            .bg(ACCENT)
+                                            .when(is_vb_card, |el| {
+                                                el.bg(ROW_ALT)
+                                                    .border_1()
+                                                    .border_color(BORDER)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(TEXT)
+                                                    .hover(|s| s.border_color(ACCENT))
+                                            })
+                                            .when(!is_vb_card, |el| {
+                                                el.bg(ACCENT)
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(ACCENT_DARK)
+                                            })
                                             .text_xs()
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(ACCENT_DARK)
                                             .child("View on Chart")
                                             .on_click(view_listener),
                                     ),
