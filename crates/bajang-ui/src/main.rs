@@ -39,12 +39,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
-    build_chart_handoff, empty_report_state, equity_sparkline_with_view, extract_report_metrics,
-    extract_robustness_stats, format_k_pill, format_stop_r_pill, format_strategy_category_label,
-    normalize_ib_terminology, offline_card, param_chips_row, sort_report_results, verdict_badge,
-    BasePrice, EquityView, ExitMode, FilterStage, IbMode, OffsetMode, ReportSort, RunMode,
-    RunState, SidecarLoadState, StrategiesHomeState, TradeDirection, ATR_WINDOWS, IB_BARS_OPTIONS,
-    MAX_BARS_OPTIONS, OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
+    build_chart_handoff, empty_profitable_message, empty_report_state, equity_sparkline_with_view,
+    extract_report_metrics, extract_robustness_stats, filter_and_sort_reports, format_k_pill,
+    format_report_count_label, format_stop_r_pill, format_strategy_category_label,
+    normalize_ib_terminology, offline_card, param_chips_row, verdict_badge, BasePrice, EquityView,
+    ExitMode, FilterStage, IbMode, OffsetMode, ReportSort, RunMode, RunState, SidecarLoadState,
+    StrategiesHomeState, TradeDirection, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS,
+    OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
 };
 use theme::*;
 
@@ -1928,7 +1929,7 @@ impl BajangApp {
                         div()
                             .text_sm()
                             .text_color(MUTED)
-                            .child("Select strategies and tickers, run sidecar reports, and jump straight to the chart."),
+                            .child("Select strategies and tickers — Run Report auto-sweeps parameters and ranks profitable setups."),
                     ),
             );
 
@@ -2107,6 +2108,31 @@ impl BajangApp {
             },
         );
 
+        let show_manual = self.strategies_home.show_manual_params;
+        let customize_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+            this.strategies_home.toggle_manual_params();
+            cx.notify();
+        });
+        let customize_pill = div()
+            .id("strategies-customize-toggle")
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .bg(if show_manual { ACCENT } else { ROW_ALT })
+            .border_1()
+            .border_color(if show_manual { ACCENT } else { BORDER })
+            .text_color(if show_manual { ACCENT_DARK } else { MUTED })
+            .child(if show_manual {
+                "Customize ▾"
+            } else {
+                "Customize"
+            })
+            .on_click(customize_listener);
+
         let cur_run_mode = self.strategies_home.run_mode;
         let run_mode_pills = RunMode::ALL.iter().copied().fold(
             div().flex().flex_row().items_center().gap_1(),
@@ -2136,6 +2162,37 @@ impl BajangApp {
             },
         );
 
+        let header_stage_pills = self.strategies_home.has_breakout_selected().then(|| {
+            let cur_stage = self.strategies_home.breakout_params.filter_stage;
+            FilterStage::ALL.iter().copied().fold(
+                div().flex().flex_row().items_center().gap_1(),
+                |row, stage| {
+                    let selected = cur_stage == stage;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.set_filter_stage(stage);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("home-header-stage-{}", stage.as_str()))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(stage.label())
+                            .on_click(listener),
+                    )
+                },
+            )
+        });
+
         let can_run = self.strategies_home.can_run_report();
         let is_running = matches!(self.strategies_home.run_state, RunState::Running);
         let run_button = div()
@@ -2162,6 +2219,7 @@ impl BajangApp {
 
         let cur_sort = self.strategies_home.sort_by;
         let cur_equity_view = self.strategies_home.equity_view;
+        let cur_profitable_only = self.strategies_home.profitable_only;
 
         let reports_block = match &self.strategies_home.run_state {
             RunState::Idle => empty_report_state(),
@@ -2173,7 +2231,7 @@ impl BajangApp {
                 .border_color(BORDER)
                 .text_xs()
                 .text_color(MUTED)
-                .child("Running backtest report via quant sidecar…"),
+                .child("Running backtest sweep via quant sidecar…"),
             RunState::Error(err) => status_banner(
                 DOWN_BG,
                 DOWN_FG,
@@ -2184,6 +2242,66 @@ impl BajangApp {
                 .text_color(MUTED)
                 .child("Report completed with no results."),
             RunState::Done(results) => {
+                let filtered = filter_and_sort_reports(results, cur_sort, cur_profitable_only);
+                let count_label =
+                    format_report_count_label(filtered.shown, filtered.total, cur_profitable_only);
+
+                let profitable_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.strategies_home.set_profitable_only(true);
+                    cx.notify();
+                });
+                let show_all_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.strategies_home.set_profitable_only(false);
+                    cx.notify();
+                });
+                let filter_pills = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id("report-filter-profitable")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if cur_profitable_only { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if cur_profitable_only { ACCENT } else { BORDER })
+                            .text_color(if cur_profitable_only {
+                                ACCENT_DARK
+                            } else {
+                                MUTED
+                            })
+                            .child("Profitable Only")
+                            .on_click(profitable_listener),
+                    )
+                    .child(
+                        div()
+                            .id("report-filter-all")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if !cur_profitable_only { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if !cur_profitable_only { ACCENT } else { BORDER })
+                            .text_color(if !cur_profitable_only {
+                                ACCENT_DARK
+                            } else {
+                                MUTED
+                            })
+                            .child("Show All")
+                            .on_click(show_all_listener),
+                    );
+
                 let sort_pills = ReportSort::ALL.iter().copied().fold(
                     div().flex().flex_row().flex_wrap().items_center().gap_1(),
                     |row, sort| {
@@ -2253,22 +2371,48 @@ impl BajangApp {
                             .flex_row()
                             .flex_wrap()
                             .items_center()
-                            .gap_1p5()
+                            .gap_2()
+                            .child(filter_pills)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(MUTED)
+                                            .whitespace_nowrap()
+                                            .child("Sort"),
+                                    )
+                                    .child(sort_pills),
+                            )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(MUTED)
                                     .whitespace_nowrap()
-                                    .child("Sort"),
-                            )
-                            .child(sort_pills),
+                                    .child(count_label),
+                            ),
                     )
                     .child(equity_view_pills);
 
-                let sorted = sort_report_results(results, cur_sort);
-                let cards_grid = sorted.into_iter().fold(
-                    div().flex().flex_row().flex_wrap().gap_2(),
-                    |grid, (idx, result)| {
+                let cards_content = if cur_profitable_only && filtered.shown == 0 {
+                    div()
+                        .p_4()
+                        .rounded_lg()
+                        .bg(CARD)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_xs()
+                        .text_color(MUTED)
+                        .child(empty_profitable_message(filtered.total))
+                } else {
+                    filtered.items.into_iter().fold(
+                        div().flex().flex_row().flex_wrap().gap_2(),
+                        |grid, (idx, result)| {
                         let metrics = extract_report_metrics(&result.summary);
                         let robustness = extract_robustness_stats(&result.robustness);
                         let pnl_color = match metrics.pnl_value {
@@ -2299,7 +2443,9 @@ impl BajangApp {
                         };
                         let card = div()
                             .id(format!("report-card-{idx}"))
-                            .w(px(360.))
+                            .flex_1()
+                            .min_w(px(290.))
+                            .max_w(px(440.))
                             .flex()
                             .flex_col()
                             .gap_2()
@@ -2404,14 +2550,15 @@ impl BajangApp {
                             );
                         grid.child(card)
                     },
-                );
+                    )
+                };
 
                 div()
                     .flex()
                     .flex_col()
                     .gap_2()
                     .child(controls_bar)
-                    .child(cards_grid)
+                    .child(cards_content)
             }
         };
 
@@ -3019,19 +3166,7 @@ impl BajangApp {
             .border_b_1()
             .border_color(BORDER)
             .child(heading)
-            .child(strategies_block);
-
-        if !param_cards.is_empty() {
-            section = section.child(
-                param_cards
-                    .into_iter()
-                    .fold(div().flex().flex_row().flex_wrap().gap_2(), |row, card| {
-                        row.child(card)
-                    }),
-            );
-        }
-
-        section
+            .child(strategies_block)
             .child(
                 div()
                     .flex()
@@ -3045,13 +3180,57 @@ impl BajangApp {
                         div()
                             .flex()
                             .flex_row()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(run_mode_pills)
+                            .when_some(header_stage_pills, |row, pills| row.child(pills))
+                            .child(customize_pill)
                             .child(run_button),
                     ),
-            )
-            .child(reports_block)
+            );
+
+        if show_manual {
+            let mode_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .p_2p5()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(MUTED)
+                        .child("Run Mode"),
+                )
+                .child(run_mode_pills);
+
+            let mut customize_panel = div()
+                .id("strategies-customize-panel")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(mode_row);
+
+            if !param_cards.is_empty() {
+                customize_panel = customize_panel.child(
+                    param_cards
+                        .into_iter()
+                        .fold(div().flex().flex_row().flex_wrap().gap_2(), |row, card| {
+                            row.child(card)
+                        }),
+                );
+            }
+
+            section = section.child(customize_panel);
+        }
+
+        section.child(reports_block)
     }
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> Div {
