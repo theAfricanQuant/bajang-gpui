@@ -54,6 +54,118 @@ pub enum RunState {
     Error(String),
 }
 
+/// Available ATR window presets for Volatility Breakout.
+pub const ATR_WINDOWS: &[u32] = &[5, 10, 14, 20, 40];
+/// Available Offset (k) presets for Volatility Breakout.
+pub const OFFSET_K_VALUES: &[f64] = &[0.25, 0.5, 0.75, 1.0];
+/// Available IB duration presets (in bars) for Initial Balance.
+pub const IB_BARS_OPTIONS: &[u32] = &[6, 12, 18];
+/// Available stop presets (multiples of IB range R) for Initial Balance.
+pub const STOP_R_OPTIONS: &[f64] = &[0.0, 0.25, 0.5];
+
+/// Entry mode for the Initial Balance strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IbMode {
+    Breakout,
+    Reversal,
+    Both,
+}
+
+impl IbMode {
+    pub const ALL: &'static [Self] = &[Self::Breakout, Self::Reversal, Self::Both];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Breakout => "breakout",
+            Self::Reversal => "reversal",
+            Self::Both => "both",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Breakout => "Breakout",
+            Self::Reversal => "Reversal",
+            Self::Both => "Both",
+        }
+    }
+}
+
+/// Strategy parameters for `Volatility Breakout` (`Base Price` + `Offset`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BreakoutParams {
+    pub atr_window: u32,
+    pub k: f64,
+}
+
+impl Default for BreakoutParams {
+    fn default() -> Self {
+        Self {
+            atr_window: 5,
+            k: 0.25,
+        }
+    }
+}
+
+impl BreakoutParams {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "atr_window": self.atr_window,
+            "k": self.k,
+        })
+    }
+}
+
+/// Strategy parameters for `Initial Balance` (breakouts & reversals, Bullish IB / Bearish IB).
+#[derive(Debug, Clone, PartialEq)]
+pub struct IbParams {
+    pub ib_mode: IbMode,
+    pub ib_bars: u32,
+    pub stop_r: f64,
+}
+
+impl Default for IbParams {
+    fn default() -> Self {
+        Self {
+            ib_mode: IbMode::Both,
+            ib_bars: 12,
+            stop_r: 0.25,
+        }
+    }
+}
+
+impl IbParams {
+    pub fn to_json(&self) -> Value {
+        serde_json::json!({
+            "ib_mode": self.ib_mode.as_str(),
+            "ib_bars": self.ib_bars,
+            "stop_r": self.stop_r,
+        })
+    }
+}
+
+/// Format an `Offset (k)` value for compact pill labels.
+pub fn format_k_pill(k: f64) -> String {
+    if (k - 0.5).abs() < f64::EPSILON {
+        "0.5".to_string()
+    } else if (k - 1.0).abs() < f64::EPSILON {
+        "1.0".to_string()
+    } else {
+        format!("{k:.2}")
+    }
+}
+
+/// Format a `Stop (×R)` value for compact pill labels.
+pub fn format_stop_r_pill(stop_r: f64) -> String {
+    if stop_r.abs() < f64::EPSILON {
+        "0".to_string()
+    } else if (stop_r - 0.5).abs() < f64::EPSILON {
+        "0.5".to_string()
+    } else {
+        format!("{stop_r:.2}")
+    }
+}
+
 /// Pure UI-agnostic state for the Home "Strategies & Reports" view.
 #[derive(Debug, Clone)]
 pub struct StrategiesHomeState {
@@ -61,6 +173,8 @@ pub struct StrategiesHomeState {
     pub strategies: SidecarLoadState,
     pub selected_strategies: BTreeSet<String>,
     pub selected_tickers: BTreeSet<String>,
+    pub breakout_params: BreakoutParams,
+    pub ib_params: IbParams,
     pub run_state: RunState,
     pub last_schema_version: Option<String>,
 }
@@ -80,6 +194,8 @@ impl StrategiesHomeState {
             },
             selected_strategies: BTreeSet::new(),
             selected_tickers,
+            breakout_params: BreakoutParams::default(),
+            ib_params: IbParams::default(),
             run_state: RunState::Idle,
             last_schema_version: None,
         }
@@ -142,17 +258,68 @@ impl StrategiesHomeState {
             && !matches!(self.run_state, RunState::Running)
     }
 
+    /// Returns `true` when at least one selected strategy is Volatility Breakout.
+    pub fn has_breakout_selected(&self) -> bool {
+        self.selected_strategies
+            .iter()
+            .any(|id| classify_strategy_study(id) == StudyMatch::Breakout)
+    }
+
+    /// Returns `true` when at least one selected strategy is Initial Balance.
+    pub fn has_ib_selected(&self) -> bool {
+        self.selected_strategies
+            .iter()
+            .any(|id| classify_strategy_study(id) == StudyMatch::InitialBalance)
+    }
+
+    /// Set `ATR Window` for Volatility Breakout.
+    pub fn set_atr_window(&mut self, window: u32) {
+        self.breakout_params.atr_window = window;
+    }
+
+    /// Set `Offset (k)` for Volatility Breakout.
+    pub fn set_offset_k(&mut self, k: f64) {
+        self.breakout_params.k = k;
+    }
+
+    /// Set `IB Mode` for Initial Balance.
+    pub fn set_ib_mode(&mut self, mode: IbMode) {
+        self.ib_params.ib_mode = mode;
+    }
+
+    /// Set `IB Bars` for Initial Balance.
+    pub fn set_ib_bars(&mut self, bars: u32) {
+        self.ib_params.ib_bars = bars;
+    }
+
+    /// Set `Stop (×R)` for Initial Balance.
+    pub fn set_stop_r(&mut self, stop_r: f64) {
+        self.ib_params.stop_r = stop_r;
+    }
+
     /// Build a deterministic [`EngineRequest`] from the current selection.
     pub fn build_request(&self) -> Option<EngineRequest> {
         if self.selected_strategies.is_empty() || self.selected_tickers.is_empty() {
             return None;
+        }
+        let mut params = BTreeMap::new();
+        for id in &self.selected_strategies {
+            match classify_strategy_study(id) {
+                StudyMatch::Breakout => {
+                    params.insert(id.clone(), self.breakout_params.to_json());
+                }
+                StudyMatch::InitialBalance => {
+                    params.insert(id.clone(), self.ib_params.to_json());
+                }
+                StudyMatch::None => {}
+            }
         }
         Some(EngineRequest {
             tickers: self.selected_tickers.iter().cloned().collect(),
             strategy_ids: self.selected_strategies.iter().cloned().collect(),
             date_range: None,
             session: "utc_daily".to_string(),
-            params: BTreeMap::new(),
+            params,
             ambiguity_policy: "ohlc".to_string(),
             costs: CostParams::default(),
             initial_cash: 100_000.0,
@@ -617,5 +784,117 @@ mod tests {
         assert_eq!(normalized, "Bullish IB breakout / Bearish IB fade");
         assert!(!normalized.contains("Green IB"));
         assert!(!normalized.contains("Red IB"));
+    }
+
+    #[test]
+    fn default_strategy_params_match_contract() {
+        let state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        assert_eq!(state.breakout_params.atr_window, 5);
+        assert_eq!(state.breakout_params.k, 0.25);
+        assert_eq!(
+            state.breakout_params.to_json(),
+            json!({ "atr_window": 5, "k": 0.25 })
+        );
+
+        assert_eq!(state.ib_params.ib_mode, IbMode::Both);
+        assert_eq!(state.ib_params.ib_bars, 12);
+        assert_eq!(state.ib_params.stop_r, 0.25);
+        assert_eq!(
+            state.ib_params.to_json(),
+            json!({ "ib_mode": "both", "ib_bars": 12, "stop_r": 0.25 })
+        );
+    }
+
+    #[test]
+    fn toggling_param_pills_emits_expected_engine_request_json() {
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        state.toggle_strategy("breakout");
+        state.toggle_strategy("ib");
+
+        // Defaults emitted for both selected strategies.
+        let req = state.build_request().expect("request");
+        assert_eq!(
+            req.params.get("breakout"),
+            Some(&json!({ "atr_window": 5, "k": 0.25 }))
+        );
+        assert_eq!(
+            req.params.get("ib"),
+            Some(&json!({ "ib_mode": "both", "ib_bars": 12, "stop_r": 0.25 }))
+        );
+
+        // Update all Breakout and IB pills.
+        state.set_atr_window(20);
+        state.set_offset_k(0.75);
+        state.set_ib_mode(IbMode::Reversal);
+        state.set_ib_bars(18);
+        state.set_stop_r(0.5);
+
+        let updated = state.build_request().expect("updated request");
+        assert_eq!(
+            updated.params.get("breakout"),
+            Some(&json!({ "atr_window": 20, "k": 0.75 }))
+        );
+        assert_eq!(
+            updated.params.get("ib"),
+            Some(&json!({ "ib_mode": "reversal", "ib_bars": 18, "stop_r": 0.5 }))
+        );
+    }
+
+    #[test]
+    fn switching_strategies_preserves_param_selections() {
+        let mut state = StrategiesHomeState::new(true, Some("EURUSD"));
+        state.toggle_strategy("breakout");
+        state.set_atr_window(40);
+        state.set_offset_k(1.0);
+        assert!(state.has_breakout_selected());
+        assert!(!state.has_ib_selected());
+
+        // Switch from breakout to ib.
+        state.toggle_strategy("breakout");
+        state.toggle_strategy("ib");
+        assert!(!state.has_breakout_selected());
+        assert!(state.has_ib_selected());
+
+        state.set_ib_mode(IbMode::Breakout);
+        state.set_ib_bars(6);
+        state.set_stop_r(0.0);
+
+        // Only IB params appear in request while Breakout is deselected.
+        let ib_req = state.build_request().expect("ib request");
+        assert!(!ib_req.params.contains_key("breakout"));
+        assert_eq!(
+            ib_req.params.get("ib"),
+            Some(&json!({ "ib_mode": "breakout", "ib_bars": 6, "stop_r": 0.0 }))
+        );
+
+        // Re-enable breakout and verify previous selections were preserved.
+        state.toggle_strategy("breakout");
+        let both_req = state.build_request().expect("both request");
+        assert_eq!(
+            both_req.params.get("breakout"),
+            Some(&json!({ "atr_window": 40, "k": 1.0 }))
+        );
+        assert_eq!(
+            both_req.params.get("ib"),
+            Some(&json!({ "ib_mode": "breakout", "ib_bars": 6, "stop_r": 0.0 }))
+        );
+
+        // Deselect all -> build_request returns None without panicking.
+        state.toggle_strategy("breakout");
+        state.toggle_strategy("ib");
+        assert!(!state.has_breakout_selected());
+        assert!(!state.has_ib_selected());
+        assert!(state.build_request().is_none());
+    }
+
+    #[test]
+    fn pill_label_formatting_is_compact() {
+        assert_eq!(format_k_pill(0.25), "0.25");
+        assert_eq!(format_k_pill(0.5), "0.5");
+        assert_eq!(format_k_pill(0.75), "0.75");
+        assert_eq!(format_k_pill(1.0), "1.0");
+        assert_eq!(format_stop_r_pill(0.0), "0");
+        assert_eq!(format_stop_r_pill(0.25), "0.25");
+        assert_eq!(format_stop_r_pill(0.5), "0.5");
     }
 }
