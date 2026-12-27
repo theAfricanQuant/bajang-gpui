@@ -40,14 +40,15 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
     active_strategy_title, backtest_assumptions_strip, build_chart_handoff,
-    empty_profitable_message, empty_report_state, equity_sparkline_with_view,
+    empty_profitable_message, empty_report_state, equity_sparkline_with_meta,
     extract_report_metrics, extract_robustness_stats, filter_and_sort_reports, filter_stage_badge,
-    format_k_pill, format_report_count_label, format_stop_r_pill, format_strategy_category_label,
-    normalize_ib_terminology, offline_card, param_chips_row,
-    should_show_runner, show_fortress_terminal, show_ib_workspace, show_vb_workspace,
-    verdict_badge, BasePrice, EquityView, ExitMode, FilterStage, IbMode, OffsetMode, ReportSort,
-    RunMode, RunState, SidecarLoadState, StrategiesHomeState, TradeDirection, ATR_WINDOWS,
-    IB_BARS_OPTIONS, MAX_BARS_OPTIONS, OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
+    format_compact_count_label, format_k_pill, format_stop_r_pill,
+    format_strategy_category_label, normalize_ib_terminology, offline_card, param_chips_row,
+    run_button_label, should_show_runner, show_fortress_terminal, show_ib_workspace,
+    show_vb_workspace, verdict_badge, BasePrice, CostMode, EquityView, ExitMode, FilterStage,
+    IbMode, OffsetMode, ReportSort, RunMode, RunState, SidecarLoadState, StrategiesHomeState,
+    TradeDirection, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS, OFFSET_K_VALUES,
+    STOP_R_OPTIONS, WEEKDAYS,
 };
 use theme::*;
 
@@ -2117,37 +2118,96 @@ impl BajangApp {
                     .child(active_title),
             );
 
-        let ticker_pills = FORTRESS_ASSETS.iter().fold(
-            div().flex().flex_row().flex_wrap().items_center().gap_1(),
-            |row, asset| {
-                let selected = self
-                    .strategies_home
-                    .selected_tickers
-                    .contains(asset.symbol);
-                let sym = asset.symbol;
-                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                    this.strategies_home.toggle_ticker(sym);
-                    cx.notify();
-                });
-                row.child(
-                    div()
-                        .id(format!("home-ticker-{sym}"))
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .whitespace_nowrap()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .bg(if selected { ACCENT } else { ROW_ALT })
-                        .border_1()
-                        .border_color(if selected { ACCENT } else { BORDER })
-                        .text_color(if selected { ACCENT_DARK } else { MUTED })
-                        .child(sym)
-                        .on_click(listener),
-                )
-            },
-        );
+        let active_ticker = self
+            .strategies_home
+            .active_ticker()
+            .unwrap_or("Ticker")
+            .to_string();
+        let ticker_menu_open = self.strategies_home.ticker_dropdown_open;
+        let ticker_toggle_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+            this.strategies_home.toggle_ticker_dropdown();
+            cx.notify();
+        });
+        let ticker_menu = ticker_menu_open.then(|| {
+            FORTRESS_ASSETS.iter().fold(
+                div()
+                    .id("home-ticker-menu")
+                    .occlude()
+                    .absolute()
+                    .top_full()
+                    .left_0()
+                    .mt_1()
+                    .min_w(px(132.))
+                    .flex()
+                    .flex_col()
+                    .p_1()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .rounded_md()
+                    .shadow_lg()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                |menu, asset| {
+                    let sym = asset.symbol;
+                    let selected = active_ticker == sym;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.select_single_ticker(sym);
+                        cx.notify();
+                    });
+                    menu.child(
+                        div()
+                            .id(format!("home-ticker-opt-{sym}"))
+                            .px_2p5()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(if selected {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .bg(if selected { ACCENT } else { CARD })
+                            .text_color(if selected { ACCENT_DARK } else { TEXT })
+                            .hover(|s| {
+                                if selected {
+                                    s
+                                } else {
+                                    s.bg(ROW_ALT)
+                                }
+                            })
+                            .child(sym)
+                            .on_click(listener),
+                    )
+                },
+            )
+        });
+        let ticker_dropdown = div()
+            .relative()
+            .child(
+                div()
+                    .id("home-ticker-dropdown")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(if ticker_menu_open { ACCENT } else { BORDER })
+                    .text_color(TEXT)
+                    .hover(|s| s.border_color(ACCENT))
+                    .child(format!("{active_ticker} ▾"))
+                    .on_click(ticker_toggle_listener),
+            )
+            .when_some(ticker_menu, |el, menu| el.child(deferred(menu)));
 
         let show_manual = self.strategies_home.show_manual_params;
         let customize_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
@@ -2163,14 +2223,15 @@ impl BajangApp {
             .whitespace_nowrap()
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
-            .bg(if show_manual { ACCENT } else { ROW_ALT })
+            .bg(if show_manual { NEUTRAL_BG } else { ROW_ALT })
             .border_1()
             .border_color(if show_manual { ACCENT } else { BORDER })
-            .text_color(if show_manual { ACCENT_DARK } else { MUTED })
+            .text_color(if show_manual { TEXT } else { MUTED })
+            .hover(|s| s.border_color(ACCENT).text_color(TEXT))
             .child(if show_manual {
-                "Customize ▾"
+                "Params ▾"
             } else {
-                "Customize"
+                "Params"
             })
             .on_click(customize_listener);
 
@@ -2203,30 +2264,71 @@ impl BajangApp {
             },
         );
 
+        let cur_cost_mode = self.strategies_home.cost_mode;
+        let cost_mode_segment = CostMode::ALL.iter().copied().fold(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .p_0p5()
+                .rounded_md()
+                .bg(ROW_ALT)
+                .border_1()
+                .border_color(BORDER),
+            |seg, mode| {
+                let selected = cur_cost_mode == mode;
+                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.strategies_home.set_cost_mode(mode);
+                    cx.notify();
+                });
+                seg.child(
+                    div()
+                        .id(format!("home-cost-mode-{}", mode.label()))
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                        .when(!selected, |el| el.text_color(MUTED).hover(|s| s.text_color(TEXT)))
+                        .child(mode.label())
+                        .on_click(listener),
+                )
+            },
+        );
+
         let header_stage_pills = show_vb.then(|| {
             let cur_stage = self.strategies_home.breakout_params.filter_stage;
             FilterStage::ALL.iter().copied().fold(
-                div().flex().flex_row().items_center().gap_1(),
-                |row, stage| {
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .p_0p5()
+                    .rounded_md()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER),
+                |seg, stage| {
                     let selected = cur_stage == stage;
                     let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                         this.strategies_home.set_filter_stage(stage);
                         cx.notify();
                     });
-                    row.child(
+                    seg.child(
                         div()
                             .id(format!("home-header-stage-{}", stage.as_str()))
                             .px_2()
-                            .py_1()
-                            .rounded_md()
+                            .py_0p5()
+                            .rounded_sm()
                             .cursor_pointer()
                             .whitespace_nowrap()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if selected { ACCENT } else { ROW_ALT })
-                            .border_1()
-                            .border_color(if selected { ACCENT } else { BORDER })
-                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                            .when(!selected, |el| el.text_color(MUTED).hover(|s| s.text_color(TEXT)))
                             .child(stage.label())
                             .on_click(listener),
                     )
@@ -2236,6 +2338,7 @@ impl BajangApp {
 
         let can_run = self.strategies_home.can_run_report();
         let is_running = matches!(self.strategies_home.run_state, RunState::Running);
+        let run_label = run_button_label(&self.strategies_home, is_running);
         let run_button = div()
             .id("strategies-run-report")
             .px_3()
@@ -2248,15 +2351,12 @@ impl BajangApp {
             .text_color(if can_run { ACCENT_DARK } else { MUTED })
             .when(can_run, |el| {
                 let listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.strategies_home.close_dropdowns();
                     this.run_strategies_report(cx);
                 });
                 el.cursor_pointer().on_click(listener)
             })
-            .child(if is_running {
-                "Running…"
-            } else {
-                "Run Report"
-            });
+            .child(run_label);
 
         let cur_sort = self.strategies_home.sort_by;
         let cur_equity_view = self.strategies_home.equity_view;
@@ -2285,114 +2385,148 @@ impl BajangApp {
             RunState::Done(results) => {
                 let filtered = filter_and_sort_reports(results, cur_sort, cur_profitable_only);
                 let count_label =
-                    format_report_count_label(filtered.shown, filtered.total, cur_profitable_only);
+                    format_compact_count_label(filtered.shown, filtered.total, cur_profitable_only);
 
-                let profitable_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
-                    this.strategies_home.set_profitable_only(true);
+                let profitable_listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.strategies_home.set_profitable_only(!cur_profitable_only);
                     cx.notify();
                 });
-                let show_all_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
-                    this.strategies_home.set_profitable_only(false);
+                let filter_toggle = div()
+                    .id("report-filter-profitable")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(if cur_profitable_only { ACCENT } else { ROW_ALT })
+                    .border_1()
+                    .border_color(if cur_profitable_only { ACCENT } else { BORDER })
+                    .text_color(if cur_profitable_only {
+                        ACCENT_DARK
+                    } else {
+                        MUTED
+                    })
+                    .hover(|s| {
+                        if cur_profitable_only {
+                            s
+                        } else {
+                            s.border_color(ACCENT).text_color(TEXT)
+                        }
+                    })
+                    .child("Profitable Only")
+                    .on_click(profitable_listener);
+
+                let sort_menu_open = self.strategies_home.sort_dropdown_open;
+                let sort_toggle_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.strategies_home.toggle_sort_dropdown();
                     cx.notify();
                 });
-                let filter_pills = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(
+                let sort_menu = sort_menu_open.then(|| {
+                    ReportSort::ALL.iter().copied().fold(
                         div()
-                            .id("report-filter-profitable")
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if cur_profitable_only { ACCENT } else { ROW_ALT })
+                            .id("report-sort-menu")
+                            .occlude()
+                            .absolute()
+                            .top_full()
+                            .left_0()
+                            .mt_1()
+                            .min_w(px(136.))
+                            .flex()
+                            .flex_col()
+                            .p_1()
+                            .bg(CARD)
                             .border_1()
-                            .border_color(if cur_profitable_only { ACCENT } else { BORDER })
-                            .text_color(if cur_profitable_only {
-                                ACCENT_DARK
-                            } else {
-                                MUTED
-                            })
-                            .child("Profitable Only")
-                            .on_click(profitable_listener),
+                            .border_color(BORDER)
+                            .rounded_md()
+                            .shadow_lg()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                        |menu, sort| {
+                            let selected = cur_sort == sort;
+                            let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                                this.strategies_home.select_sort(sort);
+                                cx.notify();
+                            });
+                            menu.child(
+                                div()
+                                    .id(format!("report-sort-opt-{}", sort.label()))
+                                    .px_2p5()
+                                    .py_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .whitespace_nowrap()
+                                    .text_xs()
+                                    .font_weight(if selected {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .bg(if selected { ACCENT } else { CARD })
+                                    .text_color(if selected { ACCENT_DARK } else { TEXT })
+                                    .hover(|s| {
+                                        if selected {
+                                            s
+                                        } else {
+                                            s.bg(ROW_ALT)
+                                        }
+                                    })
+                                    .child(sort.label())
+                                    .on_click(listener),
+                            )
+                        },
                     )
+                });
+                let sort_dropdown = div()
+                    .relative()
                     .child(
                         div()
-                            .id("report-filter-all")
-                            .px_2()
-                            .py_0p5()
+                            .id("report-sort-dropdown")
+                            .px_2p5()
+                            .py_1()
                             .rounded_md()
                             .cursor_pointer()
                             .whitespace_nowrap()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if !cur_profitable_only { ACCENT } else { ROW_ALT })
+                            .bg(ROW_ALT)
                             .border_1()
-                            .border_color(if !cur_profitable_only { ACCENT } else { BORDER })
-                            .text_color(if !cur_profitable_only {
-                                ACCENT_DARK
-                            } else {
-                                MUTED
-                            })
-                            .child("Show All")
-                            .on_click(show_all_listener),
-                    );
-
-                let sort_pills = ReportSort::ALL.iter().copied().fold(
-                    div().flex().flex_row().flex_wrap().items_center().gap_1(),
-                    |row, sort| {
-                        let selected = cur_sort == sort;
-                        let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                            this.strategies_home.set_sort_by(sort);
-                            cx.notify();
-                        });
-                        row.child(
-                            div()
-                                .id(format!("report-sort-{}", sort.label()))
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .text_xs()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .bg(if selected { ACCENT } else { ROW_ALT })
-                                .border_1()
-                                .border_color(if selected { ACCENT } else { BORDER })
-                                .text_color(if selected { ACCENT_DARK } else { MUTED })
-                                .child(sort.label())
-                                .on_click(listener),
-                        )
-                    },
-                );
+                            .border_color(if sort_menu_open { ACCENT } else { BORDER })
+                            .text_color(TEXT)
+                            .hover(|s| s.border_color(ACCENT))
+                            .child(format!("Sort: {} ▾", cur_sort.label()))
+                            .on_click(sort_toggle_listener),
+                    )
+                    .when_some(sort_menu, |el, menu| el.child(deferred(menu)));
 
                 let equity_view_pills = EquityView::ALL.iter().copied().fold(
-                    div().flex().flex_row().items_center().gap_1(),
-                    |row, view| {
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .p_0p5()
+                        .rounded_md()
+                        .bg(ROW_ALT)
+                        .border_1()
+                        .border_color(BORDER),
+                    |seg, view| {
                         let selected = cur_equity_view == view;
                         let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                             this.strategies_home.set_equity_view(view);
                             cx.notify();
                         });
-                        row.child(
+                        seg.child(
                             div()
                                 .id(format!("report-equity-view-{}", view.label()))
-                                .px_2()
+                                .px_2p5()
                                 .py_0p5()
-                                .rounded_md()
+                                .rounded_sm()
                                 .cursor_pointer()
                                 .whitespace_nowrap()
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .bg(if selected { ACCENT } else { ROW_ALT })
-                                .border_1()
-                                .border_color(if selected { ACCENT } else { BORDER })
-                                .text_color(if selected { ACCENT_DARK } else { MUTED })
+                                .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                                .when(!selected, |el| el.text_color(MUTED).hover(|s| s.text_color(TEXT)))
                                 .child(view.label())
                                 .on_click(listener),
                         )
@@ -2413,30 +2547,15 @@ impl BajangApp {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(filter_pills)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(MUTED)
-                                            .whitespace_nowrap()
-                                            .child("Sort"),
-                                    )
-                                    .child(sort_pills),
-                            )
+                            .child(filter_toggle)
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(MUTED)
                                     .whitespace_nowrap()
                                     .child(count_label),
-                            ),
+                            )
+                            .child(sort_dropdown),
                     )
                     .child(equity_view_pills);
 
@@ -2536,11 +2655,12 @@ impl BajangApp {
                                 &result.strategy_id,
                                 result.params.as_ref(),
                             ))
-                            .child(equity_sparkline_with_view(
+                            .child(equity_sparkline_with_meta(
                                 &result.equity,
                                 metrics.pnl_value,
                                 cur_equity_view,
                                 result.is_split_index,
+                                result.run_meta.as_ref(),
                             ))
                             .child(
                                 div()
@@ -3223,7 +3343,7 @@ impl BajangApp {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(ticker_pills)
+                    .child(ticker_dropdown)
                     .child(
                         div()
                             .flex()
@@ -3232,6 +3352,7 @@ impl BajangApp {
                             .items_center()
                             .gap_2()
                             .when_some(header_stage_pills, |row, pills| row.child(pills))
+                            .child(cost_mode_segment)
                             .child(customize_pill)
                             .child(run_button),
                     ),

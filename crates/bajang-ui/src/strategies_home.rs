@@ -483,6 +483,36 @@ impl EquityView {
     }
 }
 
+/// Quick execution cost preset for the compact toolbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CostMode {
+    #[default]
+    Gross0Pt,
+    Cfd1Pt,
+}
+
+impl CostMode {
+    pub const ALL: &'static [Self] = &[Self::Gross0Pt, Self::Cfd1Pt];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gross0Pt => "Gross 0pt",
+            Self::Cfd1Pt => "CFD 1pt",
+        }
+    }
+
+    pub fn to_cost_params(self) -> CostParams {
+        match self {
+            Self::Gross0Pt => CostParams::default(),
+            Self::Cfd1Pt => CostParams {
+                spread: 0.5,
+                slippage: 0.25,
+                commission_per_side: 0.0,
+            },
+        }
+    }
+}
+
 /// Pure UI-agnostic state for the Home "Strategies & Reports" view.
 #[derive(Debug, Clone)]
 pub struct StrategiesHomeState {
@@ -493,7 +523,10 @@ pub struct StrategiesHomeState {
     pub breakout_params: BreakoutParams,
     pub ib_params: IbParams,
     pub run_mode: RunMode,
+    pub cost_mode: CostMode,
     pub show_manual_params: bool,
+    pub ticker_dropdown_open: bool,
+    pub sort_dropdown_open: bool,
     pub profitable_only: bool,
     pub sort_by: ReportSort,
     pub equity_view: EquityView,
@@ -519,7 +552,10 @@ impl StrategiesHomeState {
             breakout_params: BreakoutParams::default(),
             ib_params: IbParams::default(),
             run_mode: RunMode::default(),
+            cost_mode: CostMode::default(),
             show_manual_params: false,
+            ticker_dropdown_open: false,
+            sort_dropdown_open: false,
             profitable_only: true,
             sort_by: ReportSort::default(),
             equity_view: EquityView::default(),
@@ -572,6 +608,8 @@ impl StrategiesHomeState {
         let changed = self.active_strategy() != Some(id) || self.selected_strategies.len() != 1;
         self.selected_strategies.clear();
         self.selected_strategies.insert(id.to_string());
+        self.ticker_dropdown_open = false;
+        self.sort_dropdown_open = false;
         if changed {
             self.show_manual_params = false;
             self.run_state = RunState::Idle;
@@ -582,6 +620,8 @@ impl StrategiesHomeState {
     pub fn back_to_strategies(&mut self) {
         self.selected_strategies.clear();
         self.show_manual_params = false;
+        self.ticker_dropdown_open = false;
+        self.sort_dropdown_open = false;
     }
 
     /// Toggle a strategy ID in the active selection.
@@ -593,10 +633,51 @@ impl StrategiesHomeState {
     }
 
     /// Toggle a ticker symbol in the active selection.
+    #[cfg(test)]
     pub fn toggle_ticker(&mut self, ticker: &str) {
         if !self.selected_tickers.remove(ticker) {
             self.selected_tickers.insert(ticker.to_string());
         }
+    }
+
+    /// Currently active ticker label for the single-select dropdown button.
+    pub fn active_ticker(&self) -> Option<&str> {
+        self.selected_tickers.iter().next().map(String::as_str)
+    }
+
+    /// Select a single ticker from the dropdown and close the menu.
+    pub fn select_single_ticker(&mut self, ticker: &str) {
+        self.selected_tickers.clear();
+        self.selected_tickers.insert(ticker.to_string());
+        self.ticker_dropdown_open = false;
+    }
+
+    /// Toggle the ticker dropdown menu (closing the sort dropdown).
+    pub fn toggle_ticker_dropdown(&mut self) {
+        self.ticker_dropdown_open = !self.ticker_dropdown_open;
+        if self.ticker_dropdown_open {
+            self.sort_dropdown_open = false;
+        }
+    }
+
+    /// Toggle the sort dropdown menu (closing the ticker dropdown).
+    pub fn toggle_sort_dropdown(&mut self) {
+        self.sort_dropdown_open = !self.sort_dropdown_open;
+        if self.sort_dropdown_open {
+            self.ticker_dropdown_open = false;
+        }
+    }
+
+    /// Select a sort order from the dropdown and close the menu.
+    pub fn select_sort(&mut self, sort: ReportSort) {
+        self.sort_by = sort;
+        self.sort_dropdown_open = false;
+    }
+
+    /// Close any open toolbar dropdowns.
+    pub fn close_dropdowns(&mut self) {
+        self.ticker_dropdown_open = false;
+        self.sort_dropdown_open = false;
     }
 
     /// Returns `true` when a report run can be started.
@@ -693,19 +774,20 @@ impl StrategiesHomeState {
         self.run_mode = mode;
     }
 
-    /// Toggle whether manual parameter pills (`Customize`) are expanded.
+    /// Set `CostMode` (`Gross 0pt` vs `CFD 1pt`).
+    pub fn set_cost_mode(&mut self, mode: CostMode) {
+        self.cost_mode = mode;
+    }
+
+    /// Toggle whether manual parameter pills (`Params`) are expanded.
     pub fn toggle_manual_params(&mut self) {
         self.show_manual_params = !self.show_manual_params;
+        self.close_dropdowns();
     }
 
     /// Toggle the `Profitable Only` / `Show All` report card filter.
     pub fn set_profitable_only(&mut self, value: bool) {
         self.profitable_only = value;
-    }
-
-    /// Set `ReportSort` ordering for Home Report Cards.
-    pub fn set_sort_by(&mut self, sort: ReportSort) {
-        self.sort_by = sort;
     }
 
     /// Set `EquityView` (`IS Only` vs `IS + OOS`) for Home Report Card sparklines.
@@ -770,7 +852,7 @@ impl StrategiesHomeState {
             session: "utc_daily".to_string(),
             params,
             ambiguity_policy: "ohlc".to_string(),
-            costs: CostParams::default(),
+            costs: self.cost_mode.to_cost_params(),
             initial_cash: 100_000.0,
         })
     }
@@ -824,6 +906,21 @@ pub fn show_ib_workspace(state: &StrategiesHomeState) -> bool {
 /// Only visible inside the focused `Initial Balance` workspace.
 pub fn show_fortress_terminal(state: &StrategiesHomeState) -> bool {
     show_ib_workspace(state)
+}
+
+/// Primary action button label for the focused strategy workspace.
+///
+/// Uses `"Run Backtest"` on `Volatility Breakout` and `"Run Report"` on
+/// `Initial Balance` (or any other strategy).
+pub fn run_button_label(state: &StrategiesHomeState, is_running: bool) -> &'static str {
+    if is_running {
+        return "Running…";
+    }
+    if show_vb_workspace(state) {
+        "Run Backtest"
+    } else {
+        "Run Report"
+    }
 }
 
 /// Human-readable title for the currently focused strategy workspace.
@@ -1092,12 +1189,50 @@ pub fn compute_split_fraction(len: usize, explicit: Option<usize>) -> Option<f32
     Some(frac.clamp(0.0, 1.0))
 }
 
-/// Compact inline equity curve sparkline for Home Report Cards with IS/OOS support.
-pub fn equity_sparkline_with_view(
+/// Return indices of finite points that establish a strictly new running equity high.
+///
+/// The initial point establishes the baseline and is never counted as a new high.
+/// Flat, falling, empty, and single-point curves cleanly return an empty vector.
+pub fn new_equity_high_indices(values: &[f64]) -> Vec<usize> {
+    let mut highs = Vec::new();
+    let mut running_max: Option<f64> = None;
+    for (idx, v) in values.iter().copied().filter(|v| v.is_finite()).enumerate() {
+        match running_max {
+            None => running_max = Some(v),
+            Some(prev) if v > prev => {
+                highs.push(idx);
+                running_max = Some(v);
+            }
+            Some(_) => {}
+        }
+    }
+    highs
+}
+
+/// Extract an optional `is_fraction` in `(0.0, 1.0)` from `StrategyRunResult::run_meta`.
+pub fn extract_is_fraction(run_meta: Option<&Value>) -> Option<f64> {
+    let m = run_meta?.as_object()?;
+    m.get("is_fraction")
+        .or_else(|| m.get("train_fraction"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
+}
+
+/// Format the top-left badge label for `IS Only` sparkline views (e.g. `"IS (70%)"`).
+pub fn format_is_badge_label(run_meta: Option<&Value>) -> String {
+    let frac = extract_is_fraction(run_meta).unwrap_or(0.7);
+    let pct = (frac * 100.0).round() as u32;
+    format!("IS ({pct}%)")
+}
+
+/// Compact inline equity curve sparkline for Home Report Cards with IS/OOS support,
+/// OOS background shading, new-equity-high dots, and an IS ending-equity dot.
+pub fn equity_sparkline_with_meta(
     equity: &Value,
     pnl_override: Option<f64>,
     equity_view: EquityView,
     is_split_index: Option<usize>,
+    run_meta: Option<&Value>,
 ) -> Div {
     let raw_values = extract_equity_values(equity);
     let values: &[f64] = match equity_view {
@@ -1132,6 +1267,25 @@ pub fn equity_sparkline_with_view(
         EquityView::IsOnly => None,
     };
 
+    let all_highs = new_equity_high_indices(values);
+    let high_points: Vec<(f32, f32)> = {
+        let max_dots = 36_usize;
+        let step = if all_highs.len() > max_dots {
+            all_highs.len().div_ceil(max_dots)
+        } else {
+            1
+        };
+        let last_high = all_highs.last().copied();
+        all_highs
+            .into_iter()
+            .enumerate()
+            .filter_map(|(pos, idx)| {
+                let keep = pos % step == 0 || Some(idx) == last_high;
+                keep.then(|| curve.points.get(idx).copied()).flatten()
+            })
+            .collect()
+    };
+
     let is_positive = if equity_view == EquityView::IsOnly {
         curve.is_positive
     } else {
@@ -1141,6 +1295,8 @@ pub fn equity_sparkline_with_view(
             .unwrap_or(curve.is_positive)
     };
     let line_color = if is_positive { UP_FG } else { DOWN_FG };
+    let is_only_mode = equity_view == EquityView::IsOnly;
+    let is_badge_label = format_is_badge_label(run_meta);
 
     let mut container = div()
         .relative()
@@ -1161,6 +1317,27 @@ pub fn equity_sparkline_with_view(
                     let top = f32::from(bounds.origin.y) + pad_y;
                     let w = (f32::from(bounds.size.width) - pad_x * 2.0).max(1.0);
                     let h = (f32::from(bounds.size.height) - pad_y * 2.0).max(1.0);
+                    let right = left + w;
+                    let box_top = f32::from(bounds.origin.y);
+                    let box_h = f32::from(bounds.size.height);
+                    let box_right = f32::from(bounds.origin.x) + f32::from(bounds.size.width);
+
+                    // Subtle shaded background tint over the OOS region in IS + OOS mode.
+                    if let Some(frac) = split_frac {
+                        let split_x = (left + frac.clamp(0.0, 1.0) * w).clamp(left, right);
+                        let oos_w = (box_right - split_x).max(0.0);
+                        if oos_w > 0.0 {
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(split_x), px(box_top)), size(px(oos_w), px(box_h))),
+                                Rgba {
+                                    r: WARN_FG.r,
+                                    g: WARN_FG.g,
+                                    b: WARN_FG.b,
+                                    a: 0.08,
+                                },
+                            ));
+                        }
+                    }
 
                     // Subtle dashed start-equity reference line.
                     let base_y = top + (1.0 - curve.baseline_y.clamp(0.0, 1.0)) * h;
@@ -1171,7 +1348,6 @@ pub fn equity_sparkline_with_view(
                         a: 0.45,
                     };
                     let mut x = left;
-                    let right = left + w;
                     let dash = 4.0_f32;
                     let gap = 3.0_f32;
                     while x < right {
@@ -1192,8 +1368,8 @@ pub fn equity_sparkline_with_view(
                             b: WARN_FG.b,
                             a: 0.65,
                         };
-                        let mut y = f32::from(bounds.origin.y) + 2.0;
-                        let bottom = f32::from(bounds.origin.y) + f32::from(bounds.size.height) - 2.0;
+                        let mut y = box_top + 2.0;
+                        let bottom = box_top + box_h - 2.0;
                         let v_dash = 3.0_f32;
                         let v_gap = 3.0_f32;
                         while y < bottom {
@@ -1232,26 +1408,64 @@ pub fn equity_sparkline_with_view(
                             window.paint_path(path, line_color);
                         }
                     }
+
+                    // New-equity-high accent dots along running peaks.
+                    let high_dot_color = Rgba {
+                        r: ACCENT.r,
+                        g: ACCENT.g,
+                        b: ACCENT.b,
+                        a: 0.92,
+                    };
+                    for &(nx, ny) in &high_points {
+                        let dx = left + nx.clamp(0.0, 1.0) * w;
+                        let dy = top + (1.0 - ny.clamp(0.0, 1.0)) * h;
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(dx - 1.5), px(dy - 1.5)), size(px(3.0), px(3.0))),
+                            high_dot_color,
+                        ));
+                    }
+
+                    // Crisp IS ending-equity dot in IS Only mode.
+                    if is_only_mode {
+                        if let Some(&(nx_end, ny_end)) = curve.points.last() {
+                            let ex = left + nx_end.clamp(0.0, 1.0) * w;
+                            let ey = top + (1.0 - ny_end.clamp(0.0, 1.0)) * h;
+                            let halo = Rgba {
+                                r: line_color.r,
+                                g: line_color.g,
+                                b: line_color.b,
+                                a: 0.30,
+                            };
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(ex - 4.5), px(ey - 4.5)), size(px(9.0), px(9.0))),
+                                halo,
+                            ));
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(ex - 2.5), px(ey - 2.5)), size(px(5.0), px(5.0))),
+                                line_color,
+                            ));
+                        }
+                    }
                 },
             )
             .size_full(),
         );
 
-    if equity_view == EquityView::IsOnly {
+    if is_only_mode {
         container = container.child(
             div()
                 .absolute()
                 .top(px(3.))
                 .left(px(6.))
                 .text_color(Rgba {
-                    r: MUTED.r,
-                    g: MUTED.g,
-                    b: MUTED.b,
-                    a: 0.75,
+                    r: ACCENT.r,
+                    g: ACCENT.g,
+                    b: ACCENT.b,
+                    a: 0.9,
                 })
                 .text_size(px(9.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .child("IS"),
+                .child(is_badge_label),
         );
     } else if let Some(frac) = split_frac {
         let pct = (frac * 100.0).clamp(12.0, 88.0);
@@ -1281,7 +1495,7 @@ pub fn equity_sparkline_with_view(
                         r: WARN_FG.r,
                         g: WARN_FG.g,
                         b: WARN_FG.b,
-                        a: 0.85,
+                        a: 0.9,
                     })
                     .text_size(px(9.))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1290,6 +1504,17 @@ pub fn equity_sparkline_with_view(
     }
 
     container
+}
+
+/// Compact inline equity curve sparkline for Home Report Cards with IS/OOS support.
+#[allow(dead_code)]
+pub fn equity_sparkline_with_view(
+    equity: &Value,
+    pnl_override: Option<f64>,
+    equity_view: EquityView,
+    is_split_index: Option<usize>,
+) -> Div {
+    equity_sparkline_with_meta(equity, pnl_override, equity_view, is_split_index, None)
 }
 
 /// Compact inline equity curve sparkline for Home Report Cards (defaults to `IS + OOS`).
@@ -1776,11 +2001,21 @@ pub fn filter_and_sort_reports<'a>(
 }
 
 /// Subtle count label shown next to the report filter controls.
+#[cfg(test)]
 pub fn format_report_count_label(shown: usize, total: usize, profitable_only: bool) -> String {
     if profitable_only {
         format!("Showing {shown} profitable of {total} tested")
     } else {
         format!("Showing all {total} tested")
+    }
+}
+
+/// Compact count label shown next to the single `Profitable Only` toggle pill.
+pub fn format_compact_count_label(shown: usize, total: usize, profitable_only: bool) -> String {
+    if profitable_only {
+        format!("{shown} of {total} profitable")
+    } else {
+        format!("{total} tested")
     }
 }
 
@@ -3657,5 +3892,158 @@ mod tests {
                 ("Stage", "Unfiltered".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn run_button_label_matches_active_strategy() {
+        let mut state = StrategiesHomeState::new(true, Some("US500"));
+        assert_eq!(run_button_label(&state, false), "Run Report");
+        assert_eq!(run_button_label(&state, true), "Running…");
+
+        state.focus_strategy("volatility_breakout");
+        assert_eq!(run_button_label(&state, false), "Run Backtest");
+        assert_eq!(run_button_label(&state, true), "Running…");
+
+        state.focus_strategy("ib_breakout");
+        assert_eq!(run_button_label(&state, false), "Run Report");
+        assert_eq!(run_button_label(&state, true), "Running…");
+    }
+
+    #[test]
+    fn is_only_crops_and_rescales_while_is_plus_oos_spans_full_curve() {
+        // IS portion climbs 100 -> 110 -> 120; OOS jumps sharply to 200.
+        let equity = vec![100.0, 110.0, 120.0, 115.0, 200.0];
+        let is_slice = slice_is_equity(&equity, Some(3));
+        assert_eq!(is_slice, &[100.0, 110.0, 120.0]);
+
+        let is_curve = normalize_equity_points(is_slice).expect("IS curve");
+        assert_eq!(is_curve.points.len(), 3);
+        // Horizontal and vertical ranges fill the entire [0.0, 1.0] box.
+        assert!((is_curve.points[0].0 - 0.0).abs() < 1e-6);
+        assert!((is_curve.points[2].0 - 1.0).abs() < 1e-6);
+        assert!((is_curve.points[0].1 - 0.0).abs() < 1e-6);
+        assert!((is_curve.points[2].1 - 1.0).abs() < 1e-6);
+
+        let full_curve = normalize_equity_points(&equity).expect("full curve");
+        assert_eq!(full_curve.points.len(), 5);
+        assert!((full_curve.points[0].0 - 0.0).abs() < 1e-6);
+        assert!((full_curve.points[4].0 - 1.0).abs() < 1e-6);
+        // Index 2 (120.0) is only 0.2 on full scale vs 1.0 on cropped IS scale.
+        assert!((full_curve.points[2].1 - 0.2).abs() < 1e-6);
+
+        // IS badge label uses run_meta.is_fraction when present, defaults to 70%.
+        assert_eq!(format_is_badge_label(None), "IS (70%)");
+        assert_eq!(
+            format_is_badge_label(Some(&json!({ "is_fraction": 0.65 }))),
+            "IS (65%)"
+        );
+        assert_eq!(
+            format_is_badge_label(Some(&json!({ "is_fraction": 1.5 }))),
+            "IS (70%)"
+        );
+    }
+
+    #[test]
+    fn new_equity_high_indices_handles_peaks_and_edge_cases() {
+        assert_eq!(new_equity_high_indices(&[]), Vec::<usize>::new());
+        assert_eq!(new_equity_high_indices(&[100.0]), Vec::<usize>::new());
+        assert_eq!(
+            new_equity_high_indices(&[100.0, 100.0, 100.0]),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            new_equity_high_indices(&[100.0, 90.0, 80.0, 85.0]),
+            Vec::<usize>::new()
+        );
+        // Negative-only rising curve still tracks strictly increasing peaks.
+        assert_eq!(
+            new_equity_high_indices(&[-500.0, -300.0, -400.0, -100.0, -100.0, -50.0]),
+            vec![1, 3, 5]
+        );
+        // Non-finite values are skipped cleanly so indices match finite points.
+        assert_eq!(
+            new_equity_high_indices(&[100.0, f64::NAN, 120.0, 110.0, f64::INFINITY, 150.0]),
+            vec![1, 3]
+        );
+    }
+
+    #[test]
+    fn cost_mode_serializes_exact_cost_params_in_engine_request() {
+        assert_eq!(
+            serde_json::to_value(CostMode::Gross0Pt.to_cost_params()).expect("gross json"),
+            json!({
+                "spread": 0.0,
+                "commission_per_side": 0.0,
+                "slippage": 0.0
+            })
+        );
+        assert_eq!(
+            serde_json::to_value(CostMode::Cfd1Pt.to_cost_params()).expect("cfd json"),
+            json!({
+                "spread": 0.5,
+                "commission_per_side": 0.0,
+                "slippage": 0.25
+            })
+        );
+
+        let mut state = StrategiesHomeState::new(true, Some("US500"));
+        state.focus_strategy("volatility_breakout");
+        assert_eq!(state.cost_mode, CostMode::Gross0Pt);
+        let gross_req = state.build_request().expect("gross req");
+        assert_eq!(gross_req.costs.spread, 0.0);
+        assert_eq!(gross_req.costs.slippage, 0.0);
+        assert_eq!(gross_req.costs.commission_per_side, 0.0);
+
+        state.set_cost_mode(CostMode::Cfd1Pt);
+        let cfd_req = state.build_request().expect("cfd req");
+        assert_eq!(cfd_req.costs.spread, 0.5);
+        assert_eq!(cfd_req.costs.slippage, 0.25);
+        assert_eq!(cfd_req.costs.commission_per_side, 0.0);
+    }
+
+    #[test]
+    fn dropdown_toggle_and_selection_state_transitions() {
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        state.focus_strategy("volatility_breakout");
+        assert!(!state.ticker_dropdown_open);
+        assert!(!state.sort_dropdown_open);
+        assert_eq!(state.active_ticker(), Some("XAUUSD"));
+
+        // Opening ticker dropdown closes sort dropdown.
+        state.toggle_ticker_dropdown();
+        assert!(state.ticker_dropdown_open);
+        assert!(!state.sort_dropdown_open);
+
+        state.toggle_sort_dropdown();
+        assert!(!state.ticker_dropdown_open);
+        assert!(state.sort_dropdown_open);
+
+        // Selecting a sort updates sort_by and closes menu.
+        state.select_sort(ReportSort::KRatio);
+        assert_eq!(state.sort_by, ReportSort::KRatio);
+        assert!(!state.sort_dropdown_open);
+
+        // Selecting a ticker replaces selection with single ticker and closes menu.
+        state.toggle_ticker_dropdown();
+        state.select_single_ticker("US500");
+        assert!(!state.ticker_dropdown_open);
+        assert_eq!(state.active_ticker(), Some("US500"));
+        assert_eq!(state.selected_tickers.len(), 1);
+
+        // Opening Params closes any open dropdown.
+        state.toggle_ticker_dropdown();
+        assert!(state.ticker_dropdown_open);
+        state.toggle_manual_params();
+        assert!(!state.ticker_dropdown_open);
+        assert!(!state.sort_dropdown_open);
+    }
+
+    #[test]
+    fn compact_count_label_formats_cleanly() {
+        assert_eq!(
+            format_compact_count_label(12, 16, true),
+            "12 of 16 profitable"
+        );
+        assert_eq!(format_compact_count_label(16, 16, false), "16 tested");
     }
 }
