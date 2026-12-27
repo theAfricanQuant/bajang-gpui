@@ -1520,38 +1520,184 @@ pub struct NormalizedEquityCurve {
     pub end: f64,
 }
 
+/// Maximum number of points rendered per sparkline card so GPUI never strokes
+/// huge equity curves (e.g. 1M+ bar `sweep: false` runs) on every paint frame.
+pub const MAX_SPARKLINE_POINTS: usize = 250;
+
+/// Result of chronologically min/max bucket-downsampling an equity series for sparkline rendering.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DownsampledEquity {
+    pub values: Vec<f64>,
+    pub mapped_split_index: Option<usize>,
+}
+
+fn extract_equity_value_item(item: &Value) -> Option<f64> {
+    if let Some(n) = item.as_f64() {
+        return n.is_finite().then_some(n);
+    }
+    if let Some(pair) = item.as_array() {
+        return pair
+            .get(1)
+            .or_else(|| pair.first())
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite());
+    }
+    if let Some(obj) = item.as_object() {
+        for key in ["net_equity", "equity", "gross_equity", "value", "y"] {
+            if let Some(v) = obj.get(key).and_then(Value::as_f64) {
+                if v.is_finite() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Extract finite equity values from `StrategyRunResult::equity`.
 ///
 /// Supports `bajang-quant`'s `[{ "net_equity": ... }]` objects, `[ts, val]` pairs,
 /// and plain numeric arrays.
+#[allow(dead_code)]
 pub fn extract_equity_values(equity: &Value) -> Vec<f64> {
     let Some(arr) = equity.as_array() else {
         return Vec::new();
     };
-    arr.iter()
-        .filter_map(|item| {
-            if let Some(n) = item.as_f64() {
-                return n.is_finite().then_some(n);
+    arr.iter().filter_map(extract_equity_value_item).collect()
+}
+
+fn downsample_indexed<F>(
+    len: usize,
+    get_val: F,
+    max_points: usize,
+    split_index: Option<usize>,
+) -> DownsampledEquity
+where
+    F: Fn(usize) -> Option<f64>,
+{
+    if len == 0 || max_points == 0 {
+        return DownsampledEquity {
+            values: Vec::new(),
+            mapped_split_index: split_index.map(|_| 0),
+        };
+    }
+
+    let split_raw = split_index.map(|s| s.min(len));
+
+    if len <= max_points {
+        let mut values = Vec::with_capacity(len);
+        let mut mapped_split = 0_usize;
+        for i in 0..len {
+            if let Some(v) = get_val(i) {
+                if split_raw.is_some_and(|s| i < s) {
+                    mapped_split += 1;
+                }
+                values.push(v);
             }
-            if let Some(pair) = item.as_array() {
-                return pair
-                    .get(1)
-                    .or_else(|| pair.first())
-                    .and_then(Value::as_f64)
-                    .filter(|v| v.is_finite());
+        }
+        return DownsampledEquity {
+            values,
+            mapped_split_index: split_raw.map(|_| mapped_split),
+        };
+    }
+
+    let Some((first_idx, first_val)) = (0..len).find_map(|i| get_val(i).map(|v| (i, v))) else {
+        return DownsampledEquity {
+            values: Vec::new(),
+            mapped_split_index: split_raw.map(|_| 0),
+        };
+    };
+    let (last_idx, last_val) = (first_idx..len)
+        .rev()
+        .find_map(|i| get_val(i).map(|v| (i, v)))
+        .unwrap_or((first_idx, first_val));
+
+    if first_idx == last_idx || max_points == 1 {
+        let mapped_split = split_raw.map(|s| usize::from(first_idx < s));
+        return DownsampledEquity {
+            values: vec![first_val],
+            mapped_split_index: mapped_split,
+        };
+    }
+
+    let mut values = Vec::with_capacity(max_points);
+    let mut mapped_split = 0_usize;
+    let mut push_point = |orig_idx: usize, val: f64| {
+        if split_raw.is_some_and(|s| orig_idx < s) {
+            mapped_split += 1;
+        }
+        values.push(val);
+    };
+
+    push_point(first_idx, first_val);
+
+    let buckets = (max_points.saturating_sub(2)) / 2;
+    let interior_start = first_idx + 1;
+    let interior_len = last_idx.saturating_sub(interior_start);
+
+    if buckets > 0 && interior_len > 0 {
+        for b in 0..buckets {
+            let b_start =
+                interior_start + ((b as u128 * interior_len as u128) / buckets as u128) as usize;
+            let b_end = interior_start
+                + (((b + 1) as u128 * interior_len as u128) / buckets as u128) as usize;
+            if b_start >= b_end {
+                continue;
             }
-            if let Some(obj) = item.as_object() {
-                for key in ["net_equity", "equity", "gross_equity", "value", "y"] {
-                    if let Some(v) = obj.get(key).and_then(Value::as_f64) {
-                        if v.is_finite() {
-                            return Some(v);
-                        }
-                    }
+            let mut min_pt: Option<(usize, f64)> = None;
+            let mut max_pt: Option<(usize, f64)> = None;
+            for i in b_start..b_end {
+                let Some(v) = get_val(i) else {
+                    continue;
+                };
+                if min_pt.is_none_or(|(_, mv)| v < mv) {
+                    min_pt = Some((i, v));
+                }
+                if max_pt.is_none_or(|(_, mv)| v > mv) {
+                    max_pt = Some((i, v));
                 }
             }
-            None
-        })
-        .collect()
+            match (min_pt, max_pt) {
+                (Some((min_i, min_v)), Some((max_i, max_v))) => {
+                    if min_i == max_i {
+                        push_point(min_i, min_v);
+                    } else if min_i < max_i {
+                        push_point(min_i, min_v);
+                        push_point(max_i, max_v);
+                    } else {
+                        push_point(max_i, max_v);
+                        push_point(min_i, min_v);
+                    }
+                }
+                (Some((i, v)), None) | (None, Some((i, v))) => push_point(i, v),
+                (None, None) => {}
+            }
+        }
+    }
+
+    push_point(last_idx, last_val);
+
+    DownsampledEquity {
+        values,
+        mapped_split_index: split_raw.map(|_| mapped_split),
+    }
+}
+
+/// Downsample finite equity values to at most `max_points` points using chronological
+/// min/max bucketing so the start point, end point, and intra-bucket peaks/troughs are
+/// preserved. Maps an optional `split_index` into the downsampled coordinate space.
+#[allow(dead_code)]
+pub fn downsample_for_sparkline(
+    values: &[f64],
+    max_points: usize,
+    split_index: Option<usize>,
+) -> DownsampledEquity {
+    downsample_indexed(
+        values.len(),
+        |i| values.get(i).copied().filter(|v| v.is_finite()),
+        max_points,
+        split_index,
+    )
 }
 
 /// Normalize raw equity values into clamped `[0.0, 1.0]` plotting coordinates.
@@ -1650,6 +1796,7 @@ pub fn compute_is_split_index(len: usize, explicit: Option<usize>) -> usize {
 }
 
 /// Slice raw equity values down to the In-Sample portion `values[..split]`.
+#[allow(dead_code)]
 pub fn slice_is_equity(values: &[f64], explicit: Option<usize>) -> &[f64] {
     let split = compute_is_split_index(values.len(), explicit);
     &values[..split]
@@ -1713,15 +1860,41 @@ pub fn equity_sparkline_with_meta(
     is_split_index: Option<usize>,
     run_meta: Option<&Value>,
 ) -> Div {
-    let raw_values = extract_equity_values(equity);
-    let values: &[f64] = match equity_view {
-        EquityView::IsOnly => slice_is_equity(&raw_values, is_split_index),
-        EquityView::IsPlusOos => &raw_values,
+    let (downsampled, had_raw_items) = match equity.as_array() {
+        Some(arr) => {
+            let had_any = !arr.is_empty();
+            let slice: &[Value] = match equity_view {
+                EquityView::IsOnly => {
+                    let split = compute_is_split_index(arr.len(), is_split_index);
+                    &arr[..split]
+                }
+                EquityView::IsPlusOos => arr,
+            };
+            let split_for_downsample = match equity_view {
+                EquityView::IsPlusOos => is_split_index,
+                EquityView::IsOnly => None,
+            };
+            let ds = downsample_indexed(
+                slice.len(),
+                |i| extract_equity_value_item(&slice[i]),
+                MAX_SPARKLINE_POINTS,
+                split_for_downsample,
+            );
+            (ds, had_any)
+        }
+        None => (
+            DownsampledEquity {
+                values: Vec::new(),
+                mapped_split_index: None,
+            },
+            false,
+        ),
     };
+    let values = &downsampled.values;
     let normalized = normalize_equity_points(values);
 
     let Some(curve) = normalized else {
-        let msg = if equity_view == EquityView::IsOnly && !raw_values.is_empty() {
+        let msg = if equity_view == EquityView::IsOnly && had_raw_items {
             "No IS equity points"
         } else {
             "No equity curve"
@@ -1742,7 +1915,9 @@ pub fn equity_sparkline_with_meta(
     };
 
     let split_frac = match equity_view {
-        EquityView::IsPlusOos => compute_split_fraction(curve.points.len(), is_split_index),
+        EquityView::IsPlusOos => {
+            compute_split_fraction(curve.points.len(), downsampled.mapped_split_index)
+        }
         EquityView::IsOnly => None,
     };
 
@@ -1888,15 +2063,21 @@ pub fn equity_sparkline_with_meta(
                         }
                     }
 
-                    // New-equity-high accent dots along running peaks.
+                    // New-equity-high accent dots along running peaks (with min spacing so dots never blob).
                     let high_dot_color = Rgba {
                         r: ACCENT.r,
                         g: ACCENT.g,
                         b: ACCENT.b,
                         a: 0.92,
                     };
+                    let mut last_dot_x = f32::NEG_INFINITY;
+                    let min_dot_spacing = 4.0_f32;
                     for &(nx, ny) in &high_points {
                         let dx = left + nx.clamp(0.0, 1.0) * w;
+                        if (dx - last_dot_x).abs() < min_dot_spacing {
+                            continue;
+                        }
+                        last_dot_x = dx;
                         let dy = top + (1.0 - ny.clamp(0.0, 1.0)) * h;
                         window.paint_quad(fill(
                             Bounds::new(point(px(dx - 1.5), px(dy - 1.5)), size(px(3.0), px(3.0))),
@@ -4621,6 +4802,67 @@ mod tests {
             new_equity_high_indices(&[100.0, f64::NAN, 120.0, 110.0, f64::INFINITY, 150.0]),
             vec![1, 3]
         );
+    }
+
+    #[test]
+    fn downsample_for_sparkline_caps_million_point_curve_and_preserves_extrema() {
+        let n = 1_000_000_usize;
+        let mut values: Vec<f64> = (0..n).map(|i| 100_000.0 + (i as f64) * 0.01).collect();
+        let global_min = 95_123.45;
+        let global_max = 125_678.90;
+        values[234_567] = global_min;
+        values[765_432] = global_max;
+        let start = values[0];
+        let end = values[n - 1];
+        let split_idx = 700_000_usize;
+
+        let started = std::time::Instant::now();
+        let ds = downsample_for_sparkline(&values, MAX_SPARKLINE_POINTS, Some(split_idx));
+        let elapsed = started.elapsed();
+
+        assert!(
+            ds.values.len() <= MAX_SPARKLINE_POINTS,
+            "expected <= {}, got {}",
+            MAX_SPARKLINE_POINTS,
+            ds.values.len()
+        );
+        assert_eq!(ds.values.first().copied(), Some(start));
+        assert_eq!(ds.values.last().copied(), Some(end));
+        assert!(
+            ds.values.contains(&global_min),
+            "global min {global_min} must be preserved"
+        );
+        assert!(
+            ds.values.contains(&global_max),
+            "global max {global_max} must be preserved"
+        );
+
+        let mapped_split = ds.mapped_split_index.expect("mapped split index");
+        assert!(mapped_split > 0 && mapped_split < ds.values.len());
+        let frac = compute_split_fraction(ds.values.len(), Some(mapped_split))
+            .expect("split fraction");
+        assert!(
+            (frac - 0.7).abs() < 0.02,
+            "expected mapped split fraction near 0.70, got {frac}"
+        );
+        assert!(
+            elapsed.as_secs() < 2,
+            "downsampling 1M points took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn downsample_for_sparkline_is_only_crop_stays_bounded() {
+        let n = 1_000_000_usize;
+        let values: Vec<f64> = (0..n).map(|i| 100_000.0 + (i as f64) * 0.01).collect();
+        let is_slice = slice_is_equity(&values, Some(650_000));
+        let ds = downsample_for_sparkline(is_slice, MAX_SPARKLINE_POINTS, None);
+
+        assert!(ds.values.len() <= MAX_SPARKLINE_POINTS);
+        assert_eq!(ds.values.first().copied(), Some(values[0]));
+        assert_eq!(ds.values.last().copied(), Some(values[649_999]));
+        assert_eq!(ds.mapped_split_index, None);
+        assert!(normalize_equity_points(&ds.values).is_some());
     }
 
     #[test]
