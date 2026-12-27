@@ -12,7 +12,7 @@ mod strategies_home;
 mod theme;
 
 use bajang_core::ib_stats::{compute_ib_by_color, compute_ib_stats, IbSession, Weekday};
-use bajang_core::quant_contract::{ChartPayload, StrategyRunResult};
+use bajang_core::quant_contract::ChartPayload;
 use bajang_core::quant_sidecar::QuantSidecar;
 use bajang_core::storage::{
     merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
@@ -699,10 +699,7 @@ impl BajangApp {
         .detach();
     }
 
-    fn apply_chart_handoff(&mut self, result: StrategyRunResult, cx: &mut Context<Self>) {
-        let symbols: Vec<&str> = FORTRESS_ASSETS.iter().map(|a| a.symbol).collect();
-        let handoff = build_chart_handoff(&result, &symbols);
-
+    fn apply_chart_handoff(&mut self, handoff: strategies_home::ChartHandoff, cx: &mut Context<Self>) {
         let mut asset_changed = false;
         if let Some(idx) = handoff.asset_idx {
             if self.chart.symbol_index != idx || self.stats_state.asset_idx != idx {
@@ -2963,9 +2960,16 @@ impl BajangApp {
                 Some(_) => DOWN_FG,
                 None => TEXT,
             };
-            let base_for_chart = lab.baseline.clone();
             let base_chart_listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                this.apply_chart_handoff(base_for_chart.clone(), cx);
+                let symbols: Vec<&str> = FORTRESS_ASSETS.iter().map(|a| a.symbol).collect();
+                let handoff = this
+                    .strategies_home
+                    .picked_lab
+                    .as_ref()
+                    .map(|lab| build_chart_handoff(&lab.baseline, &symbols));
+                if let Some(handoff) = handoff {
+                    this.apply_chart_handoff(handoff, cx);
+                }
             });
 
             let metric_cell_with_delta =
@@ -3181,10 +3185,21 @@ impl BajangApp {
                         Some(_) => DOWN_FG,
                         None => TEXT,
                     };
-                    let f_for_chart = (**filtered).clone();
                     let f_chart_listener =
                         cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                            this.apply_chart_handoff(f_for_chart.clone(), cx);
+                            let symbols: Vec<&str> =
+                                FORTRESS_ASSETS.iter().map(|a| a.symbol).collect();
+                            let handoff = this.strategies_home.picked_lab.as_ref().and_then(|l| {
+                                match &l.run_state {
+                                    FilterRunState::Done(filtered) => {
+                                        Some(build_chart_handoff(filtered, &symbols))
+                                    }
+                                    _ => None,
+                                }
+                            });
+                            if let Some(handoff) = handoff {
+                                this.apply_chart_handoff(handoff, cx);
+                            }
                         });
 
                     div()
@@ -3874,16 +3889,30 @@ impl BajangApp {
                         };
                         let is_vb_card =
                             classify_strategy_study(&result.strategy_id) == StudyMatch::Breakout;
-                        let result_for_pick = result.clone();
                         let pick_listener =
                             cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                                this.strategies_home.pick_card(result_for_pick.clone());
-                                cx.notify();
+                                let picked = match &this.strategies_home.run_state {
+                                    RunState::Done(results) => results.get(idx).cloned(),
+                                    _ => None,
+                                };
+                                if let Some(result) = picked {
+                                    this.strategies_home.pick_card(result);
+                                    cx.notify();
+                                }
                             });
-                        let result_for_click = result.clone();
                         let view_listener =
                             cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                                this.apply_chart_handoff(result_for_click.clone(), cx);
+                                let symbols: Vec<&str> =
+                                    FORTRESS_ASSETS.iter().map(|a| a.symbol).collect();
+                                let handoff = match &this.strategies_home.run_state {
+                                    RunState::Done(results) => results
+                                        .get(idx)
+                                        .map(|res| build_chart_handoff(res, &symbols)),
+                                    _ => None,
+                                };
+                                if let Some(handoff) = handoff {
+                                    this.apply_chart_handoff(handoff, cx);
+                                }
                             });
                         let metric_cell = |label: &'static str, value: String, color: Rgba| {
                             div()
