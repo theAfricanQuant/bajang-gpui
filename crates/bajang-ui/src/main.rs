@@ -42,7 +42,8 @@ use strategies_home::{
     build_chart_handoff, empty_profitable_message, empty_report_state, equity_sparkline_with_view,
     extract_report_metrics, extract_robustness_stats, filter_and_sort_reports, format_k_pill,
     format_report_count_label, format_stop_r_pill, format_strategy_category_label,
-    normalize_ib_terminology, offline_card, param_chips_row, verdict_badge, BasePrice, EquityView,
+    normalize_ib_terminology, offline_card, param_chips_row, should_show_runner, verdict_badge,
+    BasePrice, EquityView,
     ExitMode, FilterStage, IbMode, OffsetMode, ReportSort, RunMode, RunState, SidecarLoadState,
     StrategiesHomeState, TradeDirection, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS,
     OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
@@ -1907,6 +1908,12 @@ impl BajangApp {
     }
 
     fn render_strategies_section(&mut self, cx: &mut Context<Self>) -> Div {
+        let show_runner = should_show_runner(&self.strategies_home);
+        let subtitle = if show_runner {
+            "Select strategies and tickers — Run Report auto-sweeps parameters and ranks profitable setups."
+        } else {
+            "Pick a strategy to get started."
+        };
         let heading = div()
             .flex()
             .flex_row()
@@ -1925,12 +1932,7 @@ impl BajangApp {
                             .text_color(TEXT)
                             .child("Strategies & Reports"),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(MUTED)
-                            .child("Select strategies and tickers — Run Report auto-sweeps parameters and ranks profitable setups."),
-                    ),
+                    .child(div().text_sm().text_color(MUTED).child(subtitle)),
             );
 
         if !self.strategies_home.sidecar_available {
@@ -3166,8 +3168,13 @@ impl BajangApp {
             .border_b_1()
             .border_color(BORDER)
             .child(heading)
-            .child(strategies_block)
-            .child(
+            .child(strategies_block);
+
+        if !show_runner {
+            return section;
+        }
+
+        section = section.child(
                 div()
                     .flex()
                     .flex_row()

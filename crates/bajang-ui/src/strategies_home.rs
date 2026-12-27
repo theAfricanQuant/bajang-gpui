@@ -548,11 +548,6 @@ impl StrategiesHomeState {
     pub fn apply_strategies_result(&mut self, result: Result<Vec<StrategyDescriptor>, String>) {
         match result {
             Ok(list) => {
-                if self.selected_strategies.is_empty() {
-                    if let Some(first) = list.first() {
-                        self.selected_strategies.insert(first.id.clone());
-                    }
-                }
                 self.strategies = SidecarLoadState::Ready(list);
             }
             Err(err) => {
@@ -743,6 +738,13 @@ impl StrategiesHomeState {
             }
         }
     }
+}
+
+/// Returns `true` when the Home strategy runner (tickers, toggles, Run Report,
+/// and reports) should be expanded. Hidden on initial launch until a strategy
+/// pill/card is clicked.
+pub fn should_show_runner(state: &StrategiesHomeState) -> bool {
+    !state.selected_strategies.is_empty()
 }
 
 /// Normalized robustness verdict bucket for Report Card badges.
@@ -1886,9 +1888,16 @@ mod tests {
         ];
         state.apply_strategies_result(Ok(list));
         assert!(matches!(state.strategies, SidecarLoadState::Ready(_)));
-        // First strategy auto-selected, default ticker selected.
-        assert!(state.selected_strategies.contains("ib_retest"));
+        // No strategy auto-selected on launch; default ticker selected.
+        assert!(state.selected_strategies.is_empty());
+        assert!(!should_show_runner(&state));
         assert!(state.selected_tickers.contains("XAUUSD"));
+        assert!(!state.can_run_report());
+
+        // User selects first strategy -> runner opens up.
+        state.toggle_strategy("ib_retest");
+        assert!(state.selected_strategies.contains("ib_retest"));
+        assert!(should_show_runner(&state));
         assert!(state.can_run_report());
 
         // Toggle second strategy and another ticker.
@@ -1908,6 +1917,39 @@ mod tests {
         assert_eq!(state.last_schema_version.as_deref(), Some("0.2.0"));
         assert!(matches!(state.run_state, RunState::Done(ref r) if r.len() == 1));
         assert!(state.can_run_report());
+    }
+
+    #[test]
+    fn progressive_disclosure_launch_and_deselect() {
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        assert!(state.selected_strategies.is_empty());
+        assert!(!should_show_runner(&state));
+
+        let list = vec![
+            sample_descriptor("volatility_breakout", "Volatility Breakout", "Breakout model"),
+            sample_descriptor("ib_retest", "Initial Balance", "Bullish IB / Bearish IB"),
+        ];
+        state.apply_strategies_result(Ok(list));
+        assert!(state.selected_strategies.is_empty());
+        assert!(!should_show_runner(&state));
+
+        // Selecting a strategy opens the runner.
+        state.toggle_strategy("volatility_breakout");
+        assert!(should_show_runner(&state));
+
+        // Deselecting returns cleanly to the minimal launch view.
+        state.toggle_strategy("volatility_breakout");
+        assert!(state.selected_strategies.is_empty());
+        assert!(!should_show_runner(&state));
+
+        // With multiple selected, runner stays open until all are deselected.
+        state.toggle_strategy("volatility_breakout");
+        state.toggle_strategy("ib_retest");
+        assert!(should_show_runner(&state));
+        state.toggle_strategy("volatility_breakout");
+        assert!(should_show_runner(&state));
+        state.toggle_strategy("ib_retest");
+        assert!(!should_show_runner(&state));
     }
 
     #[test]
