@@ -7,9 +7,12 @@ mod nav_rail;
 mod overlays;
 mod persist;
 mod stats_view;
+mod strategies_home;
 mod theme;
 
 use bajang_core::ib_stats::{compute_ib_by_color, compute_ib_stats, IbSession, Weekday};
+use bajang_core::quant_contract::{ChartPayload, StrategyRunResult};
+use bajang_core::quant_sidecar::QuantSidecar;
 use bajang_core::storage::{
     merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
 };
@@ -34,6 +37,10 @@ use persist::ChartPersistState;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+use strategies_home::{
+    build_chart_handoff, extract_report_metrics, normalize_ib_terminology, offline_card,
+    verdict_badge, RunState, SidecarLoadState, StrategiesHomeState,
+};
 use theme::*;
 
 fn default_sidebars_for_view(view: AppView) -> (bool, bool) {
@@ -346,6 +353,9 @@ struct BajangApp {
     focus_handle: FocusHandle,
     stats_state: stats_view::StatsState,
     scanner_loading: Vec<(usize, StatsWindow)>,
+    quant_sidecar: QuantSidecar,
+    strategies_home: StrategiesHomeState,
+    active_chart_payload: Option<ChartPayload>,
     logo: Arc<Image>,
 }
 
@@ -448,6 +458,9 @@ impl BajangApp {
         }
         let mut stats_state = stats_view::StatsState::default();
         stats_state.session = default_session_for_symbol("XAUUSD");
+        let quant_sidecar = QuantSidecar::discover();
+        let default_ticker = nav_rail::safe_asset(chart.symbol_index).map(|asset| asset.symbol);
+        let strategies_home = StrategiesHomeState::new(quant_sidecar.is_available(), default_ticker);
         let mut app = Self {
             volatility_breakout: false,
             base_anchor: ReferenceAnchor::TodayOpen,
@@ -483,6 +496,9 @@ impl BajangApp {
             focus_handle: cx.focus_handle(),
             stats_state,
             scanner_loading: Vec::new(),
+            quant_sidecar,
+            strategies_home,
+            active_chart_payload: None,
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 BAJANG_LOGO_PNG.to_vec(),
@@ -569,6 +585,85 @@ impl BajangApp {
             });
         })
         .detach();
+    }
+
+    fn ensure_strategies_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.strategies_home.begin_load_strategies() {
+            return;
+        }
+        let sidecar = self.quant_sidecar.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { sidecar.list_strategies().map_err(|e| e.to_string()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.strategies_home.apply_strategies_result(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_strategies_report(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.strategies_home.begin_run() else {
+            return;
+        };
+        let sidecar = self.quant_sidecar.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { sidecar.run_json(&request).map_err(|e| e.to_string()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.strategies_home.apply_run_result(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_chart_handoff(&mut self, result: StrategyRunResult, cx: &mut Context<Self>) {
+        let symbols: Vec<&str> = FORTRESS_ASSETS.iter().map(|a| a.symbol).collect();
+        let handoff = build_chart_handoff(&result, &symbols);
+
+        let mut asset_changed = false;
+        if let Some(idx) = handoff.asset_idx {
+            if self.chart.symbol_index != idx || self.stats_state.asset_idx != idx {
+                self.apply_asset_session(idx);
+                asset_changed = true;
+            }
+            self.chart.symbol_index = idx;
+            self.stats_state.asset_idx = idx;
+        }
+
+        self.volatility_breakout = handoff.volatility_breakout;
+        if handoff.enable_ib_overlays {
+            self.chart.overlay_toggles.session_box = true;
+            self.chart.overlay_toggles.ib_levels = true;
+            self.chart.overlay_toggles.break_markers = true;
+        }
+        self.active_chart_payload = handoff.chart_payload;
+        self.center_view = handoff.view;
+        (self.studies_open, self.journal_open) = default_sidebars_for_view(self.center_view);
+        self.ib_dropdown_open = false;
+        self.session_pair_open = false;
+        self.base_anchor_open = false;
+        self.stretch_dropdown_open = false;
+        self.filter_dropdown_open = false;
+        self.symbol_dropdown_open = false;
+        self.chart.indicators_open = false;
+        self.chart.demarkers_open = false;
+        self.status = None;
+
+        if asset_changed {
+            self.chart.clear_raw_m5();
+            self.chart.viewport.reset();
+            self.trigger_chart_fetch(false, cx);
+        }
+        cx.notify();
     }
 
     fn save_entry(&mut self, cx: &mut Context<Self>) {
@@ -1799,7 +1894,374 @@ impl BajangApp {
             .child(body)
     }
 
+    fn render_strategies_section(&mut self, cx: &mut Context<Self>) -> Div {
+        let heading = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_xl()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(TEXT)
+                            .child("Strategies & Reports"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(MUTED)
+                            .child("Select strategies and tickers, run sidecar reports, and jump straight to the chart."),
+                    ),
+            );
+
+        if !self.strategies_home.sidecar_available {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .pb_4()
+                .border_b_1()
+                .border_color(BORDER)
+                .child(heading)
+                .child(offline_card());
+        }
+
+        let strategies_block = match &self.strategies_home.strategies {
+            SidecarLoadState::Offline => offline_card(),
+            SidecarLoadState::Idle | SidecarLoadState::Loading => div()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .text_sm()
+                .text_color(MUTED)
+                .child("Loading strategies from quant sidecar…"),
+            SidecarLoadState::Error(err) => {
+                let retry = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.ensure_strategies_loaded(cx);
+                });
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(DOWN_BG)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(DOWN_FG)
+                            .child(format!("Could not load strategies: {err}")),
+                    )
+                    .child(
+                        div()
+                            .id("strategies-retry-load")
+                            .px_2p5()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .bg(ROW_ALT)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .child("Retry")
+                            .on_click(retry),
+                    )
+            }
+            SidecarLoadState::Ready(list) if list.is_empty() => div()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .text_sm()
+                .text_color(MUTED)
+                .child("No strategies returned by sidecar."),
+            SidecarLoadState::Ready(list) => list.iter().cloned().fold(
+                div().flex().flex_row().flex_wrap().gap_2(),
+                |row, desc| {
+                    let selected = self.strategies_home.selected_strategies.contains(&desc.id);
+                    let id_for_click = desc.id.clone();
+                    let name = normalize_ib_terminology(&desc.name);
+                    let description = normalize_ib_terminology(&desc.description);
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.toggle_strategy(&id_for_click);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("home-strategy-card-{}", desc.id))
+                            .w(px(260.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .rounded_lg()
+                            .cursor_pointer()
+                            .bg(CARD)
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(TEXT)
+                                            .child(name),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(if selected { ACCENT } else { ROW_ALT })
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                                            .child(if selected { "Selected" } else { "Select" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(MUTED)
+                                    .child(description),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(NEUTRAL_FG)
+                                    .child(format!("{} · {}", desc.category, desc.id)),
+                            )
+                            .on_click(listener),
+                    )
+                },
+            ),
+        };
+
+        let ticker_pills = FORTRESS_ASSETS.iter().fold(
+            div().flex().flex_row().flex_wrap().items_center().gap_1(),
+            |row, asset| {
+                let selected = self
+                    .strategies_home
+                    .selected_tickers
+                    .contains(asset.symbol);
+                let sym = asset.symbol;
+                let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.strategies_home.toggle_ticker(sym);
+                    cx.notify();
+                });
+                row.child(
+                    div()
+                        .id(format!("home-ticker-{sym}"))
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .bg(if selected { ACCENT } else { ROW_ALT })
+                        .border_1()
+                        .border_color(if selected { ACCENT } else { BORDER })
+                        .text_color(if selected { ACCENT_DARK } else { MUTED })
+                        .child(sym)
+                        .on_click(listener),
+                )
+            },
+        );
+
+        let can_run = self.strategies_home.can_run_report();
+        let is_running = matches!(self.strategies_home.run_state, RunState::Running);
+        let run_button = div()
+            .id("strategies-run-report")
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .whitespace_nowrap()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .bg(if can_run { ACCENT } else { NEUTRAL_BG })
+            .text_color(if can_run { ACCENT_DARK } else { MUTED })
+            .when(can_run, |el| {
+                let listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.run_strategies_report(cx);
+                });
+                el.cursor_pointer().on_click(listener)
+            })
+            .child(if is_running {
+                "Running…"
+            } else {
+                "Run Report"
+            });
+
+        let reports_block = match &self.strategies_home.run_state {
+            RunState::Idle => div().text_xs().text_color(MUTED).child(
+                "Choose one or more strategies and tickers, then click Run Report.",
+            ),
+            RunState::Running => div()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .text_xs()
+                .text_color(MUTED)
+                .child("Running backtest report via quant sidecar…"),
+            RunState::Error(err) => status_banner(
+                DOWN_BG,
+                DOWN_FG,
+                format!("Report run failed: {err}"),
+            ),
+            RunState::Done(results) if results.is_empty() => div()
+                .text_xs()
+                .text_color(MUTED)
+                .child("Report completed with no results."),
+            RunState::Done(results) => results.iter().enumerate().fold(
+                div().flex().flex_row().flex_wrap().gap_2(),
+                |grid, (idx, result)| {
+                    let metrics = extract_report_metrics(&result.summary);
+                    let result_for_click = result.clone();
+                    let view_listener =
+                        cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                            this.apply_chart_handoff(result_for_click.clone(), cx);
+                        });
+                    let metric_cell = |label: &'static str, value: String| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .min_w(px(64.))
+                            .child(div().text_xs().text_color(MUTED).child(label))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(TEXT)
+                                    .child(value),
+                            )
+                    };
+                    grid.child(
+                        div()
+                            .id(format!("report-card-{idx}"))
+                            .w(px(360.))
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .p_3()
+                            .rounded_lg()
+                            .bg(CARD)
+                            .border_1()
+                            .border_color(BORDER)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(TEXT)
+                                                    .child(result.ticker.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(MUTED)
+                                                    .child(result.strategy_id.clone()),
+                                            ),
+                                    )
+                                    .child(verdict_badge(&result.verdict)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .gap_3()
+                                    .child(metric_cell("PnL", metrics.pnl))
+                                    .child(metric_cell("Win Rate", metrics.win_rate))
+                                    .child(metric_cell("NP/DD", metrics.np_dd))
+                                    .child(metric_cell("Trades", metrics.trades))
+                                    .child(metric_cell("Max DD", metrics.max_dd)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .justify_end()
+                                    .child(
+                                        div()
+                                            .id(format!("report-view-chart-{idx}"))
+                                            .px_2p5()
+                                            .py_1()
+                                            .rounded_md()
+                                            .cursor_pointer()
+                                            .bg(ACCENT)
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(ACCENT_DARK)
+                                            .child("View on Chart")
+                                            .on_click(view_listener),
+                                    ),
+                            ),
+                    )
+                },
+            ),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pb_4()
+            .border_b_1()
+            .border_color(BORDER)
+            .child(heading)
+            .child(strategies_block)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(ticker_pills)
+                    .child(run_button),
+            )
+            .child(reports_block)
+    }
+
     fn render_home(&mut self, cx: &mut Context<Self>) -> Div {
+        let strategies_section = self.render_strategies_section(cx);
         let session = self.stats_state.session;
         let window = self.stats_state.window;
         let sessions = [IbSession::Asian, IbSession::London, IbSession::NewYork]
@@ -2138,6 +2600,7 @@ impl BajangApp {
                     .flex_col()
                     .gap_4()
                     .overflow_y_scroll()
+                    .child(strategies_section)
                     .child(heading)
                     .child(
                         div()
@@ -2162,7 +2625,7 @@ impl BajangApp {
 
     fn render_nav_rail(&mut self, cx: &mut Context<Self>) -> Div {
         let mut rail = div()
-            .w(px(58.))
+            .w(px(68.))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -2173,7 +2636,7 @@ impl BajangApp {
             .border_r_1()
             .border_color(BORDER);
         for (view, label, id) in [
-            (AppView::Home, "Home", "nav-home"),
+            (AppView::Home, "Strategies", "nav-home"),
             (AppView::Chart, "Chart", "nav-chart"),
             (AppView::Stats, "Stats", "nav-stats"),
         ] {
@@ -2191,6 +2654,9 @@ impl BajangApp {
                     this.chart.indicators_open = false;
                     this.chart.demarkers_open = false;
                     this.status = None;
+                    if view == AppView::Home {
+                        this.ensure_strategies_loaded(cx);
+                    }
                     cx.notify();
                 },
             );
@@ -2242,7 +2708,7 @@ impl BajangApp {
             rail = rail.child(
                 div()
                     .id(id)
-                    .w(px(46.))
+                    .w(px(56.))
                     .h(px(48.))
                     .flex()
                     .flex_col()
