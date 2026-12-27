@@ -2402,6 +2402,113 @@ pub fn delta_badge(delta: Option<MetricDelta>) -> Option<Div> {
     )
 }
 
+/// Delta magnitude below which two finite metric values are treated as unchanged.
+const FILTER_COMPARISON_EPS: f64 = 1e-6;
+
+/// Overall comparison verdict of a Filtered Result relative to its Baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterComparison {
+    Improved,
+    Mixed,
+    Worse,
+    Same,
+}
+
+impl FilterComparison {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Improved => "Improved",
+            Self::Mixed => "Mixed",
+            Self::Worse => "Worse",
+            Self::Same => "Same",
+        }
+    }
+
+    /// `(foreground, background)` badge colors using the app palette.
+    pub fn colors(self) -> (Rgba, Rgba) {
+        match self {
+            Self::Improved => (UP_FG, UP_BG),
+            Self::Mixed => (WARN_FG, WARN_BG),
+            Self::Worse => (DOWN_FG, DOWN_BG),
+            Self::Same => (MUTED, ROW_ALT),
+        }
+    }
+}
+
+fn finite_delta(base: Option<f64>, filt: Option<f64>) -> Option<f64> {
+    let b = base.filter(|v| v.is_finite())?;
+    let f = filt.filter(|v| v.is_finite())?;
+    let d = f - b;
+    d.is_finite().then_some(d)
+}
+
+/// Compare a filtered [`StrategyRunResult`] against its baseline across
+/// `np_dd`, `max_dd`, `k_ratio`, and `net_pnl` with non-finite guards.
+pub fn filter_comparison_verdict(
+    baseline: &StrategyRunResult,
+    filtered: &StrategyRunResult,
+) -> FilterComparison {
+    let b_sum = extract_raw_summary_metrics(&baseline.summary);
+    let f_sum = extract_raw_summary_metrics(&filtered.summary);
+    let b_rob = extract_raw_robustness_metrics(&baseline.robustness);
+    let f_rob = extract_raw_robustness_metrics(&filtered.robustness);
+
+    let d_np_dd = finite_delta(b_sum.np_dd, f_sum.np_dd);
+    let d_max_dd = finite_delta(b_sum.max_dd, f_sum.max_dd);
+    let d_net_pnl = finite_delta(b_sum.net_pnl, f_sum.net_pnl);
+    let d_k_ratio = finite_delta(b_rob.k_ratio, f_rob.k_ratio);
+
+    let deltas = [d_np_dd, d_max_dd, d_net_pnl, d_k_ratio];
+    let mut any_present = false;
+    let mut all_within_eps = true;
+    for d in deltas.into_iter().flatten() {
+        any_present = true;
+        if d.abs() >= FILTER_COMPARISON_EPS {
+            all_within_eps = false;
+        }
+    }
+    if any_present && all_within_eps {
+        return FilterComparison::Same;
+    }
+    if !any_present {
+        return FilterComparison::Mixed;
+    }
+
+    let eps = FILTER_COMPARISON_EPS;
+    let np_dd_up = d_np_dd.is_some_and(|d| d > eps);
+    let np_dd_down = d_np_dd.is_some_and(|d| d < -eps);
+    let max_dd_not_worse = d_max_dd.is_some_and(|d| d <= eps);
+    let max_dd_worse = d_max_dd.is_some_and(|d| d > eps);
+    let k_ratio_up = d_k_ratio.is_some_and(|d| d > eps);
+    let net_pnl_up = d_net_pnl.is_some_and(|d| d > eps);
+    let net_pnl_down = d_net_pnl.is_some_and(|d| d < -eps);
+
+    if np_dd_up && max_dd_not_worse && (k_ratio_up || net_pnl_up) {
+        FilterComparison::Improved
+    } else if np_dd_down && (net_pnl_down || max_dd_worse) {
+        FilterComparison::Worse
+    } else {
+        FilterComparison::Mixed
+    }
+}
+
+/// Primary comparison verdict badge rendered next to the Filtered Result title.
+pub fn filter_comparison_badge(comparison: FilterComparison) -> Div {
+    let (fg, bg) = comparison.colors();
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .bg(bg)
+        .border_1()
+        .border_color(fg)
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .text_color(fg)
+        .whitespace_nowrap()
+        .child(comparison.label())
+}
+
 /// Extract display metrics from a [`StrategyRunResult::summary`] JSON object.
 pub fn extract_report_metrics(summary: &Value) -> ReportMetrics {
     let pnl_value = find_f64(summary, &["total_net_pnl", "net_pnl", "pnl", "total_pnl"])
@@ -2538,6 +2645,23 @@ pub fn verdict_badge(verdict: &str) -> Div {
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(fg)
+        .whitespace_nowrap()
+        .child(kind.label())
+}
+
+/// Secondary, muted robustness verdict badge so a primary comparison badge reads first.
+pub fn verdict_badge_muted(verdict: &str) -> Div {
+    let kind = VerdictKind::from_raw(verdict);
+    div()
+        .px_1p5()
+        .py_0p5()
+        .rounded_md()
+        .bg(ROW_ALT)
+        .border_1()
+        .border_color(BORDER)
+        .text_size(px(10.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(MUTED)
         .whitespace_nowrap()
         .child(kind.label())
 }
@@ -5422,5 +5546,159 @@ mod tests {
         assert_eq!(lab.cost_mode, CostMode::Gross0Pt);
         assert!(!lab.is_cost_basis_changed());
         assert_eq!(filter_lab_cta_label(lab), "Run Full Audit");
+    }
+
+    fn result_with_metrics(
+        net_pnl: Value,
+        np_dd: Value,
+        max_dd: Value,
+        k_ratio: Value,
+    ) -> StrategyRunResult {
+        let mut r = sample_result("XAUUSD", "volatility_breakout", "Acceptable", false);
+        r.summary = json!({
+            "total_net_pnl": net_pnl,
+            "np_dd_ratio_net": np_dd,
+            "max_drawdown_net": max_dd,
+        });
+        r.robustness = json!({
+            "core_metrics": {
+                "k_ratio": k_ratio,
+            }
+        });
+        r
+    }
+
+    #[test]
+    fn filter_comparison_improved_when_np_dd_up_dd_not_worse_and_pnl_or_k_up() {
+        let base = result_with_metrics(json!(100.0), json!(2.0), json!(50.0), json!(1.2));
+        // Both pnl and k_ratio up, max_dd lower.
+        let better_all = result_with_metrics(json!(140.0), json!(3.5), json!(40.0), json!(1.8));
+        assert_eq!(
+            filter_comparison_verdict(&base, &better_all),
+            FilterComparison::Improved
+        );
+        // max_dd equal, net_pnl down slightly, k_ratio up -> still Improved per spec.
+        let better_k_only = result_with_metrics(json!(95.0), json!(2.5), json!(50.0), json!(1.6));
+        assert_eq!(
+            filter_comparison_verdict(&base, &better_k_only),
+            FilterComparison::Improved
+        );
+        // max_dd equal, k_ratio down slightly, net_pnl up -> still Improved per spec.
+        let better_pnl_only = result_with_metrics(json!(120.0), json!(2.4), json!(50.0), json!(1.1));
+        assert_eq!(
+            filter_comparison_verdict(&base, &better_pnl_only),
+            FilterComparison::Improved
+        );
+    }
+
+    #[test]
+    fn filter_comparison_worse_when_np_dd_down_and_pnl_or_dd_worse() {
+        let base = result_with_metrics(json!(100.0), json!(2.0), json!(50.0), json!(1.2));
+        let worse_pnl = result_with_metrics(json!(70.0), json!(1.4), json!(50.0), json!(0.8));
+        assert_eq!(
+            filter_comparison_verdict(&base, &worse_pnl),
+            FilterComparison::Worse
+        );
+        let worse_dd = result_with_metrics(json!(100.0), json!(1.6), json!(65.0), json!(1.2));
+        assert_eq!(
+            filter_comparison_verdict(&base, &worse_dd),
+            FilterComparison::Worse
+        );
+    }
+
+    #[test]
+    fn filter_comparison_mixed_for_tradeoffs() {
+        let base = result_with_metrics(json!(100.0), json!(2.0), json!(50.0), json!(1.2));
+        // np_dd up, but max_dd also worse -> trade-off.
+        let np_dd_up_dd_worse =
+            result_with_metrics(json!(160.0), json!(2.3), json!(70.0), json!(1.5));
+        assert_eq!(
+            filter_comparison_verdict(&base, &np_dd_up_dd_worse),
+            FilterComparison::Mixed
+        );
+        // np_dd up and dd better, but neither k_ratio nor net_pnl improved -> trade-off.
+        let neither_k_nor_pnl =
+            result_with_metrics(json!(80.0), json!(2.2), json!(35.0), json!(1.0));
+        assert_eq!(
+            filter_comparison_verdict(&base, &neither_k_nor_pnl),
+            FilterComparison::Mixed
+        );
+        // np_dd down, but net_pnl and max_dd both unchanged/better -> trade-off.
+        let np_dd_down_only = result_with_metrics(json!(100.0), json!(1.8), json!(45.0), json!(1.2));
+        assert_eq!(
+            filter_comparison_verdict(&base, &np_dd_down_only),
+            FilterComparison::Mixed
+        );
+    }
+
+    #[test]
+    fn filter_comparison_same_within_epsilon() {
+        let base = result_with_metrics(json!(100.0), json!(2.0), json!(50.0), json!(1.2));
+        let identical = base.clone();
+        assert_eq!(
+            filter_comparison_verdict(&base, &identical),
+            FilterComparison::Same
+        );
+        let tiny_jitter = result_with_metrics(
+            json!(100.0 + 5e-7),
+            json!(2.0 - 1e-7),
+            json!(50.0 + 2e-7),
+            json!(1.2 - 4e-7),
+        );
+        assert_eq!(
+            filter_comparison_verdict(&base, &tiny_jitter),
+            FilterComparison::Same
+        );
+    }
+
+    #[test]
+    fn filter_comparison_handles_missing_and_non_finite_values() {
+        let base = result_with_metrics(json!(100.0), json!(2.0), json!(50.0), json!(1.2));
+        let missing_all = result_with_metrics(Value::Null, Value::Null, Value::Null, Value::Null);
+        assert_eq!(
+            filter_comparison_verdict(&base, &missing_all),
+            FilterComparison::Mixed
+        );
+
+        let mut inf_res = result_with_metrics(json!(120.0), json!(2.5), json!(40.0), json!(1.5));
+        inf_res.summary["np_dd_ratio_net"] = json!("Infinity");
+        assert_eq!(
+            filter_comparison_verdict(&base, &inf_res),
+            FilterComparison::Mixed
+        );
+
+        let mut nan_base = base.clone();
+        nan_base.summary["total_net_pnl"] = json!(f64::NAN);
+        let mut nan_filt = base.clone();
+        nan_filt.summary["total_net_pnl"] = json!(f64::NAN);
+        // Remaining 3 finite metrics are identical -> Same.
+        assert_eq!(
+            filter_comparison_verdict(&nan_base, &nan_filt),
+            FilterComparison::Same
+        );
+
+        // Missing k_ratio in both with identical summary metrics -> Same.
+        let b_no_k = result_with_metrics(json!(100.0), json!(2.0), json!(50.0), Value::Null);
+        let f_no_k = result_with_metrics(json!(100.0), json!(2.0), json!(50.0), Value::Null);
+        assert_eq!(
+            filter_comparison_verdict(&b_no_k, &f_no_k),
+            FilterComparison::Same
+        );
+    }
+
+    #[test]
+    fn filter_comparison_labels_and_distinct_colors() {
+        assert_eq!(FilterComparison::Improved.label(), "Improved");
+        assert_eq!(FilterComparison::Mixed.label(), "Mixed");
+        assert_eq!(FilterComparison::Worse.label(), "Worse");
+        assert_eq!(FilterComparison::Same.label(), "Same");
+        assert_ne!(
+            FilterComparison::Improved.colors(),
+            FilterComparison::Worse.colors()
+        );
+        assert_ne!(
+            FilterComparison::Mixed.colors(),
+            FilterComparison::Same.colors()
+        );
     }
 }
