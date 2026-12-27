@@ -2224,6 +2224,7 @@ fn format_win_rate(v: f64) -> String {
 }
 
 /// Visual tone for a metric delta badge comparing Filtered vs Unfiltered baseline.
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaTone {
     Positive,
@@ -2232,6 +2233,7 @@ pub enum DeltaTone {
 }
 
 /// Format style for [`compute_metric_delta`].
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeltaFormat {
     Money,
@@ -2241,6 +2243,7 @@ pub enum DeltaFormat {
 }
 
 /// Formatted delta badge comparing a Filtered metric against its Unfiltered baseline.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetricDelta {
     pub label: String,
@@ -2321,6 +2324,7 @@ pub fn extract_raw_robustness_metrics(robustness: &Value) -> RawRobustnessMetric
 /// Compute a NaN-safe formatted delta badge between `baseline` and `filtered`.
 ///
 /// Returns `None` when either value is missing or non-finite.
+#[cfg(test)]
 pub fn compute_metric_delta(
     baseline: Option<f64>,
     filtered: Option<f64>,
@@ -2380,25 +2384,48 @@ pub fn compute_metric_delta(
     Some(MetricDelta { label, tone })
 }
 
-/// Compact delta badge pill rendered next to a Filtered metric value.
-pub fn delta_badge(delta: Option<MetricDelta>) -> Option<Div> {
-    let d = delta?;
-    let (fg, bg) = match d.tone {
-        DeltaTone::Positive => (UP_FG, UP_BG),
-        DeltaTone::Negative => (DOWN_FG, DOWN_BG),
-        DeltaTone::Neutral => (NEUTRAL_FG, NEUTRAL_BG),
-    };
+/// Tiny directional indicator comparing a Filtered metric against its Unfiltered baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricDirection {
+    Up,
+    Down,
+}
+
+impl MetricDirection {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Up => "↑",
+            Self::Down => "↓",
+        }
+    }
+}
+
+/// NaN-safe direction between `baseline` and `filtered`.
+///
+/// Returns `Some(Up)` when `filtered > baseline`, `Some(Down)` when `filtered < baseline`,
+/// and `None` when either value is missing/non-finite or equal within [`FILTER_COMPARISON_EPS`].
+pub fn compute_metric_direction(
+    baseline: Option<f64>,
+    filtered: Option<f64>,
+) -> Option<MetricDirection> {
+    let diff = finite_delta(baseline, filtered)?;
+    if diff.abs() < FILTER_COMPARISON_EPS {
+        None
+    } else if diff > 0.0 {
+        Some(MetricDirection::Up)
+    } else {
+        Some(MetricDirection::Down)
+    }
+}
+
+/// Subtle arrow glyph rendered inline next to a Filtered metric value (no pill/box).
+pub fn metric_direction_arrow(direction: Option<MetricDirection>) -> Option<Div> {
+    let d = direction?;
     Some(
         div()
-            .px_1()
-            .py_0p5()
-            .rounded_sm()
-            .bg(bg)
             .text_size(px(10.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(fg)
-            .whitespace_nowrap()
-            .child(d.label),
+            .text_color(MUTED)
+            .child(d.symbol()),
     )
 }
 
@@ -5264,6 +5291,28 @@ mod tests {
             compute_metric_delta(None, Some(10.0), DeltaFormat::Ratio, true),
             None
         );
+    }
+
+    #[test]
+    fn metric_direction_arrows_and_nan_safety() {
+        assert_eq!(
+            compute_metric_direction(Some(100.0), Some(125.0)),
+            Some(MetricDirection::Up)
+        );
+        assert_eq!(
+            compute_metric_direction(Some(100.0), Some(75.0)),
+            Some(MetricDirection::Down)
+        );
+        assert_eq!(MetricDirection::Up.symbol(), "↑");
+        assert_eq!(MetricDirection::Down.symbol(), "↓");
+        assert_eq!(compute_metric_direction(Some(1.5), Some(1.5)), None);
+        assert_eq!(compute_metric_direction(Some(1.5), Some(1.5 + 1e-9)), None);
+        assert_eq!(compute_metric_direction(Some(f64::NAN), Some(1.0)), None);
+        assert_eq!(
+            compute_metric_direction(Some(1.0), Some(f64::INFINITY)),
+            None
+        );
+        assert_eq!(compute_metric_direction(None, Some(1.0)), None);
     }
 
     #[test]
