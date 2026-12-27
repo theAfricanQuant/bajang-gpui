@@ -57,6 +57,10 @@ use strategies_home::{
 };
 use theme::*;
 
+fn should_show_local_study_overlays(active_quant_snapshot: Option<&QuantChartSnapshot>) -> bool {
+    active_quant_snapshot.is_none()
+}
+
 fn default_sidebars_for_view(view: AppView) -> (bool, bool) {
     match view {
         AppView::Home | AppView::Stats => (false, false),
@@ -1961,6 +1965,8 @@ impl BajangApp {
             .then_some(self.active_quant_snapshot.clone())
             .flatten()
             .map(|snapshot| self.render_quant_snapshot_bar(&snapshot, cx));
+        let snapshot_active = self.center_view == AppView::Chart
+            && !should_show_local_study_overlays(self.active_quant_snapshot.as_ref());
         div()
             .flex_1()
             .flex()
@@ -1969,7 +1975,7 @@ impl BajangApp {
             .gap_3()
             .p_4()
             .overflow_hidden()
-            .when(self.center_view != AppView::Home, |el| {
+            .when(self.center_view != AppView::Home && !snapshot_active, |el| {
                 el.child(strategy_bar)
             })
             .when_some(snapshot_bar, |el, bar| el.child(bar))
@@ -6346,12 +6352,15 @@ impl BajangApp {
             }
             studies
         };
+        let suppress_local_studies =
+            !should_show_local_study_overlays(self.active_quant_snapshot.as_ref());
         render_chart_panel(
             &self.chart,
             active_study,
             &enabled_studies,
             def.extra,
             self.active_chart_payload.as_ref(),
+            suppress_local_studies,
             self.symbol_dropdown_open,
             if self.volatility_breakout {
                 self.vb_stretch
@@ -7146,6 +7155,9 @@ impl BajangApp {
 
 impl Render for BajangApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_studies_sidebar = self.studies_open
+            && !(self.center_view == AppView::Chart
+                && !should_show_local_study_overlays(self.active_quant_snapshot.as_ref()));
         div()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -7185,7 +7197,9 @@ impl Render for BajangApp {
                     .min_h_0()
                     .overflow_hidden()
                     .child(self.render_nav_rail(cx))
-                    .when(self.studies_open, |el| el.child(self.render_study_rail(cx)))
+                    .when(show_studies_sidebar, |el| {
+                        el.child(self.render_study_rail(cx))
+                    })
                     .child(self.render_center(cx))
                     .when(self.journal_open, |el| {
                         el.child(self.render_journal_drawer(cx))
@@ -7347,6 +7361,45 @@ mod scanner_tests {
     fn default_session_maps_japan_and_unknown_symbols() {
         assert_eq!(default_session_for_symbol("JP225"), IbSession::Asian);
         assert_eq!(default_session_for_symbol("unknown"), IbSession::London);
+    }
+
+    #[test]
+    fn quant_snapshot_suppresses_local_study_overlays_until_cleared() {
+        use crate::should_show_local_study_overlays;
+        use crate::strategies_home::QuantChartSnapshot;
+
+        let mut active_quant_snapshot: Option<QuantChartSnapshot> = Some(QuantChartSnapshot {
+            strategy_id: "volatility_breakout".to_string(),
+            strategy_label: "Volatility Breakout".to_string(),
+            ticker: "XAUUSD".to_string(),
+            params: None,
+            verdict: "Pass".to_string(),
+            filter_stage: "Filtered".to_string(),
+            active_days_label: "Mon–Fri".to_string(),
+            adx_filter_label: None,
+            cost_label: None,
+            net_pnl: None,
+            net_pnl_value: None,
+            np_dd: None,
+            win_rate: None,
+            max_dd: None,
+            trades: None,
+        });
+        let mut show_quant_overlays = true;
+
+        // Snapshot active => suppress local study overlays while keeping Quant Overlays ON.
+        assert!(!should_show_local_study_overlays(
+            active_quant_snapshot.as_ref()
+        ));
+        assert!(show_quant_overlays);
+
+        // Snapshot cleared => restore local study overlays and hide Quant Overlays.
+        active_quant_snapshot = None;
+        show_quant_overlays = false;
+        assert!(should_show_local_study_overlays(
+            active_quant_snapshot.as_ref()
+        ));
+        assert!(!show_quant_overlays);
     }
 }
 
