@@ -39,14 +39,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
-    build_chart_handoff, empty_profitable_message, empty_report_state, equity_sparkline_with_view,
-    extract_report_metrics, extract_robustness_stats, filter_and_sort_reports, format_k_pill,
-    format_report_count_label, format_stop_r_pill, format_strategy_category_label,
-    normalize_ib_terminology, offline_card, param_chips_row, should_show_runner, verdict_badge,
-    BasePrice, EquityView,
-    ExitMode, FilterStage, IbMode, OffsetMode, ReportSort, RunMode, RunState, SidecarLoadState,
-    StrategiesHomeState, TradeDirection, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS,
-    OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
+    active_strategy_title, build_chart_handoff, empty_profitable_message, empty_report_state,
+    equity_sparkline_with_view, extract_report_metrics, extract_robustness_stats,
+    filter_and_sort_reports, format_k_pill, format_report_count_label, format_stop_r_pill,
+    format_strategy_category_label, normalize_ib_terminology, offline_card, param_chips_row,
+    should_show_runner, show_fortress_terminal, show_ib_workspace, show_vb_workspace,
+    verdict_badge, BasePrice, EquityView, ExitMode, FilterStage, IbMode, OffsetMode, ReportSort,
+    RunMode, RunState, SidecarLoadState, StrategiesHomeState, TradeDirection, ATR_WINDOWS,
+    IB_BARS_OPTIONS, MAX_BARS_OPTIONS, OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
 };
 use theme::*;
 
@@ -1909,174 +1909,212 @@ impl BajangApp {
 
     fn render_strategies_section(&mut self, cx: &mut Context<Self>) -> Div {
         let show_runner = should_show_runner(&self.strategies_home);
-        let subtitle = if show_runner {
-            "Select strategies and tickers — Run Report auto-sweeps parameters and ranks profitable setups."
-        } else {
-            "Pick a strategy to get started."
-        };
+        let show_vb = show_vb_workspace(&self.strategies_home);
+        let show_ib = show_ib_workspace(&self.strategies_home);
+
+        if !show_runner {
+            let heading = div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xl()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(TEXT)
+                        .child("Strategies"),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(MUTED)
+                        .child("Pick a strategy to open its workspace."),
+                );
+
+            if !self.strategies_home.sidecar_available {
+                return div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(heading)
+                    .child(offline_card());
+            }
+
+            let strategies_block = match &self.strategies_home.strategies {
+                SidecarLoadState::Offline => offline_card(),
+                SidecarLoadState::Idle | SidecarLoadState::Loading => div()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .text_sm()
+                    .text_color(MUTED)
+                    .child("Loading strategies from quant sidecar…"),
+                SidecarLoadState::Error(err) => {
+                    let retry = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.ensure_strategies_loaded(cx);
+                    });
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .p_3()
+                        .rounded_lg()
+                        .bg(DOWN_BG)
+                        .border_1()
+                        .border_color(BORDER)
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(DOWN_FG)
+                                .child(format!("Could not load strategies: {err}")),
+                        )
+                        .child(
+                            div()
+                                .id("strategies-retry-load")
+                                .px_2p5()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(ROW_ALT)
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(TEXT)
+                                .child("Retry")
+                                .on_click(retry),
+                        )
+                }
+                SidecarLoadState::Ready(list) if list.is_empty() => div()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .text_sm()
+                    .text_color(MUTED)
+                    .child("No strategies returned by sidecar."),
+                SidecarLoadState::Ready(list) => list.iter().cloned().fold(
+                    div().flex().flex_row().flex_wrap().gap_3(),
+                    |row, desc| {
+                        let id_for_click = desc.id.clone();
+                        let name = normalize_ib_terminology(&desc.name);
+                        let description = normalize_ib_terminology(&desc.description);
+                        let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                            this.strategies_home.focus_strategy(&id_for_click);
+                            cx.notify();
+                        });
+                        row.child(
+                            div()
+                                .id(format!("home-strategy-card-{}", desc.id))
+                                .w(px(300.))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_4()
+                                .rounded_lg()
+                                .cursor_pointer()
+                                .bg(CARD)
+                                .border_1()
+                                .border_color(BORDER)
+                                .hover(|s| s.border_color(ACCENT))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(TEXT)
+                                                .child(name),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(ROW_ALT)
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(ACCENT)
+                                                .whitespace_nowrap()
+                                                .child("Open →"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(MUTED)
+                                        .child(description),
+                                )
+                                .child(
+                                    div().flex().flex_row().pt_1().child(
+                                        div()
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(NEUTRAL_BG)
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(NEUTRAL_FG)
+                                            .child(format_strategy_category_label(&desc.category)),
+                                    ),
+                                )
+                                .on_click(listener),
+                        )
+                    },
+                ),
+            };
+
+            return div()
+                .flex()
+                .flex_col()
+                .gap_4()
+                .child(heading)
+                .child(strategies_block);
+        }
+
+        let back_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+            this.strategies_home.back_to_strategies();
+            cx.notify();
+        });
+        let active_title = active_strategy_title(&self.strategies_home);
         let heading = div()
             .flex()
             .flex_row()
             .items_center()
-            .justify_between()
             .gap_3()
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(TEXT)
-                            .child("Strategies & Reports"),
-                    )
-                    .child(div().text_sm().text_color(MUTED).child(subtitle)),
-            );
-
-        if !self.strategies_home.sidecar_available {
-            return div()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .pb_4()
-                .border_b_1()
-                .border_color(BORDER)
-                .child(heading)
-                .child(offline_card());
-        }
-
-        let strategies_block = match &self.strategies_home.strategies {
-            SidecarLoadState::Offline => offline_card(),
-            SidecarLoadState::Idle | SidecarLoadState::Loading => div()
-                .p_3()
-                .rounded_lg()
-                .bg(CARD)
-                .border_1()
-                .border_color(BORDER)
-                .text_sm()
-                .text_color(MUTED)
-                .child("Loading strategies from quant sidecar…"),
-            SidecarLoadState::Error(err) => {
-                let retry = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
-                    this.ensure_strategies_loaded(cx);
-                });
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(DOWN_BG)
+                    .id("strategies-back")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .bg(ROW_ALT)
                     .border_1()
                     .border_color(BORDER)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(DOWN_FG)
-                            .child(format!("Could not load strategies: {err}")),
-                    )
-                    .child(
-                        div()
-                            .id("strategies-retry-load")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(ROW_ALT)
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(TEXT)
-                            .child("Retry")
-                            .on_click(retry),
-                    )
-            }
-            SidecarLoadState::Ready(list) if list.is_empty() => div()
-                .p_3()
-                .rounded_lg()
-                .bg(CARD)
-                .border_1()
-                .border_color(BORDER)
-                .text_sm()
-                .text_color(MUTED)
-                .child("No strategies returned by sidecar."),
-            SidecarLoadState::Ready(list) => list.iter().cloned().fold(
-                div().flex().flex_row().flex_wrap().gap_2(),
-                |row, desc| {
-                    let selected = self.strategies_home.selected_strategies.contains(&desc.id);
-                    let id_for_click = desc.id.clone();
-                    let name = normalize_ib_terminology(&desc.name);
-                    let description = normalize_ib_terminology(&desc.description);
-                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                        this.strategies_home.toggle_strategy(&id_for_click);
-                        cx.notify();
-                    });
-                    row.child(
-                        div()
-                            .id(format!("home-strategy-card-{}", desc.id))
-                            .w(px(260.))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .p_3()
-                            .rounded_lg()
-                            .cursor_pointer()
-                            .bg(CARD)
-                            .border_1()
-                            .border_color(if selected { ACCENT } else { BORDER })
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(TEXT)
-                                            .child(name),
-                                    )
-                                    .child(
-                                        div()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(if selected { ACCENT } else { ROW_ALT })
-                                            .text_xs()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(if selected { ACCENT_DARK } else { MUTED })
-                                            .child(if selected { "Selected" } else { "Select" }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(MUTED)
-                                    .child(description),
-                            )
-                            .child(
-                                div().flex().flex_row().pt_1().child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .bg(NEUTRAL_BG)
-                                        .text_xs()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(NEUTRAL_FG)
-                                        .child(format_strategy_category_label(&desc.category)),
-                                ),
-                            )
-                            .on_click(listener),
-                    )
-                },
-            ),
-        };
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT)
+                    .hover(|s| s.border_color(ACCENT))
+                    .child("← Back to Strategies")
+                    .on_click(back_listener),
+            )
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(TEXT)
+                    .child(active_title),
+            );
 
         let ticker_pills = FORTRESS_ASSETS.iter().fold(
             div().flex().flex_row().flex_wrap().items_center().gap_1(),
@@ -2164,7 +2202,7 @@ impl BajangApp {
             },
         );
 
-        let header_stage_pills = self.strategies_home.has_breakout_selected().then(|| {
+        let header_stage_pills = show_vb.then(|| {
             let cur_stage = self.strategies_home.breakout_params.filter_stage;
             FilterStage::ALL.iter().copied().fold(
                 div().flex().flex_row().items_center().gap_1(),
@@ -2565,7 +2603,7 @@ impl BajangApp {
         };
 
         let mut param_cards = Vec::new();
-        if self.strategies_home.has_breakout_selected() {
+        if show_vb {
             let cur_stage = self.strategies_home.breakout_params.filter_stage;
             let cur_base = self.strategies_home.breakout_params.base_price;
             let cur_offset_mode = self.strategies_home.breakout_params.offset_mode;
@@ -2999,7 +3037,7 @@ impl BajangApp {
             );
         }
 
-        if self.strategies_home.has_ib_selected() {
+        if show_ib {
             let cur_mode = self.strategies_home.ib_params.ib_mode;
             let cur_bars = self.strategies_home.ib_params.ib_bars;
             let cur_stop = self.strategies_home.ib_params.stop_r;
@@ -3164,15 +3202,8 @@ impl BajangApp {
             .flex()
             .flex_col()
             .gap_3()
-            .pb_4()
-            .border_b_1()
-            .border_color(BORDER)
-            .child(heading)
-            .child(strategies_block);
-
-        if !show_runner {
-            return section;
-        }
+            .when(show_ib, |el| el.pb_4().border_b_1().border_color(BORDER))
+            .child(heading);
 
         section = section.child(
                 div()
@@ -3242,6 +3273,25 @@ impl BajangApp {
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> Div {
         let strategies_section = self.render_strategies_section(cx);
+        if !show_fortress_terminal(&self.strategies_home) {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("home-scanner-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .overflow_y_scroll()
+                        .child(strategies_section),
+                );
+        }
         let session = self.stats_state.session;
         let window = self.stats_state.window;
         let sessions = [IbSession::Asian, IbSession::London, IbSession::NewYork]
