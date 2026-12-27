@@ -2060,6 +2060,9 @@ impl BajangApp {
         if let Some(wr) = snapshot.win_rate.as_ref() {
             metric_parts.push((format!("WR {wr}"), TEXT));
         }
+        if let Some(max_dd) = snapshot.max_dd.as_ref() {
+            metric_parts.push((format!("DD {max_dd}"), TEXT));
+        }
         if let Some(trades) = snapshot.trades.as_ref() {
             metric_parts.push((format!("{trades} tr"), MUTED));
         }
