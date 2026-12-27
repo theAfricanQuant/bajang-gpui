@@ -40,15 +40,16 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
     active_strategy_title, backtest_assumptions_strip, build_chart_handoff,
-    classify_strategy_study, compute_metric_delta, delta_badge, empty_profitable_message,
-    empty_report_state, equity_sparkline_with_meta, extract_raw_robustness_metrics,
-    extract_raw_summary_metrics, extract_report_metrics, extract_robustness_stats,
-    filter_and_sort_reports, filter_stage_badge, format_compact_count_label, format_k_pill,
-    format_stop_r_pill, format_strategy_category_label, normalize_ib_terminology, offline_card,
-    param_chips_row, run_button_label, should_show_runner, show_fortress_terminal,
+    classify_strategy_study, compute_metric_delta, delta_badge, dow_index_for_card,
+    dow_label_for_index, empty_profitable_message, empty_report_state, equity_sparkline_with_meta,
+    extract_adx_slice_params, extract_raw_robustness_metrics, extract_raw_summary_metrics,
+    extract_report_metrics, extract_robustness_stats, filter_and_sort_reports,
+    filter_lab_cta_label, filter_stage_badge, format_adx_slice_label, format_compact_count_label,
+    format_k_pill, format_stop_r_pill, format_strategy_category_label, normalize_ib_terminology,
+    offline_card, param_chips_row, run_button_label, should_show_runner, show_fortress_terminal,
     show_ib_workspace, show_vb_workspace, verdict_badge, AdxSmaFilterMode, BasePrice, CostMode,
-    DeltaFormat, EquityView, ExitMode, FilterRunState, FilterStage, IbMode, OffsetMode,
-    ReportSort, RunMode, RunState, SidecarLoadState, StrategiesHomeState, StudyMatch,
+    DecomposeRunState, DeltaFormat, EquityView, ExitMode, FilterRunState, FilterStage, IbMode,
+    OffsetMode, ReportSort, RunMode, RunState, SidecarLoadState, StrategiesHomeState, StudyMatch,
     TradeDirection, ADX_SMA_PERIODS, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS,
     OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
 };
@@ -654,6 +655,44 @@ impl BajangApp {
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.strategies_home.apply_filtered_run_result(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_dow_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.strategies_home.begin_dow_scan() else {
+            return;
+        };
+        let sidecar = self.quant_sidecar.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { sidecar.run_json(&request).map_err(|e| e.to_string()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.strategies_home.apply_dow_scan_result(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_adx_scan(&mut self, cx: &mut Context<Self>) {
+        let Some(request) = self.strategies_home.begin_adx_scan() else {
+            return;
+        };
+        let sidecar = self.quant_sidecar.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { sidecar.run_json(&request).map_err(|e| e.to_string()) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.strategies_home.apply_adx_scan_result(result);
                 cx.notify();
             });
         })
@@ -2145,6 +2184,47 @@ impl BajangApp {
                 },
             );
 
+            let cost_basis_changed = lab.is_cost_basis_changed();
+            let baseline_cost_chip = div()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .bg(ROW_ALT)
+                .border_1()
+                .border_color(BORDER)
+                .text_xs()
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(div().text_color(MUTED).child("Baseline:"))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(TEXT)
+                                .child(lab.baseline_cost_mode.label()),
+                        ),
+                );
+            let cost_changed_badge = || {
+                cost_basis_changed.then(|| {
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(WARN_BG)
+                        .border_1()
+                        .border_color(WARN_FG)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(WARN_FG)
+                        .whitespace_nowrap()
+                        .child("Cost basis changed")
+                })
+            };
+
             let header = div()
                 .flex()
                 .flex_col()
@@ -2194,47 +2274,246 @@ impl BajangApp {
                         )
                         .child(equity_view_pills),
                 )
-                .child(param_chips_row(
-                    &lab.baseline.strategy_id,
-                    lab.baseline.params.as_ref(),
-                ));
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .child(param_chips_row(
+                            &lab.baseline.strategy_id,
+                            lab.baseline.params.as_ref(),
+                        ))
+                        .child(baseline_cost_chip)
+                        .children(cost_changed_badge()),
+                );
 
-            let dow_pills = WEEKDAYS.iter().copied().fold(
-                div().flex().flex_row().items_center().gap_1(),
-                |row, (dow, label)| {
-                    let enabled = lab.is_dow_enabled(dow);
-                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                        if let Some(l) = this.strategies_home.picked_lab.as_mut() {
-                            l.toggle_dow(dow);
-                        }
-                        cx.notify();
-                    });
-                    row.child(
+            let compact_metric = |label: &'static str, value: String, color: Rgba| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w(px(52.))
+                    .child(
                         div()
-                            .id(format!("lab-dow-{dow}"))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
+                            .text_size(px(10.))
+                            .text_color(MUTED)
+                            .child(label),
+                    )
+                    .child(
+                        div()
                             .text_xs()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if enabled { ACCENT } else { ROW_ALT })
-                            .border_1()
-                            .border_color(if enabled { ACCENT } else { BORDER })
-                            .text_color(if enabled { ACCENT_DARK } else { MUTED })
-                            .hover(|s| {
-                                if enabled {
-                                    s
-                                } else {
-                                    s.border_color(ACCENT).text_color(TEXT)
-                                }
-                            })
-                            .child(label)
-                            .on_click(listener),
+                            .text_color(color)
+                            .whitespace_nowrap()
+                            .child(value),
                     )
-                },
-            );
+            };
+
+            // ------------------------------------ Section 1: Trading Days (5 cards)
+            let can_scan_dow = self.strategies_home.can_scan_dow();
+            let is_scanning_dow = matches!(lab.dow_scan_state, DecomposeRunState::Running);
+            let scan_dow_listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                if this.strategies_home.can_scan_dow() {
+                    this.run_dow_scan(cx);
+                }
+            });
+            let kept_days = lab.enabled_dows.iter().filter(|&&on| on).count();
+
+            let dow_body = match &lab.dow_scan_state {
+                DecomposeRunState::Idle => div()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_md()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("Click Scan Weekdays to inspect separate equity curves for Mon–Fri and drop ugly days."),
+                DecomposeRunState::Running => div()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_md()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("Scanning weekday equity curves (Mon–Fri)…"),
+                DecomposeRunState::Error(err) => status_banner(
+                    DOWN_BG,
+                    DOWN_FG,
+                    format!("Weekday scan failed: {err}"),
+                ),
+                DecomposeRunState::Done(cards) => cards.iter().enumerate().fold(
+                    div().flex().flex_row().flex_wrap().gap_2p5(),
+                    |grid, (idx, card)| {
+                        let dow = dow_index_for_card(card, idx);
+                        let day_label = dow.map(dow_label_for_index).unwrap_or("—");
+                        let kept = dow.is_none_or(|d| lab.is_dow_enabled(d));
+                        let metrics = extract_report_metrics(&card.summary);
+                        let pnl_color = match metrics.pnl_value {
+                            Some(v) if v >= 0.0 => UP_FG,
+                            Some(_) => DOWN_FG,
+                            None => TEXT,
+                        };
+                        let toggle_listener =
+                            cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                                if let (Some(d), Some(l)) =
+                                    (dow, this.strategies_home.picked_lab.as_mut())
+                                {
+                                    l.toggle_dow(d);
+                                }
+                                cx.notify();
+                            });
+
+                        grid.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(190.))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_2p5()
+                                .rounded_lg()
+                                .bg(CARD)
+                                .border_1()
+                                .border_color(if kept { BORDER } else { DOWN_BG })
+                                .when(!kept, |el| el.opacity(0.6))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(if kept { TEXT } else { MUTED })
+                                                .child(day_label),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(format!("lab-dow-card-toggle-{idx}"))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .whitespace_nowrap()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .bg(if kept { UP_BG } else { DOWN_BG })
+                                                .border_1()
+                                                .border_color(if kept { UP_FG } else { DOWN_FG })
+                                                .text_color(if kept { UP_FG } else { DOWN_FG })
+                                                .child(if kept { "Keep" } else { "Drop" })
+                                                .on_click(toggle_listener),
+                                        ),
+                                )
+                                .child(equity_sparkline_with_meta(
+                                    &card.equity,
+                                    metrics.pnl_value,
+                                    cur_equity_view,
+                                    card.is_split_index,
+                                    card.run_meta.as_ref(),
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_x_2p5()
+                                        .gap_y_1()
+                                        .child(compact_metric("Net PnL", metrics.pnl, pnl_color))
+                                        .child(compact_metric("Win Rate", metrics.win_rate, TEXT))
+                                        .child(compact_metric("NP/DD", metrics.np_dd, TEXT))
+                                        .child(compact_metric("Max DD", metrics.max_dd, TEXT))
+                                        .child(compact_metric("Trades", metrics.trades, TEXT)),
+                                ),
+                        )
+                    },
+                ),
+            };
+
+            let dow_section = div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(TEXT)
+                                        .child("1 · Trading Days"),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(ROW_ALT)
+                                        .border_1()
+                                        .border_color(BORDER)
+                                        .text_xs()
+                                        .text_color(MUTED)
+                                        .child(format!("{kept_days}/5 kept")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("lab-scan-weekdays")
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .whitespace_nowrap()
+                                .bg(if can_scan_dow { ROW_ALT } else { CARD })
+                                .border_1()
+                                .border_color(if can_scan_dow { ACCENT } else { BORDER })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if can_scan_dow { TEXT } else { MUTED })
+                                .when(can_scan_dow, |el| el.cursor_pointer())
+                                .child(if is_scanning_dow {
+                                    "Scanning…"
+                                } else {
+                                    "Scan Weekdays"
+                                })
+                                .on_click(scan_dow_listener),
+                        ),
+                )
+                .child(dow_body);
+
+            // ------------------------------------ Section 2: Adaptive ADX Slices (8 cards)
+            let can_scan_adx = self.strategies_home.can_scan_adx();
+            let is_scanning_adx = matches!(lab.adx_scan_state, DecomposeRunState::Running);
+            let scan_adx_listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                if this.strategies_home.can_scan_adx() {
+                    this.run_adx_scan(cx);
+                }
+            });
 
             let adx_mode_pills = AdxSmaFilterMode::ALL.iter().copied().fold(
                 div().flex().flex_row().items_center().gap_1(),
@@ -2312,6 +2591,263 @@ impl BajangApp {
                 )
             });
 
+            let adx_body = match &lab.adx_scan_state {
+                DecomposeRunState::Idle => div()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_md()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("Click Scan ADX Slices to compare Coiling vs Trending regimes across periods 10, 14, 20, and 30."),
+                DecomposeRunState::Running => div()
+                    .px_3()
+                    .py_2p5()
+                    .rounded_md()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("Scanning 8 adaptive ADX regime slices…"),
+                DecomposeRunState::Error(err) => status_banner(
+                    DOWN_BG,
+                    DOWN_FG,
+                    format!("ADX slice scan failed: {err}"),
+                ),
+                DecomposeRunState::Done(cards) => cards.iter().enumerate().fold(
+                    div().flex().flex_row().flex_wrap().gap_2p5(),
+                    |grid, (idx, card)| {
+                        let slice_params = extract_adx_slice_params(card);
+                        let card_title = match slice_params {
+                            Some((mode, period)) => {
+                                format_adx_slice_label(mode.as_str().unwrap_or(""), period)
+                            }
+                            None => card
+                                .params
+                                .as_ref()
+                                .and_then(|p| p.get("decompose_label"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("ADX Slice")
+                                .to_string(),
+                        };
+                        let is_selected = slice_params.is_some_and(|(m, p)| {
+                            lab.adx_sma_mode == m && lab.adx_sma_period == p
+                        });
+                        let metrics = extract_report_metrics(&card.summary);
+                        let pnl_color = match metrics.pnl_value {
+                            Some(v) if v >= 0.0 => UP_FG,
+                            Some(_) => DOWN_FG,
+                            None => TEXT,
+                        };
+                        let select_listener =
+                            cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                                if let (Some((m, p)), Some(l)) =
+                                    (slice_params, this.strategies_home.picked_lab.as_mut())
+                                {
+                                    l.toggle_adx_slice(m, p);
+                                }
+                                cx.notify();
+                            });
+
+                        grid.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(230.))
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_2p5()
+                                .rounded_lg()
+                                .bg(CARD)
+                                .border_1()
+                                .border_color(if is_selected { ACCENT } else { BORDER })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(TEXT)
+                                                .child(card_title),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(format!("lab-adx-card-select-{idx}"))
+                                                .px_2()
+                                                .py_0p5()
+                                                .rounded_md()
+                                                .cursor_pointer()
+                                                .whitespace_nowrap()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .bg(if is_selected { ACCENT } else { ROW_ALT })
+                                                .border_1()
+                                                .border_color(if is_selected {
+                                                    ACCENT
+                                                } else {
+                                                    BORDER
+                                                })
+                                                .text_color(if is_selected {
+                                                    ACCENT_DARK
+                                                } else {
+                                                    MUTED
+                                                })
+                                                .child(if is_selected {
+                                                    "Selected"
+                                                } else {
+                                                    "Select"
+                                                })
+                                                .on_click(select_listener),
+                                        ),
+                                )
+                                .child(equity_sparkline_with_meta(
+                                    &card.equity,
+                                    metrics.pnl_value,
+                                    cur_equity_view,
+                                    card.is_split_index,
+                                    card.run_meta.as_ref(),
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .gap_x_2p5()
+                                        .gap_y_1()
+                                        .child(compact_metric("Net PnL", metrics.pnl, pnl_color))
+                                        .child(compact_metric("Win Rate", metrics.win_rate, TEXT))
+                                        .child(compact_metric("NP/DD", metrics.np_dd, TEXT))
+                                        .child(compact_metric("Max DD", metrics.max_dd, TEXT))
+                                        .child(compact_metric("Trades", metrics.trades, TEXT)),
+                                ),
+                        )
+                    },
+                ),
+            };
+
+            let adx_section = div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_end()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(TEXT)
+                                        .child("2 · Adaptive ADX Regime Slices"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(MUTED)
+                                        .child("Coiling = ADX < SMA (quiet before breakout) · Trending = ADX > SMA (already moving)"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("lab-scan-adx")
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .whitespace_nowrap()
+                                .bg(if can_scan_adx { ROW_ALT } else { CARD })
+                                .border_1()
+                                .border_color(if can_scan_adx { ACCENT } else { BORDER })
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if can_scan_adx { TEXT } else { MUTED })
+                                .when(can_scan_adx, |el| el.cursor_pointer())
+                                .child(if is_scanning_adx {
+                                    "Scanning…"
+                                } else {
+                                    "Scan ADX Slices"
+                                })
+                                .on_click(scan_adx_listener),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(MUTED)
+                                .whitespace_nowrap()
+                                .child("ADX Filter"),
+                        )
+                        .child(adx_mode_pills)
+                        .children(adx_period_pills),
+                )
+                .child(adx_body);
+
+            let dow_pills = WEEKDAYS.iter().copied().fold(
+                div().flex().flex_row().items_center().gap_1(),
+                |row, (dow, label)| {
+                    let enabled = lab.is_dow_enabled(dow);
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        if let Some(l) = this.strategies_home.picked_lab.as_mut() {
+                            l.toggle_dow(dow);
+                        }
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("lab-dow-{dow}"))
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if enabled { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if enabled { ACCENT } else { BORDER })
+                            .text_color(if enabled { ACCENT_DARK } else { MUTED })
+                            .hover(|s| {
+                                if enabled {
+                                    s
+                                } else {
+                                    s.border_color(ACCENT).text_color(TEXT)
+                                }
+                            })
+                            .child(label)
+                            .on_click(listener),
+                    )
+                },
+            );
+
             let cost_pills = CostMode::ALL.iter().copied().fold(
                 div()
                     .flex()
@@ -2351,7 +2887,7 @@ impl BajangApp {
             );
 
             let can_run_filtered = self.strategies_home.can_run_filtered();
-            let is_running_filtered = matches!(lab.run_state, FilterRunState::Running);
+            let cta_label = filter_lab_cta_label(&lab);
             let run_filtered_listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                 if this.strategies_home.can_run_filtered() {
                     this.run_filtered_lab(cx);
@@ -2389,28 +2925,12 @@ impl BajangApp {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(MUTED)
                                         .whitespace_nowrap()
-                                        .child("Trading Days"),
+                                        .child("Active Days"),
                                 )
                                 .child(dow_pills),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(MUTED)
-                                        .whitespace_nowrap()
-                                        .child("ADX vs SMA"),
-                                )
-                                .child(adx_mode_pills)
-                                .children(adx_period_pills),
-                        )
-                        .child(cost_pills),
+                        .child(cost_pills)
+                        .children(cost_changed_badge()),
                 )
                 .child(
                     div()
@@ -2430,11 +2950,7 @@ impl BajangApp {
                             MUTED
                         })
                         .when(can_run_filtered, |el| el.cursor_pointer())
-                        .child(if is_running_filtered {
-                            "Running…"
-                        } else {
-                            "Run Filtered Test"
-                        })
+                        .child(cta_label)
                         .on_click(run_filtered_listener),
                 );
 
@@ -2844,6 +3360,8 @@ impl BajangApp {
                 .flex_col()
                 .gap_3()
                 .child(header)
+                .child(dow_section)
+                .child(adx_section)
                 .child(filter_bar)
                 .child(
                     div()
