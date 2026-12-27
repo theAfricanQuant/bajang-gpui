@@ -186,20 +186,29 @@ fn col<'a>(r: &'a parquet::record::Row, name: &str) -> Option<&'a Field> {
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, f)| f)
 }
+/// Resolve the local Fortress M5 Parquet file path for `symbol`.
+///
+/// Uses `dir` when provided, otherwise the `FORTRESS_M5_DIR` environment
+/// variable, otherwise the default local Fortress directory. Returns `None`
+/// for symbols not listed in [`FORTRESS_ASSETS`].
+pub fn resolve_fortress_parquet_path(symbol: &str, dir: Option<&Path>) -> Option<PathBuf> {
+    let asset = FORTRESS_ASSETS
+        .iter()
+        .find(|a| a.symbol.eq_ignore_ascii_case(symbol))?;
+    let root = dir
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::var_os("FORTRESS_M5_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_DIR));
+    Some(root.join(asset.file))
+}
+
 pub fn load_fortress_bars(
     symbol: &str,
     window: StatsWindow,
     dir: Option<&Path>,
 ) -> Result<Vec<Bar>, DataError> {
-    let asset = FORTRESS_ASSETS
-        .iter()
-        .find(|a| a.symbol.eq_ignore_ascii_case(symbol))
+    let path = resolve_fortress_parquet_path(symbol, dir)
         .ok_or_else(|| DataError::Parse(format!("unknown Fortress symbol: {symbol}")))?;
-    let root = dir
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("FORTRESS_M5_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_DIR));
-    let path = root.join(asset.file);
     let file =
         File::open(&path).map_err(|e| DataError::CacheIo(format!("{}: {e}", path.display())))?;
     let reader = SerializedFileReader::new(file).map_err(|e| DataError::Parse(e.to_string()))?;
