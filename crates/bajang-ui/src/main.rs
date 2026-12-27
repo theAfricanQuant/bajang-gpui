@@ -41,7 +41,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
     build_chart_handoff, equity_sparkline, extract_report_metrics, extract_robustness_stats,
     format_k_pill, format_stop_r_pill, normalize_ib_terminology, offline_card, verdict_badge,
-    IbMode, RunState, SidecarLoadState, StrategiesHomeState, ATR_WINDOWS, IB_BARS_OPTIONS,
+    BasePrice, ExitMode, FilterStage, IbMode, OffsetMode, RunState, SidecarLoadState,
+    StrategiesHomeState, TradeDirection, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS,
     OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
 };
 use theme::*;
@@ -2270,8 +2271,97 @@ impl BajangApp {
 
         let mut param_cards = Vec::new();
         if self.strategies_home.has_breakout_selected() {
+            let cur_stage = self.strategies_home.breakout_params.filter_stage;
+            let cur_base = self.strategies_home.breakout_params.base_price;
+            let cur_offset_mode = self.strategies_home.breakout_params.offset_mode;
             let cur_atr = self.strategies_home.breakout_params.atr_window;
             let cur_k = self.strategies_home.breakout_params.k;
+            let cur_dir = self.strategies_home.breakout_params.direction;
+            let cur_exit = self.strategies_home.breakout_params.exit_mode;
+            let cur_max_bars = self.strategies_home.breakout_params.max_bars;
+            let cur_weekend_exit = self.strategies_home.breakout_params.weekend_exit;
+
+            let stage_pills = FilterStage::ALL.iter().copied().fold(
+                div().flex().flex_row().items_center().gap_1(),
+                |row, stage| {
+                    let selected = cur_stage == stage;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.set_filter_stage(stage);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("param-stage-{}", stage.as_str()))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(stage.label())
+                            .on_click(listener),
+                    )
+                },
+            );
+            let base_price_pills = BasePrice::ALL.iter().copied().fold(
+                div().flex().flex_row().flex_wrap().items_center().gap_1(),
+                |row, base_price| {
+                    let selected = cur_base == base_price;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.set_base_price(base_price);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("param-base-{}", base_price.as_str()))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(base_price.label())
+                            .on_click(listener),
+                    )
+                },
+            );
+            let offset_mode_pills = OffsetMode::ALL.iter().copied().fold(
+                div().flex().flex_row().flex_wrap().items_center().gap_1(),
+                |row, offset_mode| {
+                    let selected = cur_offset_mode == offset_mode;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.set_offset_mode(offset_mode);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("param-offset-mode-{}", offset_mode.as_str()))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(offset_mode.label())
+                            .on_click(listener),
+                    )
+                },
+            );
             let atr_pills = ATR_WINDOWS.iter().copied().fold(
                 div().flex().flex_row().flex_wrap().items_center().gap_1(),
                 |row, window| {
@@ -2328,17 +2418,17 @@ impl BajangApp {
                     )
                 },
             );
-            let dow_pills = WEEKDAYS.iter().copied().fold(
+            let dir_pills = TradeDirection::ALL.iter().copied().fold(
                 div().flex().flex_row().flex_wrap().items_center().gap_1(),
-                |row, (dow, label)| {
-                    let selected = self.strategies_home.breakout_params.is_dow_enabled(dow);
+                |row, direction| {
+                    let selected = cur_dir == direction;
                     let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                        this.strategies_home.toggle_breakout_dow(dow);
+                        this.strategies_home.set_direction(direction);
                         cx.notify();
                     });
                     row.child(
                         div()
-                            .id(format!("param-dow-{dow}"))
+                            .id(format!("param-dir-{}", direction.as_str()))
                             .px_2()
                             .py_0p5()
                             .rounded_md()
@@ -2350,11 +2440,231 @@ impl BajangApp {
                             .border_1()
                             .border_color(if selected { ACCENT } else { BORDER })
                             .text_color(if selected { ACCENT_DARK } else { MUTED })
-                            .child(label)
+                            .child(direction.label())
                             .on_click(listener),
                     )
                 },
             );
+            let mut exit_row = ExitMode::ALL.iter().copied().fold(
+                div().flex().flex_row().flex_wrap().items_center().gap_1(),
+                |row, exit_mode| {
+                    let selected = cur_exit == exit_mode;
+                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                        this.strategies_home.set_exit_mode(exit_mode);
+                        cx.notify();
+                    });
+                    row.child(
+                        div()
+                            .id(format!("param-exit-{}", exit_mode.as_str()))
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .whitespace_nowrap()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .bg(if selected { ACCENT } else { ROW_ALT })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(exit_mode.label())
+                            .on_click(listener),
+                    )
+                },
+            );
+            if cur_exit == ExitMode::MaxBars {
+                let max_bars_pills = MAX_BARS_OPTIONS.iter().copied().fold(
+                    div().flex().flex_row().flex_wrap().items_center().gap_1(),
+                    |row, bars| {
+                        let selected = cur_max_bars == bars;
+                        let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                            this.strategies_home.set_max_bars(bars);
+                            cx.notify();
+                        });
+                        row.child(
+                            div()
+                                .id(format!("param-max-bars-{bars}"))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .bg(if selected { ACCENT } else { ROW_ALT })
+                                .border_1()
+                                .border_color(if selected { ACCENT } else { BORDER })
+                                .text_color(if selected { ACCENT_DARK } else { MUTED })
+                                .child(bars.to_string())
+                                .on_click(listener),
+                        )
+                    },
+                );
+                exit_row = exit_row.child(max_bars_pills);
+            }
+            let weekend_exit_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                this.strategies_home.toggle_weekend_exit();
+                cx.notify();
+            });
+            let weekend_exit_pill = div()
+                .id("param-weekend-exit")
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .cursor_pointer()
+                .whitespace_nowrap()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .bg(if cur_weekend_exit { ACCENT } else { ROW_ALT })
+                .border_1()
+                .border_color(if cur_weekend_exit { ACCENT } else { BORDER })
+                .text_color(if cur_weekend_exit { ACCENT_DARK } else { MUTED })
+                .child("Weekend Exit")
+                .on_click(weekend_exit_listener);
+
+            let mut controls_row = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(MUTED)
+                                .whitespace_nowrap()
+                                .child("Base Price"),
+                        )
+                        .child(base_price_pills),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(MUTED)
+                                .whitespace_nowrap()
+                                .child("Offset Mode"),
+                        )
+                        .child(offset_mode_pills),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(MUTED)
+                                .whitespace_nowrap()
+                                .child("ATR Window"),
+                        )
+                        .child(atr_pills),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(MUTED)
+                                .whitespace_nowrap()
+                                .child("Offset (k)"),
+                        )
+                        .child(k_pills),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(MUTED)
+                                .whitespace_nowrap()
+                                .child("Direction"),
+                        )
+                        .child(dir_pills),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(MUTED)
+                                .whitespace_nowrap()
+                                .child("Exit"),
+                        )
+                        .child(exit_row)
+                        .child(weekend_exit_pill),
+                );
+
+            if cur_stage == FilterStage::Filtered {
+                let dow_pills = WEEKDAYS.iter().copied().fold(
+                    div().flex().flex_row().flex_wrap().items_center().gap_1(),
+                    |row, (dow, label)| {
+                        let selected = self.strategies_home.breakout_params.is_dow_enabled(dow);
+                        let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                            this.strategies_home.toggle_breakout_dow(dow);
+                            cx.notify();
+                        });
+                        row.child(
+                            div()
+                                .id(format!("param-dow-{dow}"))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .bg(if selected { ACCENT } else { ROW_ALT })
+                                .border_1()
+                                .border_color(if selected { ACCENT } else { BORDER })
+                                .text_color(if selected { ACCENT_DARK } else { MUTED })
+                                .child(label)
+                                .on_click(listener),
+                        )
+                    },
+                );
+                controls_row = controls_row.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(MUTED)
+                                .whitespace_nowrap()
+                                .child("Trading Days"),
+                        )
+                        .child(dow_pills),
+                );
+            }
+
             param_cards.push(
                 div()
                     .id("params-panel-breakout")
@@ -2368,64 +2678,29 @@ impl BajangApp {
                     .border_color(BORDER)
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(TEXT)
-                            .child("Volatility Breakout · Base Price + Offset"),
-                    )
-                    .child(
-                        div()
                             .flex()
                             .flex_row()
                             .flex_wrap()
                             .items_center()
-                            .gap_3()
+                            .justify_between()
+                            .gap_2()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(MUTED)
-                                            .whitespace_nowrap()
-                                            .child("ATR Window"),
-                                    )
-                                    .child(atr_pills),
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(TEXT)
+                                    .child(match cur_stage {
+                                        FilterStage::Unfiltered => {
+                                            "Unfiltered Strategy · Base Price + Offset"
+                                        }
+                                        FilterStage::Filtered => {
+                                            "Filtered Strategy · Base Price + Offset"
+                                        }
+                                    }),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(MUTED)
-                                            .whitespace_nowrap()
-                                            .child("Offset (k)"),
-                                    )
-                                    .child(k_pills),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(MUTED)
-                                            .whitespace_nowrap()
-                                            .child("Days"),
-                                    )
-                                    .child(dow_pills),
-                            ),
-                    ),
+                            .child(stage_pills),
+                    )
+                    .child(controls_row),
             );
         }
 

@@ -60,6 +60,8 @@ pub enum RunState {
 pub const ATR_WINDOWS: &[u32] = &[5, 10, 14, 20, 40];
 /// Available Offset (k) presets for Volatility Breakout.
 pub const OFFSET_K_VALUES: &[f64] = &[0.25, 0.5, 0.75, 1.0];
+/// Available `Max Bars` presets when `ExitMode::MaxBars` is selected.
+pub const MAX_BARS_OPTIONS: &[u32] = &[3, 5, 8, 10];
 /// Trading weekday pills for `Volatility Breakout` matching `bajang-quant`'s
 /// `weekday.num_days_from_monday()` numbering (`0=Mon .. 4=Fri`, `5=Sat`, `6=Sun`).
 pub const WEEKDAYS: &[(u8, &str)] = &[
@@ -73,6 +75,151 @@ pub const WEEKDAYS: &[(u8, &str)] = &[
 pub const IB_BARS_OPTIONS: &[u32] = &[6, 12, 18];
 /// Available stop presets (multiples of IB range R) for Initial Balance.
 pub const STOP_R_OPTIONS: &[f64] = &[0.0, 0.25, 0.5];
+
+/// 2-stage research workflow toggle for `Volatility Breakout`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterStage {
+    Unfiltered,
+    Filtered,
+}
+
+impl FilterStage {
+    pub const ALL: &'static [Self] = &[Self::Unfiltered, Self::Filtered];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unfiltered => "unfiltered",
+            Self::Filtered => "filtered",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unfiltered => "Unfiltered",
+            Self::Filtered => "Filtered",
+        }
+    }
+}
+
+/// Anchor price used to compute breakout entry thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BasePrice {
+    SessionOpen,
+    PrevClose,
+    PrevHigh,
+    PrevLow,
+}
+
+impl BasePrice {
+    pub const ALL: &'static [Self] = &[
+        Self::SessionOpen,
+        Self::PrevClose,
+        Self::PrevHigh,
+        Self::PrevLow,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SessionOpen => "session_open",
+            Self::PrevClose => "prev_close",
+            Self::PrevHigh => "prev_high",
+            Self::PrevLow => "prev_low",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SessionOpen => "Session Open",
+            Self::PrevClose => "Prev Close",
+            Self::PrevHigh => "Prev High",
+            Self::PrevLow => "Prev Low",
+        }
+    }
+}
+
+/// Volatility offset calculation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffsetMode {
+    Atr,
+    PrevRange,
+    Sheldon,
+    Crabel,
+}
+
+impl OffsetMode {
+    pub const ALL: &'static [Self] = &[Self::Atr, Self::PrevRange, Self::Sheldon, Self::Crabel];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Atr => "atr",
+            Self::PrevRange => "prev_range",
+            Self::Sheldon => "sheldon",
+            Self::Crabel => "crabel",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Atr => "ATR",
+            Self::PrevRange => "Prev Range",
+            Self::Sheldon => "Sheldon",
+            Self::Crabel => "Crabel",
+        }
+    }
+}
+
+/// Trade direction filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TradeDirection {
+    Both,
+    Long,
+    Short,
+}
+
+impl TradeDirection {
+    pub const ALL: &'static [Self] = &[Self::Both, Self::Long, Self::Short];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Both => "both",
+            Self::Long => "long",
+            Self::Short => "short",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Both => "Both",
+            Self::Long => "Long",
+            Self::Short => "Short",
+        }
+    }
+}
+
+/// Exit timing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitMode {
+    Eod,
+    MaxBars,
+}
+
+impl ExitMode {
+    pub const ALL: &'static [Self] = &[Self::Eod, Self::MaxBars];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eod => "eod",
+            Self::MaxBars => "max_bars",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Eod => "EOD",
+            Self::MaxBars => "Max Bars",
+        }
+    }
+}
 
 /// Entry mode for the Initial Balance strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,18 +252,33 @@ impl IbMode {
 /// Strategy parameters for `Volatility Breakout` (`Base Price` + `Offset`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BreakoutParams {
+    pub filter_stage: FilterStage,
+    pub base_price: BasePrice,
+    pub offset_mode: OffsetMode,
     pub atr_window: u32,
     pub k: f64,
+    pub direction: TradeDirection,
+    pub exit_mode: ExitMode,
+    pub max_bars: u32,
+    pub weekend_exit: bool,
     /// Enabled trading weekdays indexed by `weekday.num_days_from_monday()`
     /// (`0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri`). All 5 enabled by default.
+    /// Only emitted when `filter_stage == FilterStage::Filtered`.
     pub enabled_dows: [bool; 5],
 }
 
 impl Default for BreakoutParams {
     fn default() -> Self {
         Self {
+            filter_stage: FilterStage::Unfiltered,
+            base_price: BasePrice::SessionOpen,
+            offset_mode: OffsetMode::Atr,
             atr_window: 5,
             k: 0.25,
+            direction: TradeDirection::Both,
+            exit_mode: ExitMode::Eod,
+            max_bars: 5,
+            weekend_exit: false,
             enabled_dows: [true; 5],
         }
     }
@@ -149,11 +311,40 @@ impl BreakoutParams {
 
     pub fn to_json(&self) -> Value {
         let mut obj = serde_json::Map::new();
+        obj.insert(
+            "filter_stage".to_string(),
+            serde_json::json!(self.filter_stage.as_str()),
+        );
+        obj.insert(
+            "base_price".to_string(),
+            serde_json::json!(self.base_price.as_str()),
+        );
+        obj.insert(
+            "offset_mode".to_string(),
+            serde_json::json!(self.offset_mode.as_str()),
+        );
         obj.insert("atr_window".to_string(), serde_json::json!(self.atr_window));
         obj.insert("k".to_string(), serde_json::json!(self.k));
-        let excluded = self.exclude_dows();
-        if !excluded.is_empty() {
-            obj.insert("exclude_dows".to_string(), serde_json::json!(excluded));
+        obj.insert(
+            "direction".to_string(),
+            serde_json::json!(self.direction.as_str()),
+        );
+        obj.insert(
+            "exit_mode".to_string(),
+            serde_json::json!(self.exit_mode.as_str()),
+        );
+        if self.exit_mode == ExitMode::MaxBars {
+            obj.insert("max_bars".to_string(), serde_json::json!(self.max_bars));
+        }
+        obj.insert(
+            "weekend_exit".to_string(),
+            serde_json::json!(self.weekend_exit),
+        );
+        if self.filter_stage == FilterStage::Filtered {
+            let excluded = self.exclude_dows();
+            if !excluded.is_empty() {
+                obj.insert("exclude_dows".to_string(), serde_json::json!(excluded));
+            }
         }
         Value::Object(obj)
     }
@@ -315,6 +506,21 @@ impl StrategiesHomeState {
             .any(|id| classify_strategy_study(id) == StudyMatch::InitialBalance)
     }
 
+    /// Set `Filter Stage` (`unfiltered` | `filtered`) for Volatility Breakout.
+    pub fn set_filter_stage(&mut self, stage: FilterStage) {
+        self.breakout_params.filter_stage = stage;
+    }
+
+    /// Set `Base Price` for Volatility Breakout.
+    pub fn set_base_price(&mut self, base_price: BasePrice) {
+        self.breakout_params.base_price = base_price;
+    }
+
+    /// Set `Offset Mode` for Volatility Breakout.
+    pub fn set_offset_mode(&mut self, offset_mode: OffsetMode) {
+        self.breakout_params.offset_mode = offset_mode;
+    }
+
     /// Set `ATR Window` for Volatility Breakout.
     pub fn set_atr_window(&mut self, window: u32) {
         self.breakout_params.atr_window = window;
@@ -323,6 +529,26 @@ impl StrategiesHomeState {
     /// Set `Offset (k)` for Volatility Breakout.
     pub fn set_offset_k(&mut self, k: f64) {
         self.breakout_params.k = k;
+    }
+
+    /// Set `Direction` for Volatility Breakout.
+    pub fn set_direction(&mut self, direction: TradeDirection) {
+        self.breakout_params.direction = direction;
+    }
+
+    /// Set `Exit Mode` for Volatility Breakout.
+    pub fn set_exit_mode(&mut self, exit_mode: ExitMode) {
+        self.breakout_params.exit_mode = exit_mode;
+    }
+
+    /// Set `Max Bars` for Volatility Breakout (emitted when `exit_mode == MaxBars`).
+    pub fn set_max_bars(&mut self, max_bars: u32) {
+        self.breakout_params.max_bars = max_bars;
+    }
+
+    /// Toggle `Weekend Exit` for Volatility Breakout.
+    pub fn toggle_weekend_exit(&mut self) {
+        self.breakout_params.weekend_exit = !self.breakout_params.weekend_exit;
     }
 
     /// Toggle a trading weekday (`0=Mon .. 4=Fri`) for Volatility Breakout.
@@ -1113,11 +1339,26 @@ mod tests {
     #[test]
     fn default_strategy_params_match_contract() {
         let state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        assert_eq!(state.breakout_params.filter_stage, FilterStage::Unfiltered);
+        assert_eq!(state.breakout_params.base_price, BasePrice::SessionOpen);
+        assert_eq!(state.breakout_params.offset_mode, OffsetMode::Atr);
         assert_eq!(state.breakout_params.atr_window, 5);
         assert_eq!(state.breakout_params.k, 0.25);
+        assert_eq!(state.breakout_params.direction, TradeDirection::Both);
+        assert_eq!(state.breakout_params.exit_mode, ExitMode::Eod);
+        assert!(!state.breakout_params.weekend_exit);
         assert_eq!(
             state.breakout_params.to_json(),
-            json!({ "atr_window": 5, "k": 0.25 })
+            json!({
+                "filter_stage": "unfiltered",
+                "base_price": "session_open",
+                "offset_mode": "atr",
+                "atr_window": 5,
+                "k": 0.25,
+                "direction": "both",
+                "exit_mode": "eod",
+                "weekend_exit": false
+            })
         );
 
         assert_eq!(state.ib_params.ib_mode, IbMode::Both);
@@ -1139,7 +1380,16 @@ mod tests {
         let req = state.build_request().expect("request");
         assert_eq!(
             req.params.get("breakout"),
-            Some(&json!({ "atr_window": 5, "k": 0.25 }))
+            Some(&json!({
+                "filter_stage": "unfiltered",
+                "base_price": "session_open",
+                "offset_mode": "atr",
+                "atr_window": 5,
+                "k": 0.25,
+                "direction": "both",
+                "exit_mode": "eod",
+                "weekend_exit": false
+            }))
         );
         assert_eq!(
             req.params.get("ib"),
@@ -1147,8 +1397,15 @@ mod tests {
         );
 
         // Update all Breakout and IB pills.
+        state.set_filter_stage(FilterStage::Filtered);
+        state.set_base_price(BasePrice::PrevClose);
+        state.set_offset_mode(OffsetMode::Crabel);
         state.set_atr_window(20);
         state.set_offset_k(0.75);
+        state.set_direction(TradeDirection::Long);
+        state.set_exit_mode(ExitMode::MaxBars);
+        state.set_max_bars(8);
+        state.toggle_weekend_exit();
         state.set_ib_mode(IbMode::Reversal);
         state.set_ib_bars(18);
         state.set_stop_r(0.5);
@@ -1156,7 +1413,17 @@ mod tests {
         let updated = state.build_request().expect("updated request");
         assert_eq!(
             updated.params.get("breakout"),
-            Some(&json!({ "atr_window": 20, "k": 0.75 }))
+            Some(&json!({
+                "filter_stage": "filtered",
+                "base_price": "prev_close",
+                "offset_mode": "crabel",
+                "atr_window": 20,
+                "k": 0.75,
+                "direction": "long",
+                "exit_mode": "max_bars",
+                "max_bars": 8,
+                "weekend_exit": true
+            }))
         );
         assert_eq!(
             updated.params.get("ib"),
@@ -1168,8 +1435,15 @@ mod tests {
     fn switching_strategies_preserves_param_selections() {
         let mut state = StrategiesHomeState::new(true, Some("EURUSD"));
         state.toggle_strategy("breakout");
+        state.set_filter_stage(FilterStage::Filtered);
+        state.set_base_price(BasePrice::PrevHigh);
+        state.set_offset_mode(OffsetMode::Sheldon);
         state.set_atr_window(40);
         state.set_offset_k(1.0);
+        state.set_direction(TradeDirection::Short);
+        state.set_exit_mode(ExitMode::MaxBars);
+        state.set_max_bars(10);
+        state.toggle_weekend_exit();
         assert!(state.has_breakout_selected());
         assert!(!state.has_ib_selected());
 
@@ -1196,7 +1470,17 @@ mod tests {
         let both_req = state.build_request().expect("both request");
         assert_eq!(
             both_req.params.get("breakout"),
-            Some(&json!({ "atr_window": 40, "k": 1.0 }))
+            Some(&json!({
+                "filter_stage": "filtered",
+                "base_price": "prev_high",
+                "offset_mode": "sheldon",
+                "atr_window": 40,
+                "k": 1.0,
+                "direction": "short",
+                "exit_mode": "max_bars",
+                "max_bars": 10,
+                "weekend_exit": true
+            }))
         );
         assert_eq!(
             both_req.params.get("ib"),
@@ -1239,6 +1523,7 @@ mod tests {
         let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
         state.toggle_strategy("breakout");
         // bajang-quant numbering: 0=Mon, 1=Tue, 2=Wed, 3=Thu, 4=Fri
+        state.set_filter_stage(FilterStage::Filtered);
         state.toggle_breakout_dow(3);
         assert!(!state.breakout_params.is_dow_enabled(3));
         assert!(state.breakout_params.is_dow_enabled(0));
@@ -1247,7 +1532,42 @@ mod tests {
         let req = state.build_request().expect("request");
         assert_eq!(
             req.params.get("breakout"),
-            Some(&json!({ "atr_window": 5, "k": 0.25, "exclude_dows": [3] }))
+            Some(&json!({
+                "filter_stage": "filtered",
+                "base_price": "session_open",
+                "offset_mode": "atr",
+                "atr_window": 5,
+                "k": 0.25,
+                "direction": "both",
+                "exit_mode": "eod",
+                "weekend_exit": false,
+                "exclude_dows": [3]
+            }))
+        );
+
+        // Switching back to unfiltered omits exclude_dows while preserving toggle state.
+        state.set_filter_stage(FilterStage::Unfiltered);
+        let unfiltered_req = state.build_request().expect("unfiltered req");
+        let unfiltered_params = unfiltered_req
+            .params
+            .get("breakout")
+            .expect("breakout params");
+        assert_eq!(
+            unfiltered_params.get("filter_stage"),
+            Some(&json!("unfiltered"))
+        );
+        assert!(unfiltered_params.get("exclude_dows").is_none());
+        assert!(!state.breakout_params.is_dow_enabled(3));
+
+        // Returning to filtered restores exclude_dows.
+        state.set_filter_stage(FilterStage::Filtered);
+        let refiltered = state.build_request().expect("refiltered req");
+        assert_eq!(
+            refiltered
+                .params
+                .get("breakout")
+                .and_then(|v| v.get("exclude_dows")),
+            Some(&json!([3]))
         );
 
         // Preserved across strategy toggles.
@@ -1272,6 +1592,77 @@ mod tests {
             .get("breakout")
             .and_then(|v| v.get("exclude_dows"))
             .is_none());
+    }
+
+    #[test]
+    fn every_unfiltered_workflow_pill_maps_to_exact_quant_json() {
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        state.toggle_strategy("breakout");
+
+        for (stage, expected) in [
+            (FilterStage::Unfiltered, "unfiltered"),
+            (FilterStage::Filtered, "filtered"),
+        ] {
+            state.set_filter_stage(stage);
+            let p = state.build_request().unwrap().params["breakout"].clone();
+            assert_eq!(p["filter_stage"], json!(expected));
+        }
+
+        for (base, expected) in [
+            (BasePrice::SessionOpen, "session_open"),
+            (BasePrice::PrevClose, "prev_close"),
+            (BasePrice::PrevHigh, "prev_high"),
+            (BasePrice::PrevLow, "prev_low"),
+        ] {
+            state.set_base_price(base);
+            let p = state.build_request().unwrap().params["breakout"].clone();
+            assert_eq!(p["base_price"], json!(expected));
+        }
+
+        for (mode, expected) in [
+            (OffsetMode::Atr, "atr"),
+            (OffsetMode::PrevRange, "prev_range"),
+            (OffsetMode::Sheldon, "sheldon"),
+            (OffsetMode::Crabel, "crabel"),
+        ] {
+            state.set_offset_mode(mode);
+            let p = state.build_request().unwrap().params["breakout"].clone();
+            assert_eq!(p["offset_mode"], json!(expected));
+        }
+
+        for (dir, expected) in [
+            (TradeDirection::Both, "both"),
+            (TradeDirection::Long, "long"),
+            (TradeDirection::Short, "short"),
+        ] {
+            state.set_direction(dir);
+            let p = state.build_request().unwrap().params["breakout"].clone();
+            assert_eq!(p["direction"], json!(expected));
+        }
+
+        state.set_exit_mode(ExitMode::Eod);
+        let eod = state.build_request().unwrap().params["breakout"].clone();
+        assert_eq!(eod["exit_mode"], json!("eod"));
+        assert!(eod.get("max_bars").is_none());
+
+        state.set_exit_mode(ExitMode::MaxBars);
+        for &bars in MAX_BARS_OPTIONS {
+            state.set_max_bars(bars);
+            let mb = state.build_request().unwrap().params["breakout"].clone();
+            assert_eq!(mb["exit_mode"], json!("max_bars"));
+            assert_eq!(mb["max_bars"], json!(bars));
+        }
+
+        state.toggle_weekend_exit();
+        assert_eq!(
+            state.build_request().unwrap().params["breakout"]["weekend_exit"],
+            json!(true)
+        );
+        state.toggle_weekend_exit();
+        assert_eq!(
+            state.build_request().unwrap().params["breakout"]["weekend_exit"],
+            json!(false)
+        );
     }
 
     #[test]

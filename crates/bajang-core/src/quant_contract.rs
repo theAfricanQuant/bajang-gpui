@@ -114,7 +114,7 @@ pub struct ChartSegment {
     pub t1: DateTime<Utc>,
     pub price: f64,
     pub label: String,
-    /// Semantic role, e.g. `"ibh"`, `"ibl"`, `"upper"`, `"lower"`, `"poi"`,
+    /// Semantic role, e.g. `"ibh"`, `"ibl"`, `"upper"`, `"lower"`, `"base_price"`,
     /// `"ib_ext_upper"`, `"ib_ext_lower"`.
     pub role: String,
 }
