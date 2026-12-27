@@ -858,6 +858,8 @@ pub struct StrategiesHomeState {
     pub ib_params: IbParams,
     pub run_mode: RunMode,
     pub cost_mode: CostMode,
+    /// Cost mode that was actually used when the current sweep results were run.
+    pub last_run_cost_mode: CostMode,
     pub show_manual_params: bool,
     pub ticker_dropdown_open: bool,
     pub sort_dropdown_open: bool,
@@ -888,6 +890,7 @@ impl StrategiesHomeState {
             ib_params: IbParams::default(),
             run_mode: RunMode::default(),
             cost_mode: CostMode::default(),
+            last_run_cost_mode: CostMode::default(),
             show_manual_params: false,
             ticker_dropdown_open: false,
             sort_dropdown_open: false,
@@ -964,10 +967,11 @@ impl StrategiesHomeState {
 
     /// Open the focused Filter Lab for a picked Volatility Breakout card.
     ///
-    /// Preserves the underlying sweep results in `self.run_state`.
+    /// Inherits `last_run_cost_mode` (the cost basis used when the sweep ran)
+    /// and preserves the underlying sweep results in `self.run_state`.
     pub fn pick_card(&mut self, result: StrategyRunResult) {
         self.close_dropdowns();
-        self.picked_lab = Some(FilterLabState::new(result, self.cost_mode));
+        self.picked_lab = Some(FilterLabState::new(result, self.last_run_cost_mode));
     }
 
     /// Exit the Filter Lab and return to the swept report grid without re-running.
@@ -1337,6 +1341,7 @@ impl StrategiesHomeState {
             return None;
         }
         let req = self.build_request()?;
+        self.last_run_cost_mode = self.cost_mode;
         self.run_state = RunState::Running;
         Some(req)
     }
@@ -4906,12 +4911,12 @@ mod tests {
             "offset_mode": "prev_range",
             "k": 0.5
         }));
+        state.set_cost_mode(CostMode::Cfd1Pt);
+        let _sweep_req = state.begin_run().expect("sweep request");
         state.apply_run_result(Ok(EngineResponse {
             schema_version: "0.2.0".to_string(),
             results: vec![r1, r2.clone()],
         }));
-
-        state.set_cost_mode(CostMode::Cfd1Pt);
         state.pick_card(r2.clone());
         let lab = state.picked_lab.as_ref().expect("picked lab must be open");
         assert_eq!(lab.baseline, r2);
@@ -5145,5 +5150,35 @@ mod tests {
             state.picked_lab.as_ref().unwrap().adx_scan_state,
             DecomposeRunState::Error(ref e) if e == "boom"
         ));
+    }
+
+    #[test]
+    fn pick_card_preserves_last_run_cost_mode_after_toolbar_toggle() {
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        state.focus_strategy("volatility_breakout");
+        state.set_cost_mode(CostMode::Gross0Pt);
+
+        let sweep_req = state.begin_run().expect("begin sweep");
+        assert_eq!(sweep_req.costs, CostMode::Gross0Pt.to_cost_params());
+        assert_eq!(state.last_run_cost_mode, CostMode::Gross0Pt);
+
+        let base = sample_result("XAUUSD", "volatility_breakout", "Screened", false);
+        state.apply_run_result(Ok(EngineResponse {
+            schema_version: "0.2.0".to_string(),
+            results: vec![base.clone()],
+        }));
+
+        // User toggles toolbar cost mode AFTER the sweep finished without re-running.
+        state.set_cost_mode(CostMode::Cfd1Pt);
+        assert_eq!(state.cost_mode, CostMode::Cfd1Pt);
+        assert_eq!(state.last_run_cost_mode, CostMode::Gross0Pt);
+
+        // Picking a card must inherit the sweep's actual cost basis (Gross 0pt), not CFD 1pt.
+        state.pick_card(base);
+        let lab = state.picked_lab.as_ref().expect("picked lab");
+        assert_eq!(lab.baseline_cost_mode, CostMode::Gross0Pt);
+        assert_eq!(lab.cost_mode, CostMode::Gross0Pt);
+        assert!(!lab.is_cost_basis_changed());
+        assert_eq!(filter_lab_cta_label(lab), "Run Full Audit");
     }
 }
