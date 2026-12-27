@@ -1833,16 +1833,18 @@ impl ParamPill {
 }
 
 /// Extract the stage label (`"Unfiltered"` / `"Filtered"`) from a result's `params`.
+///
+/// Unknown stage strings are ignored so arbitrary values are never echoed as badges.
 pub fn extract_filter_stage_label(params: Option<&Value>) -> Option<String> {
     let stage = params
         .and_then(Value::as_object)
         .and_then(|obj| obj.get("filter_stage"))
         .and_then(Value::as_str)?;
-    Some(match stage {
-        "unfiltered" => "Unfiltered".to_string(),
-        "filtered" => "Filtered".to_string(),
-        other => format_strategy_category_label(other),
-    })
+    match stage.trim().to_ascii_lowercase().as_str() {
+        "unfiltered" => Some("Unfiltered".to_string()),
+        "filtered" => Some("Filtered".to_string()),
+        _ => None,
+    }
 }
 
 /// Compact stage pill (`Unfiltered` / `Filtered`) rendered alongside the verdict badge.
@@ -1887,12 +1889,9 @@ pub fn format_param_pills(strategy_id: &str, params: Option<&Value>) -> Vec<Para
     };
 
     let mut pills = Vec::new();
-    let is_breakout = classify_strategy_study(strategy_id) == StudyMatch::Breakout
-        || obj.contains_key("base_price")
-        || obj.contains_key("offset_mode");
-    let is_ib = classify_strategy_study(strategy_id) == StudyMatch::InitialBalance
-        || obj.contains_key("ib_mode")
-        || obj.contains_key("ib_bars");
+    let study = classify_strategy_study(strategy_id);
+    let is_breakout = study == StudyMatch::Breakout;
+    let is_ib = study == StudyMatch::InitialBalance;
 
     if is_breakout {
         if let Some(base) = obj.get("base_price").and_then(Value::as_str) {
@@ -3556,6 +3555,61 @@ mod tests {
         assert_eq!(
             format_param_pills("volatility_breakout", None),
             vec![ParamPill::plain("Volatility Breakout")]
+        );
+    }
+
+    #[test]
+    fn param_pills_use_strategy_id_on_mixed_maps_and_ignore_unknown_stages() {
+        let mixed = json!({
+            "base_price": "session_open",
+            "offset_mode": "prev_range",
+            "k": 0.75,
+            "direction": "both",
+            "exit_mode": "eod",
+            "ib_mode": "both",
+            "ib_bars": 12,
+            "stop_r": 1.0,
+            "filter_stage": "experimental_stage"
+        });
+
+        // IB strategy_id must only emit IB pills even when breakout keys are present.
+        assert_eq!(
+            format_param_pills("ib_breakout", Some(&mixed)),
+            vec![
+                ParamPill::labeled("Mode:", "Both"),
+                ParamPill::labeled("IB:", "12 bars"),
+                ParamPill::labeled("Stop:", "1.00R"),
+            ]
+        );
+
+        // VB strategy_id must only emit VB pills even when IB keys are present.
+        assert_eq!(
+            format_param_pills("volatility_breakout", Some(&mixed)),
+            vec![
+                ParamPill::labeled("Base:", "Session Open"),
+                ParamPill::labeled("Offset:", "Prev Range"),
+                ParamPill::labeled("k:", "0.75"),
+                ParamPill::labeled("Dir:", "Both"),
+                ParamPill::labeled("Exit:", "EOD"),
+            ]
+        );
+
+        // Unknown strategy_id with mixed keys falls back to clean strategy label.
+        assert_eq!(
+            format_param_pills("custom_strategy", Some(&mixed)),
+            vec![ParamPill::plain("Custom Strategy")]
+        );
+
+        // Unknown or empty filter_stage values are omitted rather than echoed.
+        assert_eq!(extract_filter_stage_label(Some(&mixed)), None);
+        assert!(filter_stage_badge(Some(&mixed)).is_none());
+        assert_eq!(
+            extract_filter_stage_label(Some(&json!({ "filter_stage": "" }))),
+            None
+        );
+        assert_eq!(
+            extract_filter_stage_label(Some(&json!({ "filter_stage": "Filtered" }))),
+            Some("Filtered".to_string())
         );
     }
 
