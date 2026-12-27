@@ -39,11 +39,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
-    build_chart_handoff, equity_sparkline, extract_report_metrics, extract_robustness_stats,
-    format_k_pill, format_stop_r_pill, normalize_ib_terminology, offline_card, verdict_badge,
-    BasePrice, ExitMode, FilterStage, IbMode, OffsetMode, RunState, SidecarLoadState,
-    StrategiesHomeState, TradeDirection, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS,
-    OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
+    build_chart_handoff, empty_report_state, equity_sparkline, extract_report_metrics,
+    extract_robustness_stats, format_k_pill, format_stop_r_pill, format_strategy_category_label,
+    normalize_ib_terminology, offline_card, verdict_badge, BasePrice, ExitMode, FilterStage,
+    IbMode, OffsetMode, RunState, SidecarLoadState, StrategiesHomeState, TradeDirection,
+    ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS, OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
 };
 use theme::*;
 
@@ -465,6 +465,8 @@ impl BajangApp {
         let quant_sidecar = QuantSidecar::discover();
         let default_ticker = nav_rail::safe_asset(chart.symbol_index).map(|asset| asset.symbol);
         let strategies_home = StrategiesHomeState::new(quant_sidecar.is_available(), default_ticker);
+        let center_view = AppView::default();
+        let (studies_open, journal_open) = default_sidebars_for_view(center_view);
         let mut app = Self {
             volatility_breakout: false,
             base_anchor: ReferenceAnchor::TodayOpen,
@@ -474,8 +476,8 @@ impl BajangApp {
             active_study: default_study,
             london_open_enabled: true,
             ny_open_enabled: false,
-            center_view: AppView::Chart,
-            studies_open: true,
+            center_view,
+            studies_open,
             ib_dropdown_open: false,
             stretch_dropdown_open: false,
             active_stretch: default_ib_offset(),
@@ -485,7 +487,7 @@ impl BajangApp {
             levels_dropdown_open: false,
             draft_overlay_levels: OverlayLevels::default(),
             symbol_dropdown_open: false,
-            journal_open: false,
+            journal_open,
             entries,
             stats,
             selected_r: None,
@@ -509,6 +511,9 @@ impl BajangApp {
             )),
         };
         app.trigger_chart_fetch(false, cx);
+        if app.center_view == AppView::Home {
+            app.ensure_strategies_loaded(cx);
+        }
         app
     }
 
@@ -2051,10 +2056,17 @@ impl BajangApp {
                                     .child(description),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(NEUTRAL_FG)
-                                    .child(format!("{} · {}", desc.category, desc.id)),
+                                div().flex().flex_row().pt_1().child(
+                                    div()
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(NEUTRAL_BG)
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(NEUTRAL_FG)
+                                        .child(format_strategy_category_label(&desc.category)),
+                                ),
                             )
                             .on_click(listener),
                     )
@@ -2119,9 +2131,7 @@ impl BajangApp {
             });
 
         let reports_block = match &self.strategies_home.run_state {
-            RunState::Idle => div().text_xs().text_color(MUTED).child(
-                "Choose one or more strategies and tickers, then click Run Report.",
-            ),
+            RunState::Idle => empty_report_state(),
             RunState::Running => div()
                 .p_3()
                 .rounded_lg()
