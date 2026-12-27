@@ -402,16 +402,16 @@ pub fn format_stop_r_pill(stop_r: f64) -> String {
     }
 }
 
-/// Execution mode toggle for Home report runs (`Single` vs `Grid Sweep`).
+/// Execution mode toggle for Home report runs (`Grid Sweep` vs `Single`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RunMode {
-    #[default]
     Single,
+    #[default]
     GridSweep,
 }
 
 impl RunMode {
-    pub const ALL: &'static [Self] = &[Self::Single, Self::GridSweep];
+    pub const ALL: &'static [Self] = &[Self::GridSweep, Self::Single];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -491,6 +491,8 @@ pub struct StrategiesHomeState {
     pub breakout_params: BreakoutParams,
     pub ib_params: IbParams,
     pub run_mode: RunMode,
+    pub show_manual_params: bool,
+    pub profitable_only: bool,
     pub sort_by: ReportSort,
     pub equity_view: EquityView,
     pub run_state: RunState,
@@ -515,6 +517,8 @@ impl StrategiesHomeState {
             breakout_params: BreakoutParams::default(),
             ib_params: IbParams::default(),
             run_mode: RunMode::default(),
+            show_manual_params: false,
+            profitable_only: true,
             sort_by: ReportSort::default(),
             equity_view: EquityView::default(),
             run_state: RunState::Idle,
@@ -661,6 +665,16 @@ impl StrategiesHomeState {
     /// Set `RunMode` (`Single` vs `GridSweep`).
     pub fn set_run_mode(&mut self, mode: RunMode) {
         self.run_mode = mode;
+    }
+
+    /// Toggle whether manual parameter pills (`Customize`) are expanded.
+    pub fn toggle_manual_params(&mut self) {
+        self.show_manual_params = !self.show_manual_params;
+    }
+
+    /// Toggle the `Profitable Only` / `Show All` report card filter.
+    pub fn set_profitable_only(&mut self, value: bool) {
+        self.profitable_only = value;
     }
 
     /// Set `ReportSort` ordering for Home Report Cards.
@@ -1617,6 +1631,63 @@ pub fn sort_report_results(
     indexed
 }
 
+/// Filtered and sorted report results plus counts for the status label.
+#[derive(Debug, Clone)]
+pub struct FilteredReports<'a> {
+    pub items: Vec<(usize, &'a StrategyRunResult)>,
+    pub shown: usize,
+    pub total: usize,
+}
+
+/// Returns `true` when a report card has strictly positive net PnL (`> 0.0`).
+pub fn is_profitable_result(result: &StrategyRunResult) -> bool {
+    extract_report_metrics(&result.summary)
+        .pnl_value
+        .is_some_and(|v| v > 0.0)
+}
+
+/// Sort report results stably by `sort` and optionally keep only profitable cards.
+///
+/// Original result indices are preserved for deterministic widget IDs.
+pub fn filter_and_sort_reports<'a>(
+    results: &'a [StrategyRunResult],
+    sort: ReportSort,
+    profitable_only: bool,
+) -> FilteredReports<'a> {
+    let total = results.len();
+    let sorted = sort_report_results(results, sort);
+    let items: Vec<(usize, &'a StrategyRunResult)> = if profitable_only {
+        sorted
+            .into_iter()
+            .filter(|(_, r)| is_profitable_result(r))
+            .collect()
+    } else {
+        sorted
+    };
+    let shown = items.len();
+    FilteredReports {
+        items,
+        shown,
+        total,
+    }
+}
+
+/// Subtle count label shown next to the report filter controls.
+pub fn format_report_count_label(shown: usize, total: usize, profitable_only: bool) -> String {
+    if profitable_only {
+        format!("Showing {shown} profitable of {total} tested")
+    } else {
+        format!("Showing all {total} tested")
+    }
+}
+
+/// Message shown when `Profitable Only` hides every tested combination.
+pub fn empty_profitable_message(total: usize) -> String {
+    format!(
+        "No profitable strategies in this sweep — click Show All to inspect all {total} tested combinations."
+    )
+}
+
 /// Small chip row summarizing a report card's exact parameters under its header.
 pub fn param_chips_row(strategy_id: &str, params: Option<&Value>) -> Div {
     let chips = format_param_chips(strategy_id, params);
@@ -1680,12 +1751,12 @@ pub fn format_strategy_category_label(category: &str) -> String {
 pub const EMPTY_STATE_STEPS: &[(&str, &str)] = &[
     ("1. Pick a strategy", "Volatility Breakout or Initial Balance"),
     (
-        "2. Tune & select markets",
-        "Start Unfiltered Strategy before adding filters",
+        "2. Select markets & Run Report",
+        "Auto-sweep tests parameter combos and ranks profitable setups",
     ),
     (
-        "3. Run Report & inspect",
-        "Compare equity curves & robustness checks, then click View on Chart",
+        "3. Compare & open on chart",
+        "Inspect IS + OOS equity curves, then click View on Chart",
     ),
 ];
 
@@ -1944,7 +2015,7 @@ mod tests {
         state.toggle_strategy("breakout");
         state.toggle_strategy("ib");
 
-        // Defaults emitted for both selected strategies.
+        // Defaults emitted for both selected strategies (including sweep: true by default).
         let req = state.build_request().expect("request");
         assert_eq!(
             req.params.get("breakout"),
@@ -1956,12 +2027,13 @@ mod tests {
                 "k": 0.25,
                 "direction": "both",
                 "exit_mode": "eod",
-                "weekend_exit": false
+                "weekend_exit": false,
+                "sweep": true
             }))
         );
         assert_eq!(
             req.params.get("ib"),
-            Some(&json!({ "ib_mode": "both", "ib_bars": 12, "stop_r": 0.25 }))
+            Some(&json!({ "ib_mode": "both", "ib_bars": 12, "stop_r": 0.25, "sweep": true }))
         );
 
         // Update all Breakout and IB pills.
@@ -1990,12 +2062,13 @@ mod tests {
                 "direction": "long",
                 "exit_mode": "max_bars",
                 "max_bars": 8,
-                "weekend_exit": true
+                "weekend_exit": true,
+                "sweep": true
             }))
         );
         assert_eq!(
             updated.params.get("ib"),
-            Some(&json!({ "ib_mode": "reversal", "ib_bars": 18, "stop_r": 0.5 }))
+            Some(&json!({ "ib_mode": "reversal", "ib_bars": 18, "stop_r": 0.5, "sweep": true }))
         );
     }
 
@@ -2030,7 +2103,7 @@ mod tests {
         assert!(!ib_req.params.contains_key("breakout"));
         assert_eq!(
             ib_req.params.get("ib"),
-            Some(&json!({ "ib_mode": "breakout", "ib_bars": 6, "stop_r": 0.0 }))
+            Some(&json!({ "ib_mode": "breakout", "ib_bars": 6, "stop_r": 0.0, "sweep": true }))
         );
 
         // Re-enable breakout and verify previous selections were preserved.
@@ -2047,12 +2120,13 @@ mod tests {
                 "direction": "short",
                 "exit_mode": "max_bars",
                 "max_bars": 10,
-                "weekend_exit": true
+                "weekend_exit": true,
+                "sweep": true
             }))
         );
         assert_eq!(
             both_req.params.get("ib"),
-            Some(&json!({ "ib_mode": "breakout", "ib_bars": 6, "stop_r": 0.0 }))
+            Some(&json!({ "ib_mode": "breakout", "ib_bars": 6, "stop_r": 0.0, "sweep": true }))
         );
 
         // Deselect all -> build_request returns None without panicking.
@@ -2109,7 +2183,8 @@ mod tests {
                 "direction": "both",
                 "exit_mode": "eod",
                 "weekend_exit": false,
-                "exclude_dows": [3]
+                "exclude_dows": [3],
+                "sweep": true
             }))
         );
 
@@ -2366,9 +2441,9 @@ mod tests {
         assert_eq!(EMPTY_STATE_STEPS[0].0, "1. Pick a strategy");
         assert!(EMPTY_STATE_STEPS[0].1.contains("Volatility Breakout"));
         assert!(EMPTY_STATE_STEPS[0].1.contains("Initial Balance"));
-        assert_eq!(EMPTY_STATE_STEPS[1].0, "2. Tune & select markets");
-        assert!(EMPTY_STATE_STEPS[1].1.contains("Unfiltered Strategy"));
-        assert_eq!(EMPTY_STATE_STEPS[2].0, "3. Run Report & inspect");
+        assert_eq!(EMPTY_STATE_STEPS[1].0, "2. Select markets & Run Report");
+        assert!(EMPTY_STATE_STEPS[1].1.contains("Auto-sweep"));
+        assert_eq!(EMPTY_STATE_STEPS[2].0, "3. Compare & open on chart");
         assert!(EMPTY_STATE_STEPS[2].1.contains("View on Chart"));
     }
 
@@ -2570,21 +2645,80 @@ mod tests {
     }
 
     #[test]
+    fn auto_sweep_defaults_are_enabled_and_manual_params_collapsed() {
+        let state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        assert_eq!(state.run_mode, RunMode::GridSweep);
+        assert!(!state.show_manual_params);
+        assert!(state.profitable_only);
+        assert_eq!(state.equity_view, EquityView::IsPlusOos);
+        assert_eq!(state.sort_by, ReportSort::NpDd);
+        assert!(!state.sort_by.is_ascending());
+    }
+
+    #[test]
+    fn profitable_only_filter_hides_non_positive_and_counts_accurately() {
+        let mut r_pos_hi = sample_result("XAUUSD", "volatility_breakout", "Strong", false);
+        r_pos_hi.summary = json!({ "total_net_pnl": 1200.0, "np_dd_ratio_net": 3.5 });
+
+        let mut r_zero = sample_result("EURUSD", "volatility_breakout", "Weak", false);
+        r_zero.summary = json!({ "total_net_pnl": 0.0, "np_dd_ratio_net": 0.0 });
+
+        let mut r_neg = sample_result("US500", "ib_breakout", "Weak", false);
+        r_neg.summary = json!({ "total_net_pnl": -450.0, "np_dd_ratio_net": -1.2 });
+
+        let mut r_pos_lo = sample_result("NAS100", "ib_breakout", "Acceptable", false);
+        r_pos_lo.summary = json!({ "net_pnl": 150.25, "np_dd_ratio_net": 1.1 });
+
+        let mut r_missing = sample_result("GBPUSD", "ib_breakout", "Unknown", false);
+        r_missing.summary = json!({});
+
+        let results = vec![r_pos_hi, r_zero, r_neg.clone(), r_pos_lo, r_missing];
+
+        // Profitable Only keeps strictly > 0.0 PnL and preserves NP/DD desc order.
+        let filtered = filter_and_sort_reports(&results, ReportSort::NpDd, true);
+        assert_eq!(filtered.shown, 2);
+        assert_eq!(filtered.total, 5);
+        assert_eq!(
+            filtered
+                .items
+                .iter()
+                .map(|(idx, r)| (*idx, r.ticker.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0, "XAUUSD"), (3, "NAS100")]
+        );
+        assert_eq!(
+            format_report_count_label(filtered.shown, filtered.total, true),
+            "Showing 2 profitable of 5 tested"
+        );
+
+        // Show All brings every card back.
+        let all = filter_and_sort_reports(&results, ReportSort::NpDd, false);
+        assert_eq!(all.shown, 5);
+        assert_eq!(all.total, 5);
+        assert_eq!(
+            format_report_count_label(all.shown, all.total, false),
+            "Showing all 5 tested"
+        );
+
+        // When every combo lost money, profitable_only yields 0 shown with explicit guidance.
+        let losing_only = vec![r_neg];
+        let empty = filter_and_sort_reports(&losing_only, ReportSort::NpDd, true);
+        assert_eq!(empty.shown, 0);
+        assert_eq!(empty.total, 1);
+        assert_eq!(
+            empty_profitable_message(empty.total),
+            "No profitable strategies in this sweep — click Show All to inspect all 1 tested combinations."
+        );
+    }
+
+    #[test]
     fn grid_sweep_toggle_emits_sweep_true_in_engine_request() {
         let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
         state.toggle_strategy("volatility_breakout");
         state.toggle_strategy("ib_breakout");
 
-        // Single mode (default) omits sweep
-        assert_eq!(state.run_mode, RunMode::Single);
-        let single_req = state.build_request().expect("single req");
-        assert!(single_req.params["volatility_breakout"]
-            .get("sweep")
-            .is_none());
-        assert!(single_req.params["ib_breakout"].get("sweep").is_none());
-
-        // Grid Sweep mode emits sweep: true on every selected strategy
-        state.set_run_mode(RunMode::GridSweep);
+        // Grid Sweep mode (default) emits sweep: true on every selected strategy
+        assert_eq!(state.run_mode, RunMode::GridSweep);
         let sweep_req = state.build_request().expect("sweep req");
         assert_eq!(
             sweep_req.params["volatility_breakout"].get("sweep"),
@@ -2594,5 +2728,13 @@ mod tests {
             sweep_req.params["ib_breakout"].get("sweep"),
             Some(&json!(true))
         );
+
+        // Single mode omits sweep
+        state.set_run_mode(RunMode::Single);
+        let single_req = state.build_request().expect("single req");
+        assert!(single_req.params["volatility_breakout"]
+            .get("sweep")
+            .is_none());
+        assert!(single_req.params["ib_breakout"].get("sweep").is_none());
     }
 }
