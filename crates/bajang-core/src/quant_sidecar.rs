@@ -162,14 +162,14 @@ impl QuantSidecar {
         Ok(strategies)
     }
 
-    /// Execute an [`EngineRequest`] via `bajang-quant run-json` and validate
+    /// Execute an [`EngineRequest`] via `bajang-quant run-json --request -` and validate
     /// the returned `schema_version`.
     pub fn run_json(&self, req: &EngineRequest) -> Result<EngineResponse, SidecarError> {
         let bin = self.require_binary()?;
         let payload = serde_json::to_vec(req)?;
 
         let mut child = Command::new(bin)
-            .arg("run-json")
+            .args(["run-json", "--request", "-"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -399,6 +399,10 @@ case "$1" in
 EOF
     ;;
   run-json)
+    if [ "$2" != "--request" ] || [ "$3" != "-" ] || [ "$#" -ne 3 ]; then
+      echo "error: run-json requires --request <path|->" >&2
+      exit 2
+    fi
     req=$(cat)
     case "$req" in
       *'"XAUUSD"'*) ;;
