@@ -87,6 +87,10 @@ pub struct EngineResponse {
 pub struct StrategyRunResult {
     pub ticker: String,
     pub strategy_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_split_index: Option<usize>,
     pub summary: Value,
     pub robustness: Value,
     pub verdict: String,
@@ -214,6 +218,8 @@ mod tests {
             results: vec![StrategyRunResult {
                 ticker: "NQ".to_string(),
                 strategy_id: "ib_demo".to_string(),
+                params: Some(json!({ "ib_mode": "both", "ib_bars": 12, "stop_r": 0.25 })),
+                is_split_index: Some(1),
                 summary: json!({ "net_pnl": 1250.5, "trades": 4 }),
                 robustness: json!({ "score": 0.82 }),
                 verdict: "pass".to_string(),
