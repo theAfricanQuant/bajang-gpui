@@ -583,6 +583,7 @@ impl StrategiesHomeState {
     }
 
     /// Toggle a strategy ID in the active selection.
+    #[cfg(test)]
     pub fn toggle_strategy(&mut self, id: &str) {
         if !self.selected_strategies.remove(id) {
             self.selected_strategies.insert(id.to_string());
@@ -605,6 +606,7 @@ impl StrategiesHomeState {
     }
 
     /// Returns `true` when at least one selected strategy is Volatility Breakout.
+    #[cfg(test)]
     pub fn has_breakout_selected(&self) -> bool {
         self.selected_strategies
             .iter()
@@ -612,6 +614,7 @@ impl StrategiesHomeState {
     }
 
     /// Returns `true` when at least one selected strategy is Initial Balance.
+    #[cfg(test)]
     pub fn has_ib_selected(&self) -> bool {
         self.selected_strategies
             .iter()
