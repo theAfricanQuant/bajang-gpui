@@ -44,10 +44,11 @@ use strategies_home::{
     dow_label_for_index, empty_profitable_message, empty_report_state, equity_sparkline_with_meta,
     extract_adx_slice_params, extract_raw_robustness_metrics, extract_raw_summary_metrics,
     extract_report_metrics, extract_robustness_stats, filter_and_sort_reports,
-    filter_lab_cta_label, filter_stage_badge, format_adx_slice_label, format_compact_count_label,
-    format_k_pill, format_stop_r_pill, format_strategy_category_label, normalize_ib_terminology,
-    offline_card, param_chips_row, run_button_label, should_show_runner, show_fortress_terminal,
-    show_ib_workspace, show_vb_workspace, verdict_badge, AdxSmaFilterMode, BasePrice, CostMode,
+    filter_comparison_badge, filter_comparison_verdict, filter_lab_cta_label, filter_stage_badge,
+    format_adx_slice_label, format_compact_count_label, format_k_pill, format_stop_r_pill,
+    format_strategy_category_label, normalize_ib_terminology, offline_card, param_chips_row,
+    run_button_label, should_show_runner, show_fortress_terminal, show_ib_workspace,
+    show_vb_workspace, verdict_badge, verdict_badge_muted, AdxSmaFilterMode, BasePrice, CostMode,
     DecomposeRunState, DeltaFormat, EquityView, ExitMode, FilterRunState, FilterStage, IbMode,
     OffsetMode, ReportSort, RunMode, RunState, SidecarLoadState, StrategiesHomeState, StudyMatch,
     TradeDirection, ADX_SMA_PERIODS, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS,
@@ -3180,6 +3181,7 @@ impl BajangApp {
                     let f_raw = extract_raw_summary_metrics(&filtered.summary);
                     let f_rob = extract_robustness_stats(&filtered.robustness);
                     let f_rob_raw = extract_raw_robustness_metrics(&filtered.robustness);
+                    let comparison = filter_comparison_verdict(&lab.baseline, filtered);
                     let f_pnl_color = match f_metrics.pnl_value {
                         Some(v) if v >= 0.0 => UP_FG,
                         Some(_) => DOWN_FG,
@@ -3222,10 +3224,18 @@ impl BajangApp {
                                 .gap_2()
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(TEXT)
-                                        .child("Filtered Result"),
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(TEXT)
+                                                .child("Filtered Result"),
+                                        )
+                                        .child(filter_comparison_badge(comparison)),
                                 )
                                 .child(
                                     div()
@@ -3234,7 +3244,7 @@ impl BajangApp {
                                         .items_center()
                                         .gap_1()
                                         .children(filter_stage_badge(filtered.params.as_ref()))
-                                        .child(verdict_badge(&filtered.verdict)),
+                                        .child(verdict_badge_muted(&filtered.verdict)),
                                 ),
                         )
                         .child(equity_sparkline_with_meta(
