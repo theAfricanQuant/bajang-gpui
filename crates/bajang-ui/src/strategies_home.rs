@@ -513,6 +513,193 @@ impl CostMode {
     }
 }
 
+/// Preset lookback periods for the Adaptive ADX vs SMA Entry Filter.
+pub const ADX_SMA_PERIODS: &[u32] = &[10, 14, 20, 30];
+
+/// Mode for the Adaptive ADX vs SMA Entry Filter matching `bajang-quant`'s
+/// `adx_sma_mode` contract (`"above"` = rising/expanding, `"below"` = falling/contracting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AdxSmaFilterMode {
+    #[default]
+    Off,
+    /// `adx_sma_mode: "above"` (`ADX(N) > SMA(ADX(N), N)`).
+    Above,
+    /// `adx_sma_mode: "below"` (`ADX(N) < SMA(ADX(N), N)`).
+    Below,
+}
+
+impl AdxSmaFilterMode {
+    pub const ALL: &'static [Self] = &[Self::Off, Self::Above, Self::Below];
+
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Above => Some("above"),
+            Self::Below => Some("below"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Above => "Rising",
+            Self::Below => "Falling",
+        }
+    }
+}
+
+/// Lifecycle state for a single filtered test run in the Filter Lab.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FilterRunState {
+    Idle,
+    Running,
+    Done(Box<StrategyRunResult>),
+    Error(String),
+}
+
+/// State for the focused `Picked Strategy · Filter Lab` view.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FilterLabState {
+    /// Exact unfiltered baseline card picked from the sweep grid.
+    pub baseline: StrategyRunResult,
+    /// Enabled trading weekdays (`0=Mon .. 4=Fri`). All 5 enabled by default.
+    pub enabled_dows: [bool; 5],
+    /// Adaptive ADX vs SMA filter mode (`Off`, `Above`/`Rising`, `Below`/`Falling`).
+    pub adx_sma_mode: AdxSmaFilterMode,
+    /// Adaptive ADX vs SMA lookback period (`10 | 14 | 20 | 30`).
+    pub adx_sma_period: u32,
+    /// Execution cost preset for the filtered test run.
+    pub cost_mode: CostMode,
+    /// Async run state for the filtered comparison card.
+    pub run_state: FilterRunState,
+}
+
+impl FilterLabState {
+    pub fn new(baseline: StrategyRunResult, cost_mode: CostMode) -> Self {
+        Self {
+            baseline,
+            enabled_dows: [true; 5],
+            adx_sma_mode: AdxSmaFilterMode::Off,
+            adx_sma_period: 14,
+            cost_mode,
+            run_state: FilterRunState::Idle,
+        }
+    }
+
+    /// Returns unchecked weekday indices in `bajang-quant` numbering (`0=Mon .. 4=Fri`).
+    pub fn exclude_dows(&self) -> Vec<u8> {
+        self.enabled_dows
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, enabled)| (!enabled).then_some(idx as u8))
+            .collect()
+    }
+
+    /// Returns `true` when weekday `dow` (`0=Mon .. 4=Fri`) is enabled.
+    pub fn is_dow_enabled(&self, dow: u8) -> bool {
+        self.enabled_dows
+            .get(dow as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Toggle weekday `dow` (`0=Mon .. 4=Fri`). Out-of-range values are ignored.
+    pub fn toggle_dow(&mut self, dow: u8) {
+        if let Some(slot) = self.enabled_dows.get_mut(dow as usize) {
+            *slot = !*slot;
+        }
+    }
+
+    pub fn set_adx_sma_mode(&mut self, mode: AdxSmaFilterMode) {
+        self.adx_sma_mode = mode;
+    }
+
+    pub fn set_adx_sma_period(&mut self, period: u32) {
+        self.adx_sma_period = period;
+    }
+
+    pub fn set_cost_mode(&mut self, mode: CostMode) {
+        self.cost_mode = mode;
+    }
+}
+
+/// Build an [`EngineRequest`] that locks the picked card's exact parameters,
+/// forces `sweep: false` and `filter_stage: "filtered"`, and attaches active filters.
+pub fn build_filtered_request(
+    lab: &FilterLabState,
+    parquet_dir: Option<&Path>,
+) -> EngineRequest {
+    let mut params = BTreeMap::new();
+
+    if let Some(obj) = lab.baseline.params.as_ref().and_then(Value::as_object) {
+        for key in [
+            "base_price",
+            "offset_mode",
+            "k",
+            "atr_window",
+            "direction",
+            "exit_mode",
+            "max_bars",
+            "weekend_exit",
+        ] {
+            if let Some(val) = obj.get(key) {
+                params.insert(key.to_string(), val.clone());
+            }
+        }
+    }
+
+    params.insert("sweep".to_string(), serde_json::json!(false));
+    params.insert("filter_stage".to_string(), serde_json::json!("filtered"));
+
+    let is_fraction = lab
+        .baseline
+        .params
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("is_fraction"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
+        .unwrap_or(0.7);
+    params.insert("is_fraction".to_string(), serde_json::json!(is_fraction));
+
+    let excluded = lab.exclude_dows();
+    if !excluded.is_empty() {
+        params.insert("exclude_dows".to_string(), serde_json::json!(excluded));
+    }
+
+    if let Some(mode_str) = lab.adx_sma_mode.as_str() {
+        params.insert("adx_sma_mode".to_string(), serde_json::json!(mode_str));
+        params.insert(
+            "adx_sma_period".to_string(),
+            serde_json::json!(lab.adx_sma_period),
+        );
+    }
+
+    let mut parquet_paths = serde_json::Map::new();
+    if let Some(path) = resolve_fortress_parquet_path(&lab.baseline.ticker, parquet_dir) {
+        if path.is_file() {
+            parquet_paths.insert(
+                lab.baseline.ticker.clone(),
+                Value::String(path.to_string_lossy().into_owned()),
+            );
+        }
+    }
+    if !parquet_paths.is_empty() {
+        params.insert("parquet_paths".to_string(), Value::Object(parquet_paths));
+    }
+
+    EngineRequest {
+        tickers: vec![lab.baseline.ticker.clone()],
+        strategy_ids: vec![lab.baseline.strategy_id.clone()],
+        date_range: None,
+        session: "utc_daily".to_string(),
+        params,
+        ambiguity_policy: "ohlc".to_string(),
+        costs: lab.cost_mode.to_cost_params(),
+        initial_cash: 100_000.0,
+    }
+}
+
 /// Pure UI-agnostic state for the Home "Strategies & Reports" view.
 #[derive(Debug, Clone)]
 pub struct StrategiesHomeState {
@@ -532,6 +719,7 @@ pub struct StrategiesHomeState {
     pub equity_view: EquityView,
     pub run_state: RunState,
     pub last_schema_version: Option<String>,
+    pub picked_lab: Option<FilterLabState>,
 }
 
 impl StrategiesHomeState {
@@ -561,6 +749,7 @@ impl StrategiesHomeState {
             equity_view: EquityView::default(),
             run_state: RunState::Idle,
             last_schema_version: None,
+            picked_lab: None,
         }
     }
 
@@ -613,6 +802,7 @@ impl StrategiesHomeState {
         if changed {
             self.show_manual_params = false;
             self.run_state = RunState::Idle;
+            self.picked_lab = None;
         }
     }
 
@@ -622,6 +812,61 @@ impl StrategiesHomeState {
         self.show_manual_params = false;
         self.ticker_dropdown_open = false;
         self.sort_dropdown_open = false;
+        self.picked_lab = None;
+    }
+
+    /// Open the focused Filter Lab for a picked Volatility Breakout card.
+    ///
+    /// Preserves the underlying sweep results in `self.run_state`.
+    pub fn pick_card(&mut self, result: StrategyRunResult) {
+        self.close_dropdowns();
+        self.picked_lab = Some(FilterLabState::new(result, self.cost_mode));
+    }
+
+    /// Exit the Filter Lab and return to the swept report grid without re-running.
+    pub fn clear_picked_card(&mut self) {
+        self.picked_lab = None;
+    }
+
+    /// Returns `true` when a filtered test run can be started from the Filter Lab.
+    pub fn can_run_filtered(&self) -> bool {
+        self.sidecar_available
+            && self
+                .picked_lab
+                .as_ref()
+                .is_some_and(|lab| !matches!(lab.run_state, FilterRunState::Running))
+    }
+
+    /// Transition the Filter Lab to `Running` and return its [`EngineRequest`].
+    pub fn begin_filtered_run(&mut self) -> Option<EngineRequest> {
+        if !self.can_run_filtered() {
+            return None;
+        }
+        let lab = self.picked_lab.as_mut()?;
+        let req = build_filtered_request(lab, None);
+        lab.run_state = FilterRunState::Running;
+        Some(req)
+    }
+
+    /// Apply the result of a filtered `sidecar.run_json(&request)` call.
+    pub fn apply_filtered_run_result(&mut self, result: Result<EngineResponse, String>) {
+        let Some(lab) = self.picked_lab.as_mut() else {
+            return;
+        };
+        match result {
+            Ok(resp) => {
+                self.last_schema_version = Some(resp.schema_version);
+                if let Some(first) = resp.results.into_iter().next() {
+                    lab.run_state = FilterRunState::Done(Box::new(first));
+                } else {
+                    lab.run_state =
+                        FilterRunState::Error("Filtered run completed with no results.".to_string());
+                }
+            }
+            Err(err) => {
+                lab.run_state = FilterRunState::Error(err);
+            }
+        }
     }
 
     /// Toggle a strategy ID in the active selection.
@@ -1563,6 +1808,185 @@ fn format_win_rate(v: f64) -> String {
     format!("{pct:.1}%")
 }
 
+/// Visual tone for a metric delta badge comparing Filtered vs Unfiltered baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaTone {
+    Positive,
+    Negative,
+    Neutral,
+}
+
+/// Format style for [`compute_metric_delta`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeltaFormat {
+    Money,
+    PercentPoints,
+    Ratio,
+    Count,
+}
+
+/// Formatted delta badge comparing a Filtered metric against its Unfiltered baseline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricDelta {
+    pub label: String,
+    pub tone: DeltaTone,
+}
+
+/// Raw finite numeric summary metrics used for Baseline vs Filtered delta comparisons.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RawSummaryMetrics {
+    pub net_pnl: Option<f64>,
+    pub win_rate_pct: Option<f64>,
+    pub np_dd: Option<f64>,
+    pub max_dd: Option<f64>,
+    pub trades: Option<f64>,
+}
+
+/// Raw finite numeric robustness metrics used for Baseline vs Filtered delta comparisons.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RawRobustnessMetrics {
+    pub k_ratio: Option<f64>,
+    pub sqn: Option<f64>,
+    pub dsr: Option<f64>,
+}
+
+/// Extract raw finite numeric summary metrics from a `summary` JSON object.
+pub fn extract_raw_summary_metrics(summary: &Value) -> RawSummaryMetrics {
+    RawSummaryMetrics {
+        net_pnl: find_f64(summary, &["total_net_pnl", "net_pnl", "pnl", "total_pnl"])
+            .filter(|v| v.is_finite()),
+        win_rate_pct: find_f64(summary, &["win_rate", "win_rate_pct", "winrate"])
+            .filter(|v| v.is_finite())
+            .map(|v| if (0.0..=1.0).contains(&v) { v * 100.0 } else { v }),
+        np_dd: find_f64(
+            summary,
+            &[
+                "np_dd_ratio_net",
+                "np_dd",
+                "net_profit_to_max_dd",
+                "recovery_factor",
+                "return_over_dd",
+            ],
+        )
+        .filter(|v| v.is_finite()),
+        max_dd: find_f64(
+            summary,
+            &[
+                "max_drawdown_net",
+                "max_dd",
+                "max_drawdown",
+                "max_drawdown_pct",
+            ],
+        )
+        .filter(|v| v.is_finite())
+        .map(f64::abs),
+        trades: find_u64(
+            summary,
+            &["trade_count", "trades", "num_trades", "total_trades"],
+        )
+        .map(|n| n as f64),
+    }
+}
+
+/// Extract raw finite numeric robustness metrics from a `robustness` JSON object.
+pub fn extract_raw_robustness_metrics(robustness: &Value) -> RawRobustnessMetrics {
+    let core = robustness.get("core_metrics").unwrap_or(robustness);
+    let get = |keys: &[&str]| {
+        find_f64(core, keys)
+            .or_else(|| find_f64(robustness, keys))
+            .filter(|v| v.is_finite())
+    };
+    RawRobustnessMetrics {
+        k_ratio: get(&["k_ratio"]),
+        sqn: get(&["sqn"]),
+        dsr: get(&["deflated_sharpe_ratio", "dsr"]),
+    }
+}
+
+/// Compute a NaN-safe formatted delta badge between `baseline` and `filtered`.
+///
+/// Returns `None` when either value is missing or non-finite.
+pub fn compute_metric_delta(
+    baseline: Option<f64>,
+    filtered: Option<f64>,
+    format: DeltaFormat,
+    higher_is_better: bool,
+) -> Option<MetricDelta> {
+    let base = baseline.filter(|v| v.is_finite())?;
+    let filt = filtered.filter(|v| v.is_finite())?;
+    let diff = filt - base;
+    if !diff.is_finite() {
+        return None;
+    }
+
+    let is_zero = diff.abs() < 1e-9;
+    let tone = if is_zero {
+        DeltaTone::Neutral
+    } else if (diff > 0.0) == higher_is_better {
+        DeltaTone::Positive
+    } else {
+        DeltaTone::Negative
+    };
+
+    let label = match format {
+        DeltaFormat::Money => {
+            if is_zero {
+                "$0.00".to_string()
+            } else if diff > 0.0 {
+                format!("+${diff:.2}")
+            } else {
+                format!("-${:.2}", diff.abs())
+            }
+        }
+        DeltaFormat::PercentPoints => {
+            if is_zero {
+                "0.0%".to_string()
+            } else {
+                format!("{diff:+.1}%")
+            }
+        }
+        DeltaFormat::Ratio => {
+            if is_zero {
+                "0.00".to_string()
+            } else {
+                format!("{diff:+.2}")
+            }
+        }
+        DeltaFormat::Count => {
+            let rounded = diff.round() as i64;
+            if rounded == 0 {
+                "0".to_string()
+            } else {
+                format!("{rounded:+}")
+            }
+        }
+    };
+
+    Some(MetricDelta { label, tone })
+}
+
+/// Compact delta badge pill rendered next to a Filtered metric value.
+pub fn delta_badge(delta: Option<MetricDelta>) -> Option<Div> {
+    let d = delta?;
+    let (fg, bg) = match d.tone {
+        DeltaTone::Positive => (UP_FG, UP_BG),
+        DeltaTone::Negative => (DOWN_FG, DOWN_BG),
+        DeltaTone::Neutral => (NEUTRAL_FG, NEUTRAL_BG),
+    };
+    Some(
+        div()
+            .px_1()
+            .py_0p5()
+            .rounded_sm()
+            .bg(bg)
+            .text_size(px(10.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg)
+            .whitespace_nowrap()
+            .child(d.label),
+    )
+}
+
 /// Extract display metrics from a [`StrategyRunResult::summary`] JSON object.
 pub fn extract_report_metrics(summary: &Value) -> ReportMetrics {
     let pnl_value = find_f64(summary, &["total_net_pnl", "net_pnl", "pnl", "total_pnl"])
@@ -2356,7 +2780,9 @@ pub fn extract_backtest_assumptions(results: &[StrategyRunResult]) -> BacktestAs
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
                 let slip = co.get("slippage").and_then(Value::as_f64).unwrap_or(0.0);
-                items.push(("Costs", format!("{spread} / {comm} / {slip}")));
+                if spread != 0.0 || comm != 0.0 || slip != 0.0 {
+                    items.push(("Costs", format!("{spread} / {comm} / {slip}")));
+                }
             }
         }
 
@@ -2407,16 +2833,22 @@ pub fn extract_backtest_assumptions(results: &[StrategyRunResult]) -> BacktestAs
 
 /// Compact `Backtest Assumptions` strip rendered right above the report grid.
 ///
-/// Includes a subtle amber warning banner when `warning` is present (e.g. synthetic
-/// fallback data) so real vs synthetic data is never confused.
+/// Omits raw `file://` source paths from the facts strip, while showing a subtle
+/// amber warning banner whenever `warning` or synthetic `data_source` is present.
 pub fn backtest_assumptions_strip(results: &[StrategyRunResult]) -> Div {
     let assumptions = extract_backtest_assumptions(results);
     let mut container = div().flex().flex_col().gap_1p5();
 
+    let is_synthetic = assumptions
+        .data_source
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("synthetic"));
+
     if let Some(warning) = assumptions.warning {
-        let label = match assumptions.data_source.as_deref() {
-            Some(src) => format!("Warning ({src}): {warning}"),
-            None => format!("Warning: {warning}"),
+        let label = if is_synthetic {
+            format!("Warning (synthetic): {warning}")
+        } else {
+            format!("Warning: {warning}")
         };
         container = container.child(
             div()
@@ -2430,6 +2862,20 @@ pub fn backtest_assumptions_strip(results: &[StrategyRunResult]) -> Div {
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(WARN_FG)
                 .child(label),
+        );
+    } else if is_synthetic {
+        container = container.child(
+            div()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .bg(WARN_BG)
+                .border_1()
+                .border_color(WARN_FG)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(WARN_FG)
+                .child("Warning: Synthetic data source used for this backtest."),
         );
     }
 
@@ -2454,30 +2900,6 @@ pub fn backtest_assumptions_strip(results: &[StrategyRunResult]) -> Div {
                 .whitespace_nowrap()
                 .child("Backtest Assumptions"),
         );
-
-    if let Some(src) = assumptions.data_source {
-        let src_color = if src.to_ascii_lowercase().contains("synthetic") {
-            WARN_FG
-        } else {
-            UP_FG
-        };
-        strip = strip.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .text_xs()
-                .whitespace_nowrap()
-                .child(div().text_color(MUTED).child("Source:"))
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(src_color)
-                        .child(src),
-                ),
-        );
-    }
 
     for (key, value) in assumptions.items {
         strip = strip.child(
@@ -4045,5 +4467,252 @@ mod tests {
             "12 of 16 profitable"
         );
         assert_eq!(format_compact_count_label(16, 16, false), "16 tested");
+    }
+
+    #[test]
+    fn assumptions_strip_omits_raw_file_source_and_zero_costs_while_preserving_synthetic_warning() {
+        let mut file_res = sample_result("XAUUSD", "volatility_breakout", "Screened", false);
+        file_res.data_source = Some(
+            "file:/home/siseng/Documents/07_TradingStuff/Backtesting/data/BreakoutOS/fortress_parquet_m5/xauusd_m5.parquet".to_string(),
+        );
+        file_res.run_meta = Some(json!({
+            "bars": 500000,
+            "period": "2020–2026",
+            "session": "utc_daily",
+            "costs": { "spread": 0.0, "commission_per_side": 0.0, "slippage": 0.0 },
+            "is_fraction": 0.7,
+            "initial_cash": 100000.0
+        }));
+
+        let parsed = extract_backtest_assumptions(&[file_res.clone()]);
+        // Raw file path is NOT included in the compact facts items.
+        assert!(parsed
+            .items
+            .iter()
+            .all(|(k, v)| *k != "Source" && !v.contains("file:")));
+        // Zero costs are omitted.
+        assert!(parsed.items.iter().all(|(k, _)| *k != "Costs"));
+        // Calling the strip renderer must succeed without warning on real file data.
+        let _strip = backtest_assumptions_strip(&[file_res]);
+
+        // Synthetic data_source still triggers warning metadata even when warning is absent.
+        let mut synth = sample_result("US500", "volatility_breakout", "Screened", false);
+        synth.data_source = Some("synthetic".to_string());
+        synth.warning = None;
+        let synth_parsed = extract_backtest_assumptions(&[synth.clone()]);
+        assert_eq!(synth_parsed.data_source.as_deref(), Some("synthetic"));
+        let _synth_strip = backtest_assumptions_strip(&[synth]);
+
+        // Non-zero costs are still displayed.
+        let mut cfd = sample_result("US500", "volatility_breakout", "Screened", false);
+        cfd.run_meta = Some(json!({
+            "bars": 1000,
+            "costs": { "spread": 0.5, "commission_per_side": 0.0, "slippage": 0.25 }
+        }));
+        let cfd_parsed = extract_backtest_assumptions(&[cfd]);
+        assert!(cfd_parsed
+            .items
+            .contains(&("Costs", "0.5 / 0 / 0.25".to_string())));
+    }
+
+    #[test]
+    fn build_filtered_request_locks_params_and_emits_only_active_filters() {
+        let mut baseline = sample_result("XAUUSD", "volatility_breakout", "Screened", false);
+        baseline.params = Some(json!({
+            "filter_stage": "unfiltered",
+            "base_price": "prev_close",
+            "offset_mode": "prev_range",
+            "k": 0.5,
+            "atr_window": 14,
+            "direction": "long",
+            "exit_mode": "max_bars",
+            "max_bars": 8,
+            "weekend_exit": true,
+            "is_fraction": 0.7
+        }));
+
+        // Default FilterLabState: all 5 days on, ADX Off, Gross 0pt.
+        let mut lab = FilterLabState::new(baseline, CostMode::Gross0Pt);
+        let default_req = build_filtered_request(&lab, Some(Path::new("/nonexistent/dir")));
+        assert_eq!(default_req.tickers, vec!["XAUUSD"]);
+        assert_eq!(default_req.strategy_ids, vec!["volatility_breakout"]);
+        assert_eq!(default_req.params.get("sweep"), Some(&json!(false)));
+        assert_eq!(
+            default_req.params.get("filter_stage"),
+            Some(&json!("filtered"))
+        );
+        assert_eq!(
+            default_req.params.get("base_price"),
+            Some(&json!("prev_close"))
+        );
+        assert_eq!(
+            default_req.params.get("offset_mode"),
+            Some(&json!("prev_range"))
+        );
+        assert_eq!(default_req.params.get("k"), Some(&json!(0.5)));
+        assert_eq!(default_req.params.get("atr_window"), Some(&json!(14)));
+        assert_eq!(default_req.params.get("direction"), Some(&json!("long")));
+        assert_eq!(default_req.params.get("exit_mode"), Some(&json!("max_bars")));
+        assert_eq!(default_req.params.get("max_bars"), Some(&json!(8)));
+        assert_eq!(default_req.params.get("weekend_exit"), Some(&json!(true)));
+        assert!(!default_req.params.contains_key("exclude_dows"));
+        assert!(!default_req.params.contains_key("adx_sma_mode"));
+        assert!(!default_req.params.contains_key("adx_sma_period"));
+        assert_eq!(default_req.costs, CostMode::Gross0Pt.to_cost_params());
+
+        // Enable Mon/Thu exclusion, ADX Rising (above) period 20, and CFD 1pt costs.
+        lab.toggle_dow(0); // Mon
+        lab.toggle_dow(3); // Thu
+        lab.set_adx_sma_mode(AdxSmaFilterMode::Above);
+        lab.set_adx_sma_period(20);
+        lab.set_cost_mode(CostMode::Cfd1Pt);
+
+        let active_req = build_filtered_request(&lab, Some(Path::new("/nonexistent/dir")));
+        assert_eq!(active_req.params.get("sweep"), Some(&json!(false)));
+        assert_eq!(
+            active_req.params.get("exclude_dows"),
+            Some(&json!([0, 3]))
+        );
+        assert_eq!(
+            active_req.params.get("adx_sma_mode"),
+            Some(&json!("above"))
+        );
+        assert_eq!(active_req.params.get("adx_sma_period"), Some(&json!(20)));
+        assert_eq!(active_req.costs, CostMode::Cfd1Pt.to_cost_params());
+
+        // Switch to ADX Falling (below) period 10.
+        lab.set_adx_sma_mode(AdxSmaFilterMode::Below);
+        lab.set_adx_sma_period(10);
+        let falling_req = build_filtered_request(&lab, Some(Path::new("/nonexistent/dir")));
+        assert_eq!(
+            falling_req.params.get("adx_sma_mode"),
+            Some(&json!("below"))
+        );
+        assert_eq!(falling_req.params.get("adx_sma_period"), Some(&json!(10)));
+
+        // Turning ADX back Off omits both keys cleanly.
+        lab.set_adx_sma_mode(AdxSmaFilterMode::Off);
+        let off_req = build_filtered_request(&lab, Some(Path::new("/nonexistent/dir")));
+        assert!(!off_req.params.contains_key("adx_sma_mode"));
+        assert!(!off_req.params.contains_key("adx_sma_period"));
+    }
+
+    #[test]
+    fn metric_delta_formats_improvements_and_handles_nan_safely() {
+        // Higher is better: Net PnL increase is Positive, decrease is Negative.
+        assert_eq!(
+            compute_metric_delta(Some(1000.0), Some(1250.5), DeltaFormat::Money, true),
+            Some(MetricDelta {
+                label: "+$250.50".to_string(),
+                tone: DeltaTone::Positive,
+            })
+        );
+        assert_eq!(
+            compute_metric_delta(Some(1000.0), Some(800.0), DeltaFormat::Money, true),
+            Some(MetricDelta {
+                label: "-$200.00".to_string(),
+                tone: DeltaTone::Negative,
+            })
+        );
+        // Lower is better: Max DD reduction is Positive (green).
+        assert_eq!(
+            compute_metric_delta(Some(500.0), Some(320.0), DeltaFormat::Money, false),
+            Some(MetricDelta {
+                label: "-$180.00".to_string(),
+                tone: DeltaTone::Positive,
+            })
+        );
+        assert_eq!(
+            compute_metric_delta(Some(500.0), Some(700.0), DeltaFormat::Money, false),
+            Some(MetricDelta {
+                label: "+$200.00".to_string(),
+                tone: DeltaTone::Negative,
+            })
+        );
+        // Win rate, ratio, count, neutral zero.
+        assert_eq!(
+            compute_metric_delta(Some(52.0), Some(56.5), DeltaFormat::PercentPoints, true),
+            Some(MetricDelta {
+                label: "+4.5%".to_string(),
+                tone: DeltaTone::Positive,
+            })
+        );
+        assert_eq!(
+            compute_metric_delta(Some(1.5), Some(1.5), DeltaFormat::Ratio, true),
+            Some(MetricDelta {
+                label: "0.00".to_string(),
+                tone: DeltaTone::Neutral,
+            })
+        );
+        assert_eq!(
+            compute_metric_delta(Some(42.0), Some(30.0), DeltaFormat::Count, true),
+            Some(MetricDelta {
+                label: "-12".to_string(),
+                tone: DeltaTone::Negative,
+            })
+        );
+        // NaN, infinity, and missing values return None cleanly.
+        assert_eq!(
+            compute_metric_delta(Some(f64::NAN), Some(10.0), DeltaFormat::Ratio, true),
+            None
+        );
+        assert_eq!(
+            compute_metric_delta(Some(10.0), Some(f64::INFINITY), DeltaFormat::Ratio, true),
+            None
+        );
+        assert_eq!(
+            compute_metric_delta(None, Some(10.0), DeltaFormat::Ratio, true),
+            None
+        );
+    }
+
+    #[test]
+    fn pick_and_clear_card_preserve_underlying_sweep_results() {
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        state.focus_strategy("volatility_breakout");
+        let r1 = sample_result("XAUUSD", "volatility_breakout", "Screened", false);
+        let mut r2 = sample_result("XAUUSD", "volatility_breakout", "Screened", false);
+        r2.params = Some(json!({
+            "base_price": "session_open",
+            "offset_mode": "prev_range",
+            "k": 0.5
+        }));
+        state.apply_run_result(Ok(EngineResponse {
+            schema_version: "0.2.0".to_string(),
+            results: vec![r1, r2.clone()],
+        }));
+
+        state.set_cost_mode(CostMode::Cfd1Pt);
+        state.pick_card(r2.clone());
+        let lab = state.picked_lab.as_ref().expect("picked lab must be open");
+        assert_eq!(lab.baseline, r2);
+        assert_eq!(lab.cost_mode, CostMode::Cfd1Pt);
+        // Underlying sweep results remain intact.
+        assert!(matches!(state.run_state, RunState::Done(ref v) if v.len() == 2));
+
+        // Begin and apply filtered run.
+        let req = state.begin_filtered_run().expect("filtered request");
+        assert_eq!(req.params.get("sweep"), Some(&json!(false)));
+        assert_eq!(req.params.get("filter_stage"), Some(&json!("filtered")));
+        assert!(matches!(
+            state.picked_lab.as_ref().unwrap().run_state,
+            FilterRunState::Running
+        ));
+
+        let mut filtered_res = r2.clone();
+        filtered_res.verdict = "Strong".to_string();
+        state.apply_filtered_run_result(Ok(EngineResponse {
+            schema_version: "0.2.0".to_string(),
+            results: vec![filtered_res],
+        }));
+        assert!(matches!(
+            state.picked_lab.as_ref().unwrap().run_state,
+            FilterRunState::Done(_)
+        ));
+
+        // Returning to Results clears picked_lab while keeping sweep results intact.
+        state.clear_picked_card();
+        assert!(state.picked_lab.is_none());
+        assert!(matches!(state.run_state, RunState::Done(ref v) if v.len() == 2));
     }
 }
