@@ -2689,7 +2689,14 @@ impl BajangApp {
                                     .text_xs()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(TEXT)
-                                    .child("Unfiltered Strategy · Base Price + Offset"),
+                                    .child(match cur_stage {
+                                        FilterStage::Unfiltered => {
+                                            "Unfiltered Strategy · Base Price + Offset"
+                                        }
+                                        FilterStage::Filtered => {
+                                            "Filtered Strategy · Base Price + Offset"
+                                        }
+                                    }),
                             )
                             .child(stage_pills),
                     )
