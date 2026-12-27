@@ -28,6 +28,8 @@ pub const WARN_FG: Rgba = c(0xfbbf24);
 pub const WARN_BG: Rgba = c(0x3a2c14);
 pub const NEUTRAL_FG: Rgba = c(0x94a3b8);
 pub const NEUTRAL_BG: Rgba = c(0x232936);
+pub const SCREENED_FG: Rgba = c(0x7dd3fc);
+pub const SCREENED_BG: Rgba = c(0x162b38);
 
 pub fn kpi_card(label: &str, value: String, sub: Option<String>) -> Div {
     let mut card = div()
