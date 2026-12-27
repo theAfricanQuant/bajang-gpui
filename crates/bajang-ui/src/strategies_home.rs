@@ -6,11 +6,13 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use bajang_core::quant_contract::{
     ChartPayload, CostParams, EngineRequest, EngineResponse, StrategyDescriptor, StrategyRunResult,
 };
 use bajang_core::quant_sidecar::BIN_ENV_VAR;
+use bajang_data::fortress::resolve_fortress_parquet_path;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size, Bounds, Div, FontWeight,
     PathBuilder, Rgba,
@@ -712,27 +714,54 @@ impl StrategiesHomeState {
     }
 
     /// Build a deterministic [`EngineRequest`] from the current selection.
+    ///
+    /// Emits flat top-level keys in `params` matching `bajang-quant`'s wire
+    /// contract (including `"sweep": true` when [`RunMode::GridSweep`] is
+    /// active and `"parquet_paths"` for selected tickers whose local Fortress
+    /// M5 Parquet file exists).
     pub fn build_request(&self) -> Option<EngineRequest> {
+        self.build_request_with_parquet_dir(None)
+    }
+
+    /// Build a deterministic [`EngineRequest`], optionally resolving local
+    /// Fortress M5 Parquet files from `parquet_dir`.
+    pub fn build_request_with_parquet_dir(&self, parquet_dir: Option<&Path>) -> Option<EngineRequest> {
         if self.selected_strategies.is_empty() || self.selected_tickers.is_empty() {
             return None;
         }
         let sweep = self.run_mode == RunMode::GridSweep;
         let mut params = BTreeMap::new();
         for id in &self.selected_strategies {
-            let mut strategy_params = match classify_strategy_study(id) {
+            let strategy_params = match classify_strategy_study(id) {
                 StudyMatch::Breakout => Some(self.breakout_params.to_json()),
                 StudyMatch::InitialBalance => Some(self.ib_params.to_json()),
-                StudyMatch::None => sweep.then(|| serde_json::json!({})),
+                StudyMatch::None => None,
             };
-            if let Some(Value::Object(ref mut obj)) = strategy_params {
-                if sweep {
-                    obj.insert("sweep".to_string(), serde_json::json!(true));
+            if let Some(Value::Object(obj)) = strategy_params {
+                for (k, v) in obj {
+                    params.insert(k, v);
                 }
             }
-            if let Some(val) = strategy_params {
-                params.insert(id.clone(), val);
+        }
+        if sweep {
+            params.insert("sweep".to_string(), serde_json::json!(true));
+        }
+
+        let mut parquet_paths = serde_json::Map::new();
+        for ticker in &self.selected_tickers {
+            if let Some(path) = resolve_fortress_parquet_path(ticker, parquet_dir) {
+                if path.is_file() {
+                    parquet_paths.insert(
+                        ticker.clone(),
+                        Value::String(path.to_string_lossy().into_owned()),
+                    );
+                }
             }
         }
+        if !parquet_paths.is_empty() {
+            params.insert("parquet_paths".to_string(), Value::Object(parquet_paths));
+        }
+
         Some(EngineRequest {
             tickers: self.selected_tickers.iter().cloned().collect(),
             strategy_ids: self.selected_strategies.iter().cloned().collect(),
@@ -2123,26 +2152,25 @@ mod tests {
         state.toggle_strategy("breakout");
         state.toggle_strategy("ib");
 
-        // Defaults emitted for both selected strategies (including sweep: true by default).
-        let req = state.build_request().expect("request");
-        assert_eq!(
-            req.params.get("breakout"),
-            Some(&json!({
-                "filter_stage": "unfiltered",
-                "base_price": "session_open",
-                "offset_mode": "atr",
-                "atr_window": 5,
-                "k": 0.25,
-                "direction": "both",
-                "exit_mode": "eod",
-                "weekend_exit": false,
-                "sweep": true
-            }))
-        );
-        assert_eq!(
-            req.params.get("ib"),
-            Some(&json!({ "ib_mode": "both", "ib_bars": 12, "stop_r": 0.25, "sweep": true }))
-        );
+        // Defaults emitted flat at top level (including sweep: true by default).
+        let req = state
+            .build_request_with_parquet_dir(Some(Path::new("/nonexistent/fortress_dir")))
+            .expect("request");
+        assert_eq!(req.params.get("filter_stage"), Some(&json!("unfiltered")));
+        assert_eq!(req.params.get("base_price"), Some(&json!("session_open")));
+        assert_eq!(req.params.get("offset_mode"), Some(&json!("atr")));
+        assert_eq!(req.params.get("atr_window"), Some(&json!(5)));
+        assert_eq!(req.params.get("k"), Some(&json!(0.25)));
+        assert_eq!(req.params.get("direction"), Some(&json!("both")));
+        assert_eq!(req.params.get("exit_mode"), Some(&json!("eod")));
+        assert_eq!(req.params.get("weekend_exit"), Some(&json!(false)));
+        assert_eq!(req.params.get("ib_mode"), Some(&json!("both")));
+        assert_eq!(req.params.get("ib_bars"), Some(&json!(12)));
+        assert_eq!(req.params.get("stop_r"), Some(&json!(0.25)));
+        assert_eq!(req.params.get("sweep"), Some(&json!(true)));
+        assert!(!req.params.contains_key("breakout"));
+        assert!(!req.params.contains_key("ib"));
+        assert!(!req.params.contains_key("parquet_paths"));
 
         // Update all Breakout and IB pills.
         state.set_filter_stage(FilterStage::Filtered);
@@ -2158,26 +2186,22 @@ mod tests {
         state.set_ib_bars(18);
         state.set_stop_r(0.5);
 
-        let updated = state.build_request().expect("updated request");
-        assert_eq!(
-            updated.params.get("breakout"),
-            Some(&json!({
-                "filter_stage": "filtered",
-                "base_price": "prev_close",
-                "offset_mode": "crabel",
-                "atr_window": 20,
-                "k": 0.75,
-                "direction": "long",
-                "exit_mode": "max_bars",
-                "max_bars": 8,
-                "weekend_exit": true,
-                "sweep": true
-            }))
-        );
-        assert_eq!(
-            updated.params.get("ib"),
-            Some(&json!({ "ib_mode": "reversal", "ib_bars": 18, "stop_r": 0.5, "sweep": true }))
-        );
+        let updated = state
+            .build_request_with_parquet_dir(Some(Path::new("/nonexistent/fortress_dir")))
+            .expect("updated request");
+        assert_eq!(updated.params.get("filter_stage"), Some(&json!("filtered")));
+        assert_eq!(updated.params.get("base_price"), Some(&json!("prev_close")));
+        assert_eq!(updated.params.get("offset_mode"), Some(&json!("crabel")));
+        assert_eq!(updated.params.get("atr_window"), Some(&json!(20)));
+        assert_eq!(updated.params.get("k"), Some(&json!(0.75)));
+        assert_eq!(updated.params.get("direction"), Some(&json!("long")));
+        assert_eq!(updated.params.get("exit_mode"), Some(&json!("max_bars")));
+        assert_eq!(updated.params.get("max_bars"), Some(&json!(8)));
+        assert_eq!(updated.params.get("weekend_exit"), Some(&json!(true)));
+        assert_eq!(updated.params.get("ib_mode"), Some(&json!("reversal")));
+        assert_eq!(updated.params.get("ib_bars"), Some(&json!(18)));
+        assert_eq!(updated.params.get("stop_r"), Some(&json!(0.5)));
+        assert_eq!(updated.params.get("sweep"), Some(&json!(true)));
     }
 
     #[test]
@@ -2207,35 +2231,36 @@ mod tests {
         state.set_stop_r(0.0);
 
         // Only IB params appear in request while Breakout is deselected.
-        let ib_req = state.build_request().expect("ib request");
-        assert!(!ib_req.params.contains_key("breakout"));
-        assert_eq!(
-            ib_req.params.get("ib"),
-            Some(&json!({ "ib_mode": "breakout", "ib_bars": 6, "stop_r": 0.0, "sweep": true }))
-        );
+        let ib_req = state
+            .build_request_with_parquet_dir(Some(Path::new("/nonexistent/fortress_dir")))
+            .expect("ib request");
+        assert!(!ib_req.params.contains_key("base_price"));
+        assert_eq!(ib_req.params.get("ib_mode"), Some(&json!("breakout")));
+        assert_eq!(ib_req.params.get("ib_bars"), Some(&json!(6)));
+        assert_eq!(ib_req.params.get("stop_r"), Some(&json!(0.0)));
+        assert_eq!(ib_req.params.get("sweep"), Some(&json!(true)));
 
         // Re-enable breakout and verify previous selections were preserved.
         state.toggle_strategy("breakout");
-        let both_req = state.build_request().expect("both request");
+        let both_req = state
+            .build_request_with_parquet_dir(Some(Path::new("/nonexistent/fortress_dir")))
+            .expect("both request");
         assert_eq!(
-            both_req.params.get("breakout"),
-            Some(&json!({
-                "filter_stage": "filtered",
-                "base_price": "prev_high",
-                "offset_mode": "sheldon",
-                "atr_window": 40,
-                "k": 1.0,
-                "direction": "short",
-                "exit_mode": "max_bars",
-                "max_bars": 10,
-                "weekend_exit": true,
-                "sweep": true
-            }))
+            both_req.params.get("filter_stage"),
+            Some(&json!("filtered"))
         );
-        assert_eq!(
-            both_req.params.get("ib"),
-            Some(&json!({ "ib_mode": "breakout", "ib_bars": 6, "stop_r": 0.0, "sweep": true }))
-        );
+        assert_eq!(both_req.params.get("base_price"), Some(&json!("prev_high")));
+        assert_eq!(both_req.params.get("offset_mode"), Some(&json!("sheldon")));
+        assert_eq!(both_req.params.get("atr_window"), Some(&json!(40)));
+        assert_eq!(both_req.params.get("k"), Some(&json!(1.0)));
+        assert_eq!(both_req.params.get("direction"), Some(&json!("short")));
+        assert_eq!(both_req.params.get("exit_mode"), Some(&json!("max_bars")));
+        assert_eq!(both_req.params.get("max_bars"), Some(&json!(10)));
+        assert_eq!(both_req.params.get("weekend_exit"), Some(&json!(true)));
+        assert_eq!(both_req.params.get("ib_mode"), Some(&json!("breakout")));
+        assert_eq!(both_req.params.get("ib_bars"), Some(&json!(6)));
+        assert_eq!(both_req.params.get("stop_r"), Some(&json!(0.0)));
+        assert_eq!(both_req.params.get("sweep"), Some(&json!(true)));
 
         // Deselect all -> build_request returns None without panicking.
         state.toggle_strategy("breakout");
@@ -2263,9 +2288,10 @@ mod tests {
         assert_eq!(state.breakout_params.enabled_dows, [true; 5]);
         assert!(state.breakout_params.exclude_dows().is_empty());
 
-        let req = state.build_request().expect("request");
-        let params = req.params.get("breakout").expect("breakout params");
-        assert!(params.get("exclude_dows").is_none());
+        let req = state
+            .build_request_with_parquet_dir(Some(Path::new("/nonexistent/fortress_dir")))
+            .expect("request");
+        assert!(!req.params.contains_key("exclude_dows"));
     }
 
     #[test]
@@ -2279,70 +2305,46 @@ mod tests {
         assert!(state.breakout_params.is_dow_enabled(0));
         assert_eq!(state.breakout_params.exclude_dows(), vec![3]);
 
-        let req = state.build_request().expect("request");
-        assert_eq!(
-            req.params.get("breakout"),
-            Some(&json!({
-                "filter_stage": "filtered",
-                "base_price": "session_open",
-                "offset_mode": "atr",
-                "atr_window": 5,
-                "k": 0.25,
-                "direction": "both",
-                "exit_mode": "eod",
-                "weekend_exit": false,
-                "exclude_dows": [3],
-                "sweep": true
-            }))
-        );
+        let req = state
+            .build_request_with_parquet_dir(Some(Path::new("/nonexistent/fortress_dir")))
+            .expect("request");
+        assert_eq!(req.params.get("filter_stage"), Some(&json!("filtered")));
+        assert_eq!(req.params.get("exclude_dows"), Some(&json!([3])));
+        assert_eq!(req.params.get("sweep"), Some(&json!(true)));
 
         // Switching back to unfiltered omits exclude_dows while preserving toggle state.
         state.set_filter_stage(FilterStage::Unfiltered);
-        let unfiltered_req = state.build_request().expect("unfiltered req");
-        let unfiltered_params = unfiltered_req
-            .params
-            .get("breakout")
-            .expect("breakout params");
+        let unfiltered_req = state
+            .build_request_with_parquet_dir(Some(Path::new("/nonexistent/fortress_dir")))
+            .expect("unfiltered req");
         assert_eq!(
-            unfiltered_params.get("filter_stage"),
+            unfiltered_req.params.get("filter_stage"),
             Some(&json!("unfiltered"))
         );
-        assert!(unfiltered_params.get("exclude_dows").is_none());
+        assert!(!unfiltered_req.params.contains_key("exclude_dows"));
         assert!(!state.breakout_params.is_dow_enabled(3));
 
         // Returning to filtered restores exclude_dows.
         state.set_filter_stage(FilterStage::Filtered);
         let refiltered = state.build_request().expect("refiltered req");
-        assert_eq!(
-            refiltered
-                .params
-                .get("breakout")
-                .and_then(|v| v.get("exclude_dows")),
-            Some(&json!([3]))
-        );
+        assert_eq!(refiltered.params.get("exclude_dows"), Some(&json!([3])));
 
         // Preserved across strategy toggles.
         state.toggle_strategy("breakout");
         state.toggle_strategy("ib");
-        assert!(!state.build_request().expect("ib req").params.contains_key("breakout"));
+        assert!(!state
+            .build_request()
+            .expect("ib req")
+            .params
+            .contains_key("exclude_dows"));
         state.toggle_strategy("breakout");
         let restored = state.build_request().expect("restored req");
-        assert_eq!(
-            restored
-                .params
-                .get("breakout")
-                .and_then(|v| v.get("exclude_dows")),
-            Some(&json!([3]))
-        );
+        assert_eq!(restored.params.get("exclude_dows"), Some(&json!([3])));
 
         // Re-enabling Thu removes exclude_dows again.
         state.toggle_breakout_dow(3);
         let clean = state.build_request().expect("clean req");
-        assert!(clean
-            .params
-            .get("breakout")
-            .and_then(|v| v.get("exclude_dows"))
-            .is_none());
+        assert!(!clean.params.contains_key("exclude_dows"));
     }
 
     #[test]
@@ -2355,8 +2357,8 @@ mod tests {
             (FilterStage::Filtered, "filtered"),
         ] {
             state.set_filter_stage(stage);
-            let p = state.build_request().unwrap().params["breakout"].clone();
-            assert_eq!(p["filter_stage"], json!(expected));
+            let p = state.build_request().unwrap().params;
+            assert_eq!(p.get("filter_stage"), Some(&json!(expected)));
         }
 
         for (base, expected) in [
@@ -2366,8 +2368,8 @@ mod tests {
             (BasePrice::PrevLow, "prev_low"),
         ] {
             state.set_base_price(base);
-            let p = state.build_request().unwrap().params["breakout"].clone();
-            assert_eq!(p["base_price"], json!(expected));
+            let p = state.build_request().unwrap().params;
+            assert_eq!(p.get("base_price"), Some(&json!(expected)));
         }
 
         for (mode, expected) in [
@@ -2377,8 +2379,8 @@ mod tests {
             (OffsetMode::Crabel, "crabel"),
         ] {
             state.set_offset_mode(mode);
-            let p = state.build_request().unwrap().params["breakout"].clone();
-            assert_eq!(p["offset_mode"], json!(expected));
+            let p = state.build_request().unwrap().params;
+            assert_eq!(p.get("offset_mode"), Some(&json!(expected)));
         }
 
         for (dir, expected) in [
@@ -2387,32 +2389,32 @@ mod tests {
             (TradeDirection::Short, "short"),
         ] {
             state.set_direction(dir);
-            let p = state.build_request().unwrap().params["breakout"].clone();
-            assert_eq!(p["direction"], json!(expected));
+            let p = state.build_request().unwrap().params;
+            assert_eq!(p.get("direction"), Some(&json!(expected)));
         }
 
         state.set_exit_mode(ExitMode::Eod);
-        let eod = state.build_request().unwrap().params["breakout"].clone();
-        assert_eq!(eod["exit_mode"], json!("eod"));
-        assert!(eod.get("max_bars").is_none());
+        let eod = state.build_request().unwrap().params;
+        assert_eq!(eod.get("exit_mode"), Some(&json!("eod")));
+        assert!(!eod.contains_key("max_bars"));
 
         state.set_exit_mode(ExitMode::MaxBars);
         for &bars in MAX_BARS_OPTIONS {
             state.set_max_bars(bars);
-            let mb = state.build_request().unwrap().params["breakout"].clone();
-            assert_eq!(mb["exit_mode"], json!("max_bars"));
-            assert_eq!(mb["max_bars"], json!(bars));
+            let mb = state.build_request().unwrap().params;
+            assert_eq!(mb.get("exit_mode"), Some(&json!("max_bars")));
+            assert_eq!(mb.get("max_bars"), Some(&json!(bars)));
         }
 
         state.toggle_weekend_exit();
         assert_eq!(
-            state.build_request().unwrap().params["breakout"]["weekend_exit"],
-            json!(true)
+            state.build_request().unwrap().params.get("weekend_exit"),
+            Some(&json!(true))
         );
         state.toggle_weekend_exit();
         assert_eq!(
-            state.build_request().unwrap().params["breakout"]["weekend_exit"],
-            json!(false)
+            state.build_request().unwrap().params.get("weekend_exit"),
+            Some(&json!(false))
         );
     }
 
@@ -2822,28 +2824,96 @@ mod tests {
     #[test]
     fn grid_sweep_toggle_emits_sweep_true_in_engine_request() {
         let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
-        state.toggle_strategy("volatility_breakout");
-        state.toggle_strategy("ib_breakout");
+        state.focus_strategy("breakout");
 
-        // Grid Sweep mode (default) emits sweep: true on every selected strategy
+        // Grid Sweep mode (default) emits top-level sweep: true for Volatility Breakout.
         assert_eq!(state.run_mode, RunMode::GridSweep);
-        let sweep_req = state.build_request().expect("sweep req");
-        assert_eq!(
-            sweep_req.params["volatility_breakout"].get("sweep"),
-            Some(&json!(true))
-        );
-        assert_eq!(
-            sweep_req.params["ib_breakout"].get("sweep"),
-            Some(&json!(true))
-        );
+        let vb_sweep_req = state.build_request().expect("vb sweep req");
+        assert_eq!(vb_sweep_req.params.get("sweep"), Some(&json!(true)));
+        assert!(!vb_sweep_req.params.contains_key("breakout"));
 
-        // Single mode omits sweep
+        // Also emits top-level sweep: true for Initial Balance.
+        state.focus_strategy("ib");
+        let ib_sweep_req = state.build_request().expect("ib sweep req");
+        assert_eq!(ib_sweep_req.params.get("sweep"), Some(&json!(true)));
+        assert!(!ib_sweep_req.params.contains_key("ib"));
+
+        // Single mode omits sweep.
         state.set_run_mode(RunMode::Single);
         let single_req = state.build_request().expect("single req");
-        assert!(single_req.params["volatility_breakout"]
-            .get("sweep")
-            .is_none());
-        assert!(single_req.params["ib_breakout"].get("sweep").is_none());
+        assert!(!single_req.params.contains_key("sweep"));
+    }
+
+    #[test]
+    fn build_request_resolves_fortress_parquet_paths_when_present() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bajang_fortress_paths_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp fortress dir");
+
+        let xau_file = tmp_dir.join("xauusd_m5.parquet");
+        let us500_file = tmp_dir.join("usa500idxusd_m5.parquet");
+        std::fs::write(&xau_file, b"").expect("write dummy xau parquet");
+        std::fs::write(&us500_file, b"").expect("write dummy us500 parquet");
+
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        state.focus_strategy("breakout");
+        state.toggle_ticker("US500");
+
+        let req = state
+            .build_request_with_parquet_dir(Some(&tmp_dir))
+            .expect("request with parquet dir");
+        assert_eq!(req.params.get("sweep"), Some(&json!(true)));
+        assert_eq!(
+            req.params.get("parquet_paths"),
+            Some(&json!({
+                "US500": us500_file.to_string_lossy(),
+                "XAUUSD": xau_file.to_string_lossy(),
+            }))
+        );
+
+        // Cleanly omits parquet_paths when no local file exists.
+        let empty_dir = tmp_dir.join("missing");
+        let missing_req = state
+            .build_request_with_parquet_dir(Some(&empty_dir))
+            .expect("request with missing dir");
+        assert!(!missing_req.params.contains_key("parquet_paths"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn multi_card_results_render_and_count_properly() {
+        let mut results = Vec::new();
+        for (i, pnl) in [1200.0, -350.0, 480.0, 0.0].into_iter().enumerate() {
+            let mut r = sample_result("US500", "breakout", "Pass", false);
+            r.summary = json!({
+                "total_net_pnl": pnl,
+                "np_dd_ratio_net": pnl / 100.0,
+                "trade_count": 20 + i,
+            });
+            results.push(r);
+        }
+
+        let show_all = filter_and_sort_reports(&results, ReportSort::NpDd, false);
+        assert_eq!(show_all.total, 4);
+        assert_eq!(show_all.shown, 4);
+        assert_eq!(show_all.items.len(), 4);
+        assert_eq!(
+            format_report_count_label(show_all.shown, show_all.total, false),
+            "Showing all 4 tested"
+        );
+
+        let profitable = filter_and_sort_reports(&results, ReportSort::NpDd, true);
+        assert_eq!(profitable.total, 4);
+        assert_eq!(profitable.shown, 2);
+        assert_eq!(profitable.items.len(), 2);
+        assert_eq!(
+            format_report_count_label(profitable.shown, profitable.total, true),
+            "Showing 2 profitable of 4 tested"
+        );
     }
 
     #[test]
