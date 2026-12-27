@@ -746,6 +746,7 @@ impl StrategiesHomeState {
         if sweep {
             params.insert("sweep".to_string(), serde_json::json!(true));
         }
+        params.insert("is_fraction".to_string(), serde_json::json!(0.7));
 
         let mut parquet_paths = serde_json::Map::new();
         for ticker in &self.selected_tickers {
@@ -2168,6 +2169,7 @@ mod tests {
         assert_eq!(req.params.get("ib_bars"), Some(&json!(12)));
         assert_eq!(req.params.get("stop_r"), Some(&json!(0.25)));
         assert_eq!(req.params.get("sweep"), Some(&json!(true)));
+        assert_eq!(req.params.get("is_fraction"), Some(&json!(0.7)));
         assert!(!req.params.contains_key("breakout"));
         assert!(!req.params.contains_key("ib"));
         assert!(!req.params.contains_key("parquet_paths"));
@@ -2202,6 +2204,7 @@ mod tests {
         assert_eq!(updated.params.get("ib_bars"), Some(&json!(18)));
         assert_eq!(updated.params.get("stop_r"), Some(&json!(0.5)));
         assert_eq!(updated.params.get("sweep"), Some(&json!(true)));
+        assert_eq!(updated.params.get("is_fraction"), Some(&json!(0.7)));
     }
 
     #[test]
