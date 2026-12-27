@@ -40,16 +40,17 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
     active_strategy_title, backtest_assumptions_strip, build_chart_handoff,
-    classify_strategy_study, compute_metric_delta, delta_badge, dow_index_for_card,
+    classify_strategy_study, compute_metric_direction, dow_index_for_card,
     dow_label_for_index, empty_profitable_message, empty_report_state, equity_sparkline_with_meta,
     extract_adx_slice_params, extract_raw_robustness_metrics, extract_raw_summary_metrics,
     extract_report_metrics, extract_robustness_stats, filter_and_sort_reports,
     filter_comparison_badge, filter_comparison_verdict, filter_lab_cta_label, filter_stage_badge,
     format_adx_slice_label, format_compact_count_label, format_k_pill, format_stop_r_pill,
-    format_strategy_category_label, normalize_ib_terminology, offline_card, param_chips_row,
-    run_button_label, should_show_runner, show_fortress_terminal, show_ib_workspace,
-    show_vb_workspace, verdict_badge, verdict_badge_muted, AdxSmaFilterMode, BasePrice, CostMode,
-    DecomposeRunState, DeltaFormat, EquityView, ExitMode, FilterRunState, FilterStage, IbMode,
+    format_strategy_category_label, metric_direction_arrow, normalize_ib_terminology, offline_card,
+    param_chips_row, run_button_label, should_show_runner, show_fortress_terminal,
+    show_ib_workspace, show_vb_workspace, verdict_badge, verdict_badge_muted, AdxSmaFilterMode,
+    BasePrice, CostMode, DecomposeRunState, EquityView, ExitMode, FilterRunState, FilterStage,
+    IbMode, MetricDirection,
     OffsetMode, ReportSort, RunMode, RunState, SidecarLoadState, StrategiesHomeState, StudyMatch,
     TradeDirection, ADX_SMA_PERIODS, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS,
     OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
@@ -2973,11 +2974,8 @@ impl BajangApp {
                 }
             });
 
-            let metric_cell_with_delta =
-                |label: &'static str,
-                 value: String,
-                 color: Rgba,
-                 delta: Option<strategies_home::MetricDelta>| {
+            let metric_cell =
+                |label: &'static str, value: String, color: Rgba, dir: Option<MetricDirection>| {
                     div()
                         .flex_1()
                         .flex()
@@ -2989,7 +2987,6 @@ impl BajangApp {
                             div()
                                 .flex()
                                 .flex_row()
-                                .flex_wrap()
                                 .items_center()
                                 .gap_1()
                                 .child(
@@ -2999,7 +2996,7 @@ impl BajangApp {
                                         .text_color(color)
                                         .child(value),
                                 )
-                                .children(delta_badge(delta)),
+                                .children(metric_direction_arrow(dir)),
                         )
                 };
 
@@ -3050,10 +3047,10 @@ impl BajangApp {
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(metric_cell_with_delta("Net PnL", base_metrics.pnl, base_pnl_color, None))
-                        .child(metric_cell_with_delta("Win Rate", base_metrics.win_rate, TEXT, None))
-                        .child(metric_cell_with_delta("NP/DD", base_metrics.np_dd, TEXT, None))
-                        .child(metric_cell_with_delta("Max DD", base_metrics.max_dd, TEXT, None)),
+                        .child(metric_cell("Net PnL", base_metrics.pnl, base_pnl_color, None))
+                        .child(metric_cell("Win Rate", base_metrics.win_rate, TEXT, None))
+                        .child(metric_cell("NP/DD", base_metrics.np_dd, TEXT, None))
+                        .child(metric_cell("Max DD", base_metrics.max_dd, TEXT, None)),
                 )
                 .child(
                     div()
@@ -3063,20 +3060,20 @@ impl BajangApp {
                         .pt_1p5()
                         .border_t_1()
                         .border_color(BORDER)
-                        .child(metric_cell_with_delta("Trades", base_metrics.trades, TEXT, None))
-                        .child(metric_cell_with_delta(
+                        .child(metric_cell("Trades", base_metrics.trades, TEXT, None))
+                        .child(metric_cell(
                             "K-Ratio",
                             base_rob.k_ratio.unwrap_or_else(|| "—".to_string()),
                             MUTED,
                             None,
                         ))
-                        .child(metric_cell_with_delta(
+                        .child(metric_cell(
                             "SQN",
                             base_rob.sqn.unwrap_or_else(|| "—".to_string()),
                             MUTED,
                             None,
                         ))
-                        .child(metric_cell_with_delta(
+                        .child(metric_cell(
                             "DSR",
                             base_rob.dsr.unwrap_or_else(|| "—".to_string()),
                             MUTED,
@@ -3259,49 +3256,32 @@ impl BajangApp {
                                 .flex()
                                 .flex_row()
                                 .gap_2()
-                                .child(metric_cell_with_delta(
+                                .child(metric_cell(
                                     "Net PnL",
                                     f_metrics.pnl,
                                     f_pnl_color,
-                                    compute_metric_delta(
-                                        base_raw.net_pnl,
-                                        f_raw.net_pnl,
-                                        DeltaFormat::Money,
-                                        true,
-                                    ),
+                                    compute_metric_direction(base_raw.net_pnl, f_raw.net_pnl),
                                 ))
-                                .child(metric_cell_with_delta(
+                                .child(metric_cell(
                                     "Win Rate",
                                     f_metrics.win_rate,
                                     TEXT,
-                                    compute_metric_delta(
+                                    compute_metric_direction(
                                         base_raw.win_rate_pct,
                                         f_raw.win_rate_pct,
-                                        DeltaFormat::PercentPoints,
-                                        true,
                                     ),
                                 ))
-                                .child(metric_cell_with_delta(
+                                .child(metric_cell(
                                     "NP/DD",
                                     f_metrics.np_dd,
                                     TEXT,
-                                    compute_metric_delta(
-                                        base_raw.np_dd,
-                                        f_raw.np_dd,
-                                        DeltaFormat::Ratio,
-                                        true,
-                                    ),
+                                    compute_metric_direction(base_raw.np_dd, f_raw.np_dd),
                                 ))
-                                .child(metric_cell_with_delta(
+                                .child(metric_cell(
                                     "Max DD",
                                     f_metrics.max_dd,
                                     TEXT,
-                                    compute_metric_delta(
-                                        base_raw.max_dd,
-                                        f_raw.max_dd,
-                                        DeltaFormat::Money,
-                                        false,
-                                    ),
+                                    compute_metric_direction(base_raw.max_dd, f_raw.max_dd),
                                 )),
                         )
                         .child(
@@ -3312,49 +3292,32 @@ impl BajangApp {
                                 .pt_1p5()
                                 .border_t_1()
                                 .border_color(BORDER)
-                                .child(metric_cell_with_delta(
+                                .child(metric_cell(
                                     "Trades",
                                     f_metrics.trades,
                                     TEXT,
-                                    compute_metric_delta(
-                                        base_raw.trades,
-                                        f_raw.trades,
-                                        DeltaFormat::Count,
-                                        true,
-                                    ),
+                                    compute_metric_direction(base_raw.trades, f_raw.trades),
                                 ))
-                                .child(metric_cell_with_delta(
+                                .child(metric_cell(
                                     "K-Ratio",
                                     f_rob.k_ratio.unwrap_or_else(|| "—".to_string()),
                                     MUTED,
-                                    compute_metric_delta(
+                                    compute_metric_direction(
                                         base_rob_raw.k_ratio,
                                         f_rob_raw.k_ratio,
-                                        DeltaFormat::Ratio,
-                                        true,
                                     ),
                                 ))
-                                .child(metric_cell_with_delta(
+                                .child(metric_cell(
                                     "SQN",
                                     f_rob.sqn.unwrap_or_else(|| "—".to_string()),
                                     MUTED,
-                                    compute_metric_delta(
-                                        base_rob_raw.sqn,
-                                        f_rob_raw.sqn,
-                                        DeltaFormat::Ratio,
-                                        true,
-                                    ),
+                                    compute_metric_direction(base_rob_raw.sqn, f_rob_raw.sqn),
                                 ))
-                                .child(metric_cell_with_delta(
+                                .child(metric_cell(
                                     "DSR",
                                     f_rob.dsr.unwrap_or_else(|| "—".to_string()),
                                     MUTED,
-                                    compute_metric_delta(
-                                        base_rob_raw.dsr,
-                                        f_rob_raw.dsr,
-                                        DeltaFormat::Ratio,
-                                        true,
-                                    ),
+                                    compute_metric_direction(base_rob_raw.dsr, f_rob_raw.dsr),
                                 )),
                         )
                         .child(
