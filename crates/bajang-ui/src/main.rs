@@ -2139,12 +2139,15 @@ impl BajangApp {
                 .child(strategies_block);
         }
 
-        if let Some(lab) = self.strategies_home.picked_lab.clone() {
+        let cur_equity_view = self.strategies_home.equity_view;
+        let can_scan_dow = self.strategies_home.can_scan_dow();
+        let can_scan_adx = self.strategies_home.can_scan_adx();
+        let can_run_filtered = self.strategies_home.can_run_filtered();
+        if let Some(lab) = &self.strategies_home.picked_lab {
             let back_to_results = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
                 this.strategies_home.clear_picked_card();
                 cx.notify();
             });
-            let cur_equity_view = self.strategies_home.equity_view;
             let equity_view_pills = EquityView::ALL.iter().copied().fold(
                 div()
                     .flex()
@@ -2309,7 +2312,6 @@ impl BajangApp {
             };
 
             // ------------------------------------ Section 1: Trading Days (5 cards)
-            let can_scan_dow = self.strategies_home.can_scan_dow();
             let is_scanning_dow = matches!(lab.dow_scan_state, DecomposeRunState::Running);
             let scan_dow_listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                 if this.strategies_home.can_scan_dow() {
@@ -2504,7 +2506,6 @@ impl BajangApp {
                 .child(dow_body);
 
             // ------------------------------------ Section 2: Adaptive ADX Slices (8 cards)
-            let can_scan_adx = self.strategies_home.can_scan_adx();
             let is_scanning_adx = matches!(lab.adx_scan_state, DecomposeRunState::Running);
             let scan_adx_listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                 if this.strategies_home.can_scan_adx() {
@@ -2883,8 +2884,7 @@ impl BajangApp {
                 },
             );
 
-            let can_run_filtered = self.strategies_home.can_run_filtered();
-            let cta_label = filter_lab_cta_label(&lab);
+            let cta_label = filter_lab_cta_label(lab);
             let run_filtered_listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                 if this.strategies_home.can_run_filtered() {
                     this.run_filtered_lab(cx);
