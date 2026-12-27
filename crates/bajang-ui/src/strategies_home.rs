@@ -2384,6 +2384,14 @@ pub fn compute_metric_delta(
     Some(MetricDelta { label, tone })
 }
 
+/// Whether higher or lower values represent an improvement for a metric.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricPolarity {
+    HigherIsBetter,
+    LowerIsBetter,
+    Neutral,
+}
+
 /// Tiny directional indicator comparing a Filtered metric against its Unfiltered baseline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetricDirection {
@@ -2396,6 +2404,16 @@ impl MetricDirection {
         match self {
             Self::Up => "↑",
             Self::Down => "↓",
+        }
+    }
+
+    pub fn color(self, polarity: MetricPolarity) -> Rgba {
+        match (polarity, self) {
+            (MetricPolarity::HigherIsBetter, Self::Up)
+            | (MetricPolarity::LowerIsBetter, Self::Down) => UP_FG,
+            (MetricPolarity::HigherIsBetter, Self::Down)
+            | (MetricPolarity::LowerIsBetter, Self::Up) => DOWN_FG,
+            (MetricPolarity::Neutral, _) => MUTED,
         }
     }
 }
@@ -2419,12 +2437,15 @@ pub fn compute_metric_direction(
 }
 
 /// Subtle arrow glyph rendered inline next to a Filtered metric value (no pill/box).
-pub fn metric_direction_arrow(direction: Option<MetricDirection>) -> Option<Div> {
+pub fn metric_direction_arrow(
+    direction: Option<MetricDirection>,
+    polarity: MetricPolarity,
+) -> Option<Div> {
     let d = direction?;
     Some(
         div()
             .text_size(px(10.))
-            .text_color(MUTED)
+            .text_color(d.color(polarity))
             .child(d.symbol()),
     )
 }
@@ -5313,6 +5334,50 @@ mod tests {
             None
         );
         assert_eq!(compute_metric_direction(None, Some(1.0)), None);
+    }
+
+    #[test]
+    fn metric_direction_semantic_colors() {
+        // Higher is better (e.g. Net PnL, Win Rate, NP/DD, K-Ratio, SQN, DSR).
+        assert_eq!(
+            MetricDirection::Up.color(MetricPolarity::HigherIsBetter),
+            UP_FG
+        );
+        assert_eq!(
+            MetricDirection::Down.color(MetricPolarity::HigherIsBetter),
+            DOWN_FG
+        );
+
+        // Lower is better (Max DD): decreasing is green, increasing is red.
+        assert_eq!(
+            MetricDirection::Down.color(MetricPolarity::LowerIsBetter),
+            UP_FG
+        );
+        assert_eq!(
+            MetricDirection::Up.color(MetricPolarity::LowerIsBetter),
+            DOWN_FG
+        );
+
+        // Neutral (Trades): both directions stay muted.
+        assert_eq!(MetricDirection::Up.color(MetricPolarity::Neutral), MUTED);
+        assert_eq!(MetricDirection::Down.color(MetricPolarity::Neutral), MUTED);
+
+        // Equal or non-finite values omit the arrow altogether.
+        assert!(metric_direction_arrow(
+            compute_metric_direction(Some(10.0), Some(10.0)),
+            MetricPolarity::HigherIsBetter
+        )
+        .is_none());
+        assert!(metric_direction_arrow(
+            compute_metric_direction(Some(f64::NAN), Some(5.0)),
+            MetricPolarity::LowerIsBetter
+        )
+        .is_none());
+        assert!(metric_direction_arrow(
+            compute_metric_direction(Some(5.0), Some(f64::NEG_INFINITY)),
+            MetricPolarity::Neutral
+        )
+        .is_none());
     }
 
     #[test]
