@@ -1348,6 +1348,7 @@ pub fn render_chart_panel<V: 'static>(
     enabled_studies: &[&Study],
     active_extra: Option<ExtraStudy>,
     active_chart_payload: Option<&bajang_core::quant_contract::ChartPayload>,
+    suppress_local_studies: bool,
     symbol_dropdown_open: bool,
     active_stretch: StretchSpec,
     active_filter: BreakoutFilter,
@@ -1389,16 +1390,20 @@ pub fn render_chart_panel<V: 'static>(
     let is_offline = state.source == DataSource::OfflineFixture;
     // Extra studies (Slice 8b) draw only their own overlays; session studies
     // keep the IB machinery.
-    let overlay_comp = match active_extra {
-        Some(_) => Rc::new(OverlayComputation {
+    let overlay_comp = if suppress_local_studies || active_extra.is_some() {
+        Rc::new(OverlayComputation {
             overlays: Vec::new(),
             status_chip: None,
             is_illustrative: false,
-        }),
-        None => cached_overlay_computation(state, tf, enabled_studies, is_offline),
+        })
+    } else {
+        cached_overlay_computation(state, tf, enabled_studies, is_offline)
     };
-    let extra_data: Option<Rc<ExtraStudyData>> =
-        active_extra.map(|study| cached_extra_data(state, study));
+    let extra_data: Option<Rc<ExtraStudyData>> = if suppress_local_studies {
+        None
+    } else {
+        active_extra.map(|study| cached_extra_data(state, study))
+    };
     let (overlay_style, mut study_badge_text) = match active_extra {
         Some(es) => {
             let accent = es.accent();
@@ -1494,7 +1499,7 @@ pub fn render_chart_panel<V: 'static>(
             format_header_badge(active_study, &overlay_comp, state.ib_bars, format_price),
         ),
     };
-    if volatility_breakout {
+    if volatility_breakout && !suppress_local_studies {
         let latest = cached_chart_breakouts(
             state,
             base_anchor,
@@ -1549,12 +1554,14 @@ pub fn render_chart_panel<V: 'static>(
             },
         };
     }
-    let london_enabled = !volatility_breakout
+    let london_enabled = !suppress_local_studies
+        && !volatility_breakout
         && active_extra.is_none()
         && enabled_studies.iter().any(|study| {
             study.study_key.contains("london-open") || study.study_key.contains("ldn-open")
         });
-    let new_york_enabled = !volatility_breakout
+    let new_york_enabled = !suppress_local_studies
+        && !volatility_breakout
         && active_extra.is_none()
         && enabled_studies.iter().any(|study| {
             study.study_key.contains("ny-open") || study.study_key.contains("new-york-open")
@@ -2188,7 +2195,7 @@ pub fn render_chart_panel<V: 'static>(
                 .text_color(badge_fg)
                 .child(badge_label),
         )
-        .when(!(london_enabled || new_york_enabled), |el| {
+        .when(!suppress_local_studies && !(london_enabled || new_york_enabled), |el| {
             el.child(
                 div()
                     .px_2()
@@ -2693,12 +2700,14 @@ pub fn render_chart_panel<V: 'static>(
     let (all_bars_for_canvas, raw_bars_for_canvas) = cached_bar_vectors(state);
     let extra_canvas: Option<(ExtraStudy, Rc<ExtraStudyData>)> = active_extra.zip(extra_data);
     let drawings_for_canvas = state.drawings.active(symbol, timeframe_label(tf));
-    let stretch_for_canvas = if active_stretch == StretchSpec::None {
+    let stretch_for_canvas = if suppress_local_studies || active_stretch == StretchSpec::None {
         Rc::new(Vec::new())
     } else {
         cached_stretch_values(state, active_stretch)
     };
-    let breakout_for_canvas = if volatility_breakout {
+    let breakout_for_canvas = if suppress_local_studies || !volatility_breakout {
+        Rc::new(Vec::new())
+    } else {
         cached_chart_breakouts(
             state,
             base_anchor,
@@ -2706,8 +2715,6 @@ pub fn render_chart_panel<V: 'static>(
             session_pair,
             active_filter,
         )
-    } else {
-        Rc::new(Vec::new())
     };
     let breakout_source_for_canvas = raw_bars_for_canvas;
     let show_quant_overlays_for_canvas = state.show_quant_overlays;
