@@ -39,21 +39,21 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
-    active_strategy_title, backtest_assumptions_strip, build_chart_handoff,
+    active_strategy_title, backtest_assumptions_strip, build_chart_handoff_with_cost,
     classify_strategy_study, compute_metric_direction, dow_index_for_card,
     dow_label_for_index, empty_profitable_message, empty_report_state, equity_sparkline_with_meta,
     extract_adx_slice_params, extract_raw_robustness_metrics, extract_raw_summary_metrics,
     extract_report_metrics, extract_robustness_stats, filter_and_sort_reports,
     filter_comparison_badge, filter_comparison_verdict, filter_lab_cta_label, filter_stage_badge,
-    format_adx_slice_label, format_compact_count_label, format_k_pill, format_stop_r_pill,
-    format_strategy_category_label, metric_direction_arrow, normalize_ib_terminology, offline_card,
-    param_chips_row, run_button_label, should_show_runner, show_fortress_terminal,
-    show_ib_workspace, show_vb_workspace, verdict_badge, verdict_badge_muted, AdxSmaFilterMode,
-    BasePrice, CostMode, DecomposeRunState, EquityView, ExitMode, FilterRunState, FilterStage,
-    IbMode, MetricDirection, MetricPolarity,
-    OffsetMode, ReportSort, RunMode, RunState, SidecarLoadState, StrategiesHomeState, StudyMatch,
-    TradeDirection, ADX_SMA_PERIODS, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS,
-    OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
+    format_adx_slice_label, format_compact_count_label, format_k_pill, format_param_pills,
+    format_stop_r_pill, format_strategy_category_label, metric_direction_arrow,
+    normalize_ib_terminology, offline_card, param_chips_row, run_button_label, should_show_runner,
+    show_fortress_terminal, show_ib_workspace, show_vb_workspace, verdict_badge,
+    verdict_badge_muted, AdxSmaFilterMode, BasePrice, CostMode, DecomposeRunState, EquityView,
+    ExitMode, FilterRunState, FilterStage, IbMode, MetricDirection, MetricPolarity, OffsetMode,
+    ParamPillTone, QuantChartSnapshot, ReportSort, RunMode, RunState, SidecarLoadState,
+    StrategiesHomeState, StudyMatch, TradeDirection, ADX_SMA_PERIODS, ATR_WINDOWS,
+    IB_BARS_OPTIONS, MAX_BARS_OPTIONS, OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
 };
 use theme::*;
 
@@ -370,6 +370,7 @@ struct BajangApp {
     quant_sidecar: QuantSidecar,
     strategies_home: StrategiesHomeState,
     active_chart_payload: Option<ChartPayload>,
+    active_quant_snapshot: Option<QuantChartSnapshot>,
     logo: Arc<Image>,
 }
 
@@ -515,6 +516,7 @@ impl BajangApp {
             quant_sidecar,
             strategies_home,
             active_chart_payload: None,
+            active_quant_snapshot: None,
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 BAJANG_LOGO_PNG.to_vec(),
@@ -719,6 +721,7 @@ impl BajangApp {
             self.chart.overlay_toggles.break_markers = true;
         }
         self.active_chart_payload = handoff.chart_payload;
+        self.active_quant_snapshot = Some(handoff.snapshot);
         self.chart.show_quant_overlays = self.active_chart_payload.is_some();
         self.center_view = handoff.view;
         (self.studies_open, self.journal_open) = default_sidebars_for_view(self.center_view);
@@ -1954,6 +1957,10 @@ impl BajangApp {
             AppView::Chart => self.render_chart(cx),
             AppView::Stats => self.render_stats_view(cx),
         };
+        let snapshot_bar = (self.center_view == AppView::Chart)
+            .then_some(self.active_quant_snapshot.clone())
+            .flatten()
+            .map(|snapshot| self.render_quant_snapshot_bar(&snapshot, cx));
         div()
             .flex_1()
             .flex()
@@ -1965,7 +1972,198 @@ impl BajangApp {
             .when(self.center_view != AppView::Home, |el| {
                 el.child(strategy_bar)
             })
+            .when_some(snapshot_bar, |el, bar| el.child(bar))
             .child(body)
+    }
+
+    fn render_quant_snapshot_bar(
+        &self,
+        snapshot: &QuantChartSnapshot,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pill = |key: Option<&'static str>, value: String, bg: Rgba, value_color: Rgba| {
+            let mut el = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(bg)
+                .border_1()
+                .border_color(BORDER)
+                .text_size(px(11.))
+                .whitespace_nowrap();
+            if let Some(k) = key {
+                el = el.child(
+                    div()
+                        .text_color(MUTED)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(k),
+                );
+            }
+            el.child(
+                div()
+                    .text_color(value_color)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(value),
+            )
+        };
+
+        let mut param_row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1();
+
+        for p in format_param_pills(&snapshot.strategy_id, snapshot.params.as_ref()) {
+            // Active days are shown explicitly below as `Days: ...`.
+            if p.tone == ParamPillTone::Warning && p.value.starts_with("Excl:") {
+                continue;
+            }
+            param_row = param_row.child(pill(p.key, p.value, ROW_ALT, TEXT));
+        }
+
+        let (stage_fg, stage_bg) = if snapshot.filter_stage == "Filtered" {
+            (WARN_FG, WARN_BG)
+        } else {
+            (NEUTRAL_FG, NEUTRAL_BG)
+        };
+        param_row = param_row.child(pill(None, snapshot.filter_stage.clone(), stage_bg, stage_fg));
+        param_row = param_row.child(pill(
+            Some("Days:"),
+            snapshot.active_days_label.clone(),
+            ROW_ALT,
+            TEXT,
+        ));
+        if let Some(adx) = snapshot.adx_filter_label.as_ref() {
+            param_row = param_row.child(pill(Some("ADX:"), adx.clone(), ROW_ALT, TEXT));
+        }
+        if let Some(cost) = snapshot.cost_label.as_ref() {
+            param_row = param_row.child(pill(Some("Cost:"), cost.clone(), ROW_ALT, TEXT));
+        }
+
+        let mut metric_parts: Vec<(String, Rgba)> = Vec::new();
+        if let Some(pnl) = snapshot.net_pnl.as_ref() {
+            let color = match snapshot.net_pnl_value {
+                Some(v) if v >= 0.0 => UP_FG,
+                Some(_) => DOWN_FG,
+                None => TEXT,
+            };
+            metric_parts.push((pnl.clone(), color));
+        }
+        if let Some(np_dd) = snapshot.np_dd.as_ref() {
+            metric_parts.push((format!("NP/DD {np_dd}"), TEXT));
+        }
+        if let Some(wr) = snapshot.win_rate.as_ref() {
+            metric_parts.push((format!("WR {wr}"), TEXT));
+        }
+        if let Some(max_dd) = snapshot.max_dd.as_ref() {
+            metric_parts.push((format!("DD {max_dd}"), TEXT));
+        }
+        if let Some(trades) = snapshot.trades.as_ref() {
+            metric_parts.push((format!("{trades} tr"), MUTED));
+        }
+
+        let mut metrics_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .text_xs()
+            .whitespace_nowrap();
+        for (i, (text, color)) in metric_parts.into_iter().enumerate() {
+            if i > 0 {
+                metrics_row = metrics_row.child(div().text_color(MUTED).child("·"));
+            }
+            metrics_row = metrics_row.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .child(text),
+            );
+        }
+
+        let clear_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+            this.active_chart_payload = None;
+            this.active_quant_snapshot = None;
+            this.chart.show_quant_overlays = false;
+            cx.notify();
+        });
+
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(NEUTRAL_BG)
+                            .border_1()
+                            .border_color(BORDER)
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(NEUTRAL_FG)
+                            .whitespace_nowrap()
+                            .child("Read-only"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(TEXT)
+                            .whitespace_nowrap()
+                            .child(format!("{} · {}", snapshot.ticker, snapshot.strategy_label)),
+                    )
+                    .child(verdict_badge(&snapshot.verdict))
+                    .child(param_row),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2p5()
+                    .child(metrics_row)
+                    .child(
+                        div()
+                            .id("quant-snapshot-clear")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(ROW_ALT)
+                            .border_1()
+                            .border_color(BORDER)
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(MUTED)
+                            .hover(|s| s.text_color(TEXT).border_color(ACCENT))
+                            .whitespace_nowrap()
+                            .child("Clear ×")
+                            .on_click(clear_listener),
+                    ),
+            )
     }
 
     fn render_strategies_section(&mut self, cx: &mut Context<Self>) -> Div {
@@ -2964,11 +3162,13 @@ impl BajangApp {
             };
             let base_chart_listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                 let symbols: Vec<&str> = FORTRESS_ASSETS.iter().map(|a| a.symbol).collect();
-                let handoff = this
-                    .strategies_home
-                    .picked_lab
-                    .as_ref()
-                    .map(|lab| build_chart_handoff(&lab.baseline, &symbols));
+                let handoff = this.strategies_home.picked_lab.as_ref().map(|lab| {
+                    build_chart_handoff_with_cost(
+                        &lab.baseline,
+                        &symbols,
+                        Some(lab.baseline_cost_mode),
+                    )
+                });
                 if let Some(handoff) = handoff {
                     this.apply_chart_handoff(handoff, cx);
                 }
@@ -3227,7 +3427,11 @@ impl BajangApp {
                             let handoff = this.strategies_home.picked_lab.as_ref().and_then(|l| {
                                 match &l.run_state {
                                     FilterRunState::Done(filtered) => {
-                                        Some(build_chart_handoff(filtered, &symbols))
+                                        Some(build_chart_handoff_with_cost(
+                                            filtered,
+                                            &symbols,
+                                            Some(l.cost_mode),
+                                        ))
                                     }
                                     _ => None,
                                 }
@@ -3922,9 +4126,13 @@ impl BajangApp {
                                 let symbols: Vec<&str> =
                                     FORTRESS_ASSETS.iter().map(|a| a.symbol).collect();
                                 let handoff = match &this.strategies_home.run_state {
-                                    RunState::Done(results) => results
-                                        .get(idx)
-                                        .map(|res| build_chart_handoff(res, &symbols)),
+                                    RunState::Done(results) => results.get(idx).map(|res| {
+                                        build_chart_handoff_with_cost(
+                                            res,
+                                            &symbols,
+                                            Some(this.strategies_home.last_run_cost_mode),
+                                        )
+                                    }),
                                     _ => None,
                                 };
                                 if let Some(handoff) = handoff {

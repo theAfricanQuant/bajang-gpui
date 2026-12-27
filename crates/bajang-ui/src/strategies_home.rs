@@ -2640,6 +2640,197 @@ pub fn classify_strategy_study(strategy_id: &str) -> StudyMatch {
     StudyMatch::None
 }
 
+/// Human-readable strategy title for display headers and snapshot strips.
+pub fn strategy_display_label(strategy_id: &str) -> String {
+    match classify_strategy_study(strategy_id) {
+        StudyMatch::Breakout => "Volatility Breakout".to_string(),
+        StudyMatch::InitialBalance => "Initial Balance".to_string(),
+        StudyMatch::None => format_strategy_category_label(strategy_id),
+    }
+}
+
+/// Format active trading weekdays by inverting `params.exclude_dows` (`0=Mon..4=Fri`).
+///
+/// Returns `"All Days"` when `exclude_dows` is absent or empty, and `"No Days"`
+/// safely when every weekday is excluded.
+pub fn active_days_label(params: Option<&Value>) -> String {
+    let Some(arr) = params
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("exclude_dows"))
+        .and_then(Value::as_array)
+    else {
+        return "All Days".to_string();
+    };
+    let excluded: BTreeSet<u8> = arr
+        .iter()
+        .filter_map(Value::as_u64)
+        .filter_map(|d| u8::try_from(d).ok())
+        .filter(|d| *d < 5)
+        .collect();
+    if excluded.is_empty() {
+        return "All Days".to_string();
+    }
+    let active: Vec<&'static str> = WEEKDAYS
+        .iter()
+        .filter(|(d, _)| !excluded.contains(d))
+        .map(|(_, name)| *name)
+        .collect();
+    if active.is_empty() {
+        "No Days".to_string()
+    } else {
+        active.join(", ")
+    }
+}
+
+/// Format the active Adaptive ADX filter label from `params`, if enabled.
+///
+/// Returns e.g. `"Trending · ADX(14)"` or `"Coiling · ADX(10)"`.
+pub fn adx_filter_label(params: Option<&Value>) -> Option<String> {
+    let obj = params?.as_object()?;
+    let mode = obj.get("adx_sma_mode").and_then(Value::as_str)?;
+    let normalized = mode.trim().to_ascii_lowercase();
+    let is_active = matches!(
+        normalized.as_str(),
+        "above" | "below" | "trending" | "coiling" | "rising" | "falling"
+    );
+    if !is_active {
+        return None;
+    }
+    if let Some(period) = obj.get("adx_sma_period").and_then(Value::as_u64) {
+        Some(format_adx_slice_label(&normalized, period as u32))
+    } else {
+        let label = match normalized.as_str() {
+            "below" | "coiling" | "falling" => "Coiling",
+            _ => "Trending",
+        };
+        Some(label.to_string())
+    }
+}
+
+fn format_cost_components(spread: f64, slippage: f64, comm: f64) -> String {
+    if spread.abs() < f64::EPSILON && slippage.abs() < f64::EPSILON && comm.abs() < f64::EPSILON {
+        "Gross 0pt".to_string()
+    } else if (spread - 0.5).abs() < 1e-6
+        && (slippage - 0.25).abs() < 1e-6
+        && comm.abs() < 1e-6
+    {
+        "CFD 1pt".to_string()
+    } else if comm.abs() < f64::EPSILON {
+        format!("{spread}sp / {slippage}sl")
+    } else {
+        format!("{spread} / {comm} / {slippage}")
+    }
+}
+
+/// Derive the execution cost provenance label from `run_meta`, falling back to
+/// `fallback_cost_mode` only when `run_meta` carries no cost metadata.
+pub fn derive_cost_label(
+    run_meta: Option<&Value>,
+    fallback_cost_mode: Option<CostMode>,
+) -> Option<String> {
+    if let Some(m) = run_meta.and_then(Value::as_object) {
+        if let Some(costs_val) = m.get("costs") {
+            if let Some(s) = costs_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                return Some(s.to_string());
+            }
+            if let Some(co) = costs_val.as_object() {
+                let spread = co.get("spread").and_then(Value::as_f64).unwrap_or(0.0);
+                let comm = co
+                    .get("commission_per_side")
+                    .or_else(|| co.get("commission"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let slip = co.get("slippage").and_then(Value::as_f64).unwrap_or(0.0);
+                return Some(format_cost_components(spread, slip, comm));
+            }
+        }
+        let has_flat_cost = m.contains_key("spread")
+            || m.contains_key("slippage")
+            || m.contains_key("commission_per_side")
+            || m.contains_key("commission");
+        if has_flat_cost {
+            let spread = m.get("spread").and_then(Value::as_f64).unwrap_or(0.0);
+            let comm = m
+                .get("commission_per_side")
+                .or_else(|| m.get("commission"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let slip = m.get("slippage").and_then(Value::as_f64).unwrap_or(0.0);
+            return Some(format_cost_components(spread, slip, comm));
+        }
+    }
+    fallback_cost_mode.map(|c| c.label().to_string())
+}
+
+/// Derive `"Filtered"` or `"Unfiltered"` strictly from `params`.
+pub fn derive_filter_stage(params: Option<&Value>) -> String {
+    if let Some(stage) = extract_filter_stage_label(params) {
+        return stage;
+    }
+    let has_excl = params
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("exclude_dows"))
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty());
+    if has_excl || adx_filter_label(params).is_some() {
+        "Filtered".to_string()
+    } else {
+        "Unfiltered".to_string()
+    }
+}
+
+fn non_placeholder_metric(value: String) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty() && trimmed != "—").then_some(value)
+}
+
+/// Lightweight, read-only snapshot of a selected strategy result shown above
+/// the Chart canvas after clicking **View on Chart**.
+///
+/// Holds no `StrategyRunResult`, equity curve, or trade list so rendering the
+/// Chart view never clones heavy backtest payloads.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuantChartSnapshot {
+    pub strategy_id: String,
+    pub strategy_label: String,
+    pub ticker: String,
+    pub params: Option<Value>,
+    pub verdict: String,
+    pub filter_stage: String,
+    pub active_days_label: String,
+    pub adx_filter_label: Option<String>,
+    pub cost_label: Option<String>,
+    pub net_pnl: Option<String>,
+    pub net_pnl_value: Option<f64>,
+    pub np_dd: Option<String>,
+    pub win_rate: Option<String>,
+    pub max_dd: Option<String>,
+    pub trades: Option<String>,
+}
+
+impl QuantChartSnapshot {
+    pub fn from_result(result: &StrategyRunResult, fallback_cost_mode: Option<CostMode>) -> Self {
+        let metrics = extract_report_metrics(&result.summary);
+        Self {
+            strategy_id: result.strategy_id.clone(),
+            strategy_label: strategy_display_label(&result.strategy_id),
+            ticker: result.ticker.clone(),
+            params: result.params.clone(),
+            verdict: result.verdict.clone(),
+            filter_stage: derive_filter_stage(result.params.as_ref()),
+            active_days_label: active_days_label(result.params.as_ref()),
+            adx_filter_label: adx_filter_label(result.params.as_ref()),
+            cost_label: derive_cost_label(result.run_meta.as_ref(), fallback_cost_mode),
+            net_pnl: non_placeholder_metric(metrics.pnl),
+            net_pnl_value: metrics.pnl_value,
+            np_dd: non_placeholder_metric(metrics.np_dd),
+            win_rate: non_placeholder_metric(metrics.win_rate),
+            max_dd: non_placeholder_metric(metrics.max_dd),
+            trades: non_placeholder_metric(metrics.trades),
+        }
+    }
+}
+
 /// Output of the pure `View on Chart` handoff helper.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChartHandoff {
@@ -2649,6 +2840,7 @@ pub struct ChartHandoff {
     pub enable_ib_overlays: bool,
     pub study_match: StudyMatch,
     pub chart_payload: Option<ChartPayload>,
+    pub snapshot: QuantChartSnapshot,
 }
 
 fn payload_is_empty(payload: &ChartPayload) -> bool {
@@ -2659,10 +2851,12 @@ fn payload_is_empty(payload: &ChartPayload) -> bool {
 }
 
 /// Pure, unit-testable helper computing the state transition when the user
-/// clicks **View on Chart** on a report card.
-pub fn build_chart_handoff(
+/// clicks **View on Chart** on a report card, with an optional fallback cost
+/// basis when `run_meta` omits cost details.
+pub fn build_chart_handoff_with_cost(
     result: &StrategyRunResult,
     available_symbols: &[&str],
+    fallback_cost_mode: Option<CostMode>,
 ) -> ChartHandoff {
     let asset_idx = available_symbols
         .iter()
@@ -2678,7 +2872,18 @@ pub fn build_chart_handoff(
         enable_ib_overlays: matches!(study_match, StudyMatch::InitialBalance),
         study_match,
         chart_payload,
+        snapshot: QuantChartSnapshot::from_result(result, fallback_cost_mode),
     }
+}
+
+/// Pure, unit-testable helper computing the state transition when the user
+/// clicks **View on Chart** on a report card.
+#[cfg(test)]
+pub fn build_chart_handoff(
+    result: &StrategyRunResult,
+    available_symbols: &[&str],
+) -> ChartHandoff {
+    build_chart_handoff_with_cost(result, available_symbols, None)
 }
 
 /// Small labeled pill displaying a strategy verdict badge.
@@ -5814,5 +6019,178 @@ mod tests {
             FilterComparison::Mixed.colors(),
             FilterComparison::Same.colors()
         );
+    }
+
+    #[test]
+    fn quant_snapshot_formats_volatility_breakout_filtered_result() {
+        let result = StrategyRunResult {
+            ticker: "XAUUSD".to_string(),
+            strategy_id: "volatility_breakout".to_string(),
+            params: Some(json!({
+                "base_price": "session_open",
+                "offset_mode": "prev_range",
+                "k": 0.5,
+                "direction": "both",
+                "exit_mode": "eod",
+                "filter_stage": "filtered",
+                "exclude_dows": [0, 1, 4],
+                "adx_sma_mode": "above",
+                "adx_sma_period": 14,
+            })),
+            is_split_index: Some(100),
+            run_meta: Some(json!({
+                "costs": {
+                    "spread": 0.5,
+                    "slippage": 0.25,
+                    "commission_per_side": 0.0
+                }
+            })),
+            data_source: None,
+            warning: None,
+            summary: json!({
+                "total_net_pnl": 1640.80,
+                "np_dd": 3.91,
+                "win_rate_pct": 26.8,
+                "max_drawdown": -419.50,
+                "num_trades": 2938
+            }),
+            robustness: json!({}),
+            verdict: "PROMISING".to_string(),
+            trades: json!([]),
+            equity: json!([]),
+            chart_payload: ChartPayload::default(),
+        };
+
+        let handoff =
+            build_chart_handoff_with_cost(&result, &["XAUUSD"], Some(CostMode::Gross0Pt));
+        let snap = &handoff.snapshot;
+
+        assert_eq!(snap.ticker, "XAUUSD");
+        assert_eq!(snap.strategy_label, "Volatility Breakout");
+        assert_eq!(snap.filter_stage, "Filtered");
+        assert_eq!(snap.active_days_label, "Wed, Thu");
+        assert_eq!(snap.adx_filter_label.as_deref(), Some("Trending · ADX(14)"));
+        // run_meta wins over fallback CostMode::Gross0Pt so provenance never drifts.
+        assert_eq!(snap.cost_label.as_deref(), Some("CFD 1pt"));
+        assert_eq!(snap.trades.as_deref(), Some("2938"));
+        assert!(snap.np_dd.is_some());
+        assert!(snap.win_rate.is_some());
+
+        let pills = format_param_pills(&snap.strategy_id, snap.params.as_ref());
+        assert!(pills
+            .iter()
+            .any(|p| p.key == Some("Base:") && p.value == "Session Open"));
+        assert!(pills
+            .iter()
+            .any(|p| p.key == Some("Offset:") && p.value == "Prev Range"));
+        assert!(pills.iter().any(|p| p.key == Some("k:") && p.value == "0.50"));
+        assert!(pills.iter().any(|p| p.key == Some("Dir:") && p.value == "Both"));
+        assert!(pills.iter().any(|p| p.key == Some("Exit:") && p.value == "EOD"));
+    }
+
+    #[test]
+    fn quant_snapshot_formats_initial_balance_result() {
+        let result = StrategyRunResult {
+            ticker: "US500".to_string(),
+            strategy_id: "ib_breakout".to_string(),
+            params: Some(json!({
+                "ib_mode": "breakout",
+                "ib_bars": 12,
+                "stop_r": 1.0,
+            })),
+            is_split_index: None,
+            run_meta: Some(json!({
+                "costs": {
+                    "spread": 0.0,
+                    "slippage": 0.0,
+                    "commission_per_side": 0.0
+                }
+            })),
+            data_source: None,
+            warning: None,
+            summary: json!({}),
+            robustness: json!({}),
+            verdict: "ROBUST".to_string(),
+            trades: json!([]),
+            equity: json!([]),
+            chart_payload: ChartPayload::default(),
+        };
+
+        let snap = QuantChartSnapshot::from_result(&result, None);
+        assert_eq!(snap.strategy_label, "Initial Balance");
+        assert_eq!(snap.filter_stage, "Unfiltered");
+        assert_eq!(snap.active_days_label, "All Days");
+        assert_eq!(snap.adx_filter_label, None);
+        assert_eq!(snap.cost_label.as_deref(), Some("Gross 0pt"));
+
+        let pills = format_param_pills(&snap.strategy_id, snap.params.as_ref());
+        assert!(pills
+            .iter()
+            .any(|p| p.key == Some("Mode:") && p.value == "Breakout"));
+        assert!(pills
+            .iter()
+            .any(|p| p.key == Some("IB:") && p.value == "12 bars"));
+        assert!(pills
+            .iter()
+            .any(|p| p.key == Some("Stop:") && p.value == "1.00R"));
+    }
+
+    #[test]
+    fn active_days_label_inverts_exclude_dows_safely() {
+        assert_eq!(active_days_label(None), "All Days");
+        assert_eq!(active_days_label(Some(&json!({}))), "All Days");
+        assert_eq!(
+            active_days_label(Some(&json!({ "exclude_dows": [] }))),
+            "All Days"
+        );
+        assert_eq!(
+            active_days_label(Some(&json!({ "exclude_dows": [0, 1, 4] }))),
+            "Wed, Thu"
+        );
+        assert_eq!(
+            active_days_label(Some(&json!({ "exclude_dows": [2] }))),
+            "Mon, Tue, Thu, Fri"
+        );
+        assert_eq!(
+            active_days_label(Some(&json!({ "exclude_dows": [0, 1, 2, 3, 4] }))),
+            "No Days"
+        );
+        // Out-of-range weekend indices are ignored cleanly.
+        assert_eq!(
+            active_days_label(Some(&json!({ "exclude_dows": [5, 6] }))),
+            "All Days"
+        );
+    }
+
+    #[test]
+    fn cost_label_derives_from_run_meta_before_fallback() {
+        let nested_gross = json!({
+            "costs": { "spread": 0.0, "slippage": 0.0, "commission_per_side": 0.0 }
+        });
+        assert_eq!(
+            derive_cost_label(Some(&nested_gross), Some(CostMode::Cfd1Pt)).as_deref(),
+            Some("Gross 0pt")
+        );
+
+        let nested_cfd = json!({
+            "costs": { "spread": 0.5, "slippage": 0.25, "commission_per_side": 0.0 }
+        });
+        assert_eq!(
+            derive_cost_label(Some(&nested_cfd), Some(CostMode::Gross0Pt)).as_deref(),
+            Some("CFD 1pt")
+        );
+
+        let flat_custom = json!({ "spread": 1.2, "slippage": 0.4 });
+        assert_eq!(
+            derive_cost_label(Some(&flat_custom), Some(CostMode::Gross0Pt)).as_deref(),
+            Some("1.2sp / 0.4sl")
+        );
+
+        // Fallback only used when run_meta has no cost metadata at all.
+        assert_eq!(
+            derive_cost_label(Some(&json!({ "bars": 5000 })), Some(CostMode::Cfd1Pt)).as_deref(),
+            Some("CFD 1pt")
+        );
+        assert_eq!(derive_cost_label(None, None), None);
     }
 }
