@@ -6,6 +6,7 @@ mod indicator_ui;
 mod nav_rail;
 mod overlays;
 mod persist;
+mod quant_overlays;
 mod stats_view;
 mod strategies_home;
 mod theme;
@@ -646,6 +647,7 @@ impl BajangApp {
             self.chart.overlay_toggles.break_markers = true;
         }
         self.active_chart_payload = handoff.chart_payload;
+        self.chart.show_quant_overlays = self.active_chart_payload.is_some();
         self.center_view = handoff.view;
         (self.studies_open, self.journal_open) = default_sidebars_for_view(self.center_view);
         self.ib_dropdown_open = false;
@@ -3609,6 +3611,7 @@ impl BajangApp {
             active_study,
             &enabled_studies,
             def.extra,
+            self.active_chart_payload.as_ref(),
             self.symbol_dropdown_open,
             if self.volatility_breakout {
                 self.vb_stretch
@@ -4066,6 +4069,10 @@ impl BajangApp {
                     this.chart.indicators_open = false;
                     this.symbol_dropdown_open = false;
                 }
+                cx.notify();
+            },
+            |this, cx| {
+                this.chart.show_quant_overlays = !this.chart.show_quant_overlays;
                 cx.notify();
             },
             |this, action, cx| {
