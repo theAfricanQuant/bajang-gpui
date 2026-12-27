@@ -556,6 +556,32 @@ impl StrategiesHomeState {
         }
     }
 
+    /// Currently focused single strategy ID, if any.
+    pub fn active_strategy(&self) -> Option<&str> {
+        self.selected_strategies.iter().next().map(String::as_str)
+    }
+
+    /// Focus a single strategy workspace, clearing any previous selection.
+    ///
+    /// Preserves saved strategy parameter presets (`breakout_params`, `ib_params`).
+    /// Resets `run_state` to `Idle` when switching to a different strategy so stale
+    /// report cards from another strategy are never shown.
+    pub fn focus_strategy(&mut self, id: &str) {
+        let changed = self.active_strategy() != Some(id) || self.selected_strategies.len() != 1;
+        self.selected_strategies.clear();
+        self.selected_strategies.insert(id.to_string());
+        if changed {
+            self.show_manual_params = false;
+            self.run_state = RunState::Idle;
+        }
+    }
+
+    /// Clear active strategy focus and return to the pure 2-card launch screen.
+    pub fn back_to_strategies(&mut self) {
+        self.selected_strategies.clear();
+        self.show_manual_params = false;
+    }
+
     /// Toggle a strategy ID in the active selection.
     pub fn toggle_strategy(&mut self, id: &str) {
         if !self.selected_strategies.remove(id) {
@@ -742,9 +768,46 @@ impl StrategiesHomeState {
 
 /// Returns `true` when the Home strategy runner (tickers, toggles, Run Report,
 /// and reports) should be expanded. Hidden on initial launch until a strategy
-/// pill/card is clicked.
+/// card is opened.
 pub fn should_show_runner(state: &StrategiesHomeState) -> bool {
-    !state.selected_strategies.is_empty()
+    state.active_strategy().is_some()
+}
+
+/// Returns `true` when the dedicated `Volatility Breakout` workspace is active.
+pub fn show_vb_workspace(state: &StrategiesHomeState) -> bool {
+    state
+        .active_strategy()
+        .is_some_and(|id| classify_strategy_study(id) == StudyMatch::Breakout)
+}
+
+/// Returns `true` when the dedicated `Initial Balance` workspace is active.
+pub fn show_ib_workspace(state: &StrategiesHomeState) -> bool {
+    state
+        .active_strategy()
+        .is_some_and(|id| classify_strategy_study(id) == StudyMatch::InitialBalance)
+}
+
+/// Returns `true` when the `Fortress M5 Terminal` 11-market IB scanner should render.
+/// Only visible inside the focused `Initial Balance` workspace.
+pub fn show_fortress_terminal(state: &StrategiesHomeState) -> bool {
+    show_ib_workspace(state)
+}
+
+/// Human-readable title for the currently focused strategy workspace.
+pub fn active_strategy_title(state: &StrategiesHomeState) -> String {
+    let Some(active_id) = state.active_strategy() else {
+        return "Strategies".to_string();
+    };
+    if let SidecarLoadState::Ready(list) = &state.strategies {
+        if let Some(desc) = list.iter().find(|d| d.id == active_id) {
+            return normalize_ib_terminology(&desc.name);
+        }
+    }
+    match classify_strategy_study(active_id) {
+        StudyMatch::Breakout => "Volatility Breakout".to_string(),
+        StudyMatch::InitialBalance => "Initial Balance".to_string(),
+        StudyMatch::None => format_strategy_category_label(active_id),
+    }
 }
 
 /// Normalized robustness verdict bucket for Report Card badges.
@@ -2778,5 +2841,62 @@ mod tests {
             .get("sweep")
             .is_none());
         assert!(single_req.params["ib_breakout"].get("sweep").is_none());
+    }
+
+    #[test]
+    fn single_strategy_focus_view_and_back_to_strategies() {
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        state.apply_strategies_result(Ok(vec![
+            sample_descriptor("volatility_breakout", "Volatility Breakout", "Breakout model"),
+            sample_descriptor("ib_retest", "Initial Balance", "Bullish IB / Bearish IB"),
+        ]));
+
+        // Launch state: pure 2-card launch, everything else hidden.
+        assert_eq!(state.active_strategy(), None);
+        assert!(!should_show_runner(&state));
+        assert!(!show_vb_workspace(&state));
+        assert!(!show_ib_workspace(&state));
+        assert!(!show_fortress_terminal(&state));
+        assert_eq!(active_strategy_title(&state), "Strategies");
+
+        // Focusing breakout: VB workspace only, Fortress M5 Terminal hidden.
+        state.focus_strategy("volatility_breakout");
+        state.set_base_price(BasePrice::PrevClose);
+        state.toggle_manual_params();
+        state.apply_run_result(Ok(EngineResponse {
+            schema_version: "0.2.0".to_string(),
+            results: vec![sample_result("XAUUSD", "volatility_breakout", "Strong", false)],
+        }));
+        assert_eq!(state.active_strategy(), Some("volatility_breakout"));
+        assert!(should_show_runner(&state));
+        assert!(show_vb_workspace(&state));
+        assert!(!show_ib_workspace(&state));
+        assert!(!show_fortress_terminal(&state));
+        assert_eq!(active_strategy_title(&state), "Volatility Breakout");
+
+        // Focusing IB: replaces VB, shows IB workspace + Fortress M5 Terminal, clears stale results.
+        state.focus_strategy("ib_retest");
+        assert_eq!(state.active_strategy(), Some("ib_retest"));
+        assert_eq!(state.selected_strategies.len(), 1);
+        assert!(should_show_runner(&state));
+        assert!(!show_vb_workspace(&state));
+        assert!(show_ib_workspace(&state));
+        assert!(show_fortress_terminal(&state));
+        assert!(!state.show_manual_params);
+        assert_eq!(state.run_state, RunState::Idle);
+        assert_eq!(active_strategy_title(&state), "Initial Balance");
+        // Saved VB preset preserved across focus switch.
+        assert_eq!(state.breakout_params.base_price, BasePrice::PrevClose);
+
+        // Clicking Back to Strategies returns cleanly to pure 2-card launch state.
+        state.toggle_manual_params();
+        state.back_to_strategies();
+        assert_eq!(state.active_strategy(), None);
+        assert!(state.selected_strategies.is_empty());
+        assert!(!state.show_manual_params);
+        assert!(!should_show_runner(&state));
+        assert!(!show_vb_workspace(&state));
+        assert!(!show_ib_workspace(&state));
+        assert!(!show_fortress_terminal(&state));
     }
 }
