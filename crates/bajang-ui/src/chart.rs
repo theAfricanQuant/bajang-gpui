@@ -712,6 +712,7 @@ pub struct ChartState {
     pub show_daily_demarkers: bool,
     pub show_weekly_demarkers: bool,
     pub demarkers_open: bool,
+    pub show_quant_overlays: bool,
     pub symbol_index: usize,
     pub session_pair: bajang_core::sessions::SessionPair,
     pub timeframe: Timeframe,
@@ -1069,6 +1070,7 @@ impl ChartState {
             show_daily_demarkers: true,
             show_weekly_demarkers: false,
             demarkers_open: false,
+            show_quant_overlays: true,
             symbol_index: default_symbol_idx,
             session_pair: bajang_core::sessions::default_session_pair_for_symbol("XAUUSD"),
             timeframe: tf,
@@ -1345,6 +1347,7 @@ pub fn render_chart_panel<V: 'static>(
     active_study: &Study,
     enabled_studies: &[&Study],
     active_extra: Option<ExtraStudy>,
+    active_chart_payload: Option<&bajang_core::quant_contract::ChartPayload>,
     symbol_dropdown_open: bool,
     active_stretch: StretchSpec,
     active_filter: BreakoutFilter,
@@ -1375,6 +1378,7 @@ pub fn render_chart_panel<V: 'static>(
     on_toggle_daily_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_weekly_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_toggle_quant_overlays: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_template_action: impl Fn(&mut V, TemplateAction, &mut Context<V>) + 'static + Clone,
 ) -> Div {
     let symbol = state.active_symbol();
@@ -2089,6 +2093,36 @@ pub fn render_chart_panel<V: 'static>(
                 .is_some(),
             |e| e.child(div().text_xs().text_color(ACCENT).child("Click 2nd point…")),
         )
+        .when(active_chart_payload.is_some(), |el| {
+            let active = state.show_quant_overlays;
+            el.child(
+                div()
+                    .id("chart-quant-overlays-pill")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .whitespace_nowrap()
+                    .border_1()
+                    .when(active, |pill| {
+                        pill.bg(CARD).border_color(ACCENT).text_color(ACCENT)
+                    })
+                    .when(!active, |pill| {
+                        pill.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
+                    })
+                    .child("◈")
+                    .child("Quant Overlays")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        on_toggle_quant_overlays(this, cx);
+                    })),
+            )
+        })
         .child(
             div()
                 .id("chart-refresh")
@@ -2676,6 +2710,12 @@ pub fn render_chart_panel<V: 'static>(
         Rc::new(Vec::new())
     };
     let breakout_source_for_canvas = raw_bars_for_canvas;
+    let show_quant_overlays_for_canvas = state.show_quant_overlays;
+    let quant_payload_for_canvas = if show_quant_overlays_for_canvas {
+        active_chart_payload.cloned()
+    } else {
+        None
+    };
 
     let visible_indicator_series: Vec<(IndicatorInstance, Vec<Option<f64>>)> = indicator_series
         .iter()
@@ -2790,6 +2830,14 @@ pub fn render_chart_panel<V: 'static>(
             if let Some((es, ref data)) = extra_canvas {
                 extra_levels.extend(data.levels(es));
             }
+            let visible_timestamps: Vec<i64> = visible_bars.iter().map(|b| b.timestamp).collect();
+            if show_quant_overlays_for_canvas {
+                extra_levels.extend(crate::quant_overlays::visible_payload_prices(
+                    quant_payload_for_canvas.as_ref(),
+                    true,
+                    &visible_timestamps,
+                ));
+            }
             let scale = PriceScale::from_bars_with_levels(
                 &visible_bars,
                 &extra_levels,
@@ -2797,6 +2845,18 @@ pub fn render_chart_panel<V: 'static>(
                 price_area_h,
             );
             drawing_scale_ref.set(Some(scale));
+            let quant_draw_list = crate::quant_overlays::build_draw_list(
+                quant_payload_for_canvas.as_ref(),
+                show_quant_overlays_for_canvas,
+                &visible_timestamps,
+                crate::quant_overlays::QuantOverlayBounds {
+                    plot_left,
+                    plot_width,
+                    plot_top,
+                    plot_height: price_area_h,
+                },
+                |p| scale.price_to_y(p),
+            );
 
             if show_sessions_for_canvas {
                 let mut last_day = None;
@@ -3227,6 +3287,15 @@ pub fn render_chart_panel<V: 'static>(
                 plot_top,
                 price_area_h,
             );
+            if !quant_draw_list.is_empty() {
+                crate::quant_overlays::paint_quant_bands(
+                    window,
+                    cx,
+                    &quant_draw_list,
+                    plot_top,
+                    price_area_h,
+                );
+            }
 
             for (i, bar) in visible_bars.iter().enumerate() {
                 let cx_pos = plot_left + (i as f32 + 0.5) * slot_w;
@@ -3489,6 +3558,17 @@ pub fn render_chart_panel<V: 'static>(
                 slot_w,
                 |p| scale.price_to_y(p),
             );
+            if !quant_draw_list.is_empty() {
+                crate::quant_overlays::paint_quant_foreground(
+                    window,
+                    cx,
+                    &quant_draw_list,
+                    plot_left,
+                    plot_width,
+                    plot_top,
+                    price_area_h,
+                );
+            }
 
             // Slice 8b extra studies: only the active study's overlays are drawn
             if let Some((es, ref data)) = extra_canvas {
