@@ -517,7 +517,8 @@ impl CostMode {
 pub const ADX_SMA_PERIODS: &[u32] = &[10, 14, 20, 30];
 
 /// Mode for the Adaptive ADX vs SMA Entry Filter matching `bajang-quant`'s
-/// `adx_sma_mode` contract (`"above"` = rising/expanding, `"below"` = falling/contracting).
+/// `adx_sma_mode` contract (`"below"` = Coiling / quiet before breakout,
+/// `"above"` = Trending / already moving).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AdxSmaFilterMode {
     #[default]
@@ -529,7 +530,7 @@ pub enum AdxSmaFilterMode {
 }
 
 impl AdxSmaFilterMode {
-    pub const ALL: &'static [Self] = &[Self::Off, Self::Above, Self::Below];
+    pub const ALL: &'static [Self] = &[Self::Off, Self::Below, Self::Above];
 
     pub fn as_str(self) -> Option<&'static str> {
         match self {
@@ -542,10 +543,71 @@ impl AdxSmaFilterMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Off => "Off",
-            Self::Above => "Rising",
-            Self::Below => "Falling",
+            Self::Below => "Coiling",
+            Self::Above => "Trending",
         }
     }
+}
+
+/// Format a plain-English label for an Adaptive ADX regime slice.
+///
+/// `"below"` → `"Coiling · ADX(N)"`, `"above"` → `"Trending · ADX(N)"`.
+pub fn format_adx_slice_label(mode: &str, period: u32) -> String {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "below" | "coiling" | "falling" => format!("Coiling · ADX({period})"),
+        "above" | "trending" | "rising" => format!("Trending · ADX({period})"),
+        _ => format!("ADX({period})"),
+    }
+}
+
+/// Extract `(AdxSmaFilterMode, period)` from a decompose slice result's `params`.
+pub fn extract_adx_slice_params(result: &StrategyRunResult) -> Option<(AdxSmaFilterMode, u32)> {
+    let obj = result.params.as_ref()?.as_object()?;
+    let mode = obj.get("adx_sma_mode").and_then(Value::as_str).and_then(|s| {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "below" => Some(AdxSmaFilterMode::Below),
+            "above" => Some(AdxSmaFilterMode::Above),
+            _ => None,
+        }
+    })?;
+    let period = obj.get("adx_sma_period").and_then(Value::as_u64)? as u32;
+    Some((mode, period))
+}
+
+/// Resolve the weekday index (`0=Mon .. 4=Fri`) for a `decompose: "dow"` card.
+pub fn dow_index_for_card(result: &StrategyRunResult, fallback_idx: usize) -> Option<u8> {
+    if let Some(obj) = result.params.as_ref().and_then(Value::as_object) {
+        if let Some(label) = obj.get("decompose_label").and_then(Value::as_str) {
+            let trimmed = label.trim().to_ascii_lowercase();
+            if let Some(&(dow, _)) = WEEKDAYS
+                .iter()
+                .find(|(_, name)| name.to_ascii_lowercase() == trimmed)
+            {
+                return Some(dow);
+            }
+        }
+        if let Some(excluded) = obj.get("exclude_dows").and_then(Value::as_array) {
+            let excl_set: BTreeSet<u8> = excluded
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|v| v as u8)
+                .collect();
+            let remaining: Vec<u8> = (0u8..5).filter(|d| !excl_set.contains(d)).collect();
+            if remaining.len() == 1 {
+                return Some(remaining[0]);
+            }
+        }
+    }
+    (fallback_idx < 5).then_some(fallback_idx as u8)
+}
+
+/// Short weekday label for `0=Mon .. 4=Fri`.
+pub fn dow_label_for_index(dow: u8) -> &'static str {
+    WEEKDAYS
+        .iter()
+        .find(|(idx, _)| *idx == dow)
+        .map(|(_, label)| *label)
+        .unwrap_or("—")
 }
 
 /// Lifecycle state for a single filtered test run in the Filter Lab.
@@ -557,19 +619,34 @@ pub enum FilterRunState {
     Error(String),
 }
 
+/// Lifecycle state for a weekday (`"dow"`) or ADX (`"adx"`) decomposition scan.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DecomposeRunState {
+    Idle,
+    Running,
+    Done(Vec<StrategyRunResult>),
+    Error(String),
+}
+
 /// State for the focused `Picked Strategy · Filter Lab` view.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FilterLabState {
     /// Exact unfiltered baseline card picked from the sweep grid.
     pub baseline: StrategyRunResult,
+    /// Cost mode active on the sweep when this baseline card was picked.
+    pub baseline_cost_mode: CostMode,
     /// Enabled trading weekdays (`0=Mon .. 4=Fri`). All 5 enabled by default.
     pub enabled_dows: [bool; 5],
-    /// Adaptive ADX vs SMA filter mode (`Off`, `Above`/`Rising`, `Below`/`Falling`).
+    /// Adaptive ADX vs SMA filter mode (`Off`, `Below`/`Coiling`, `Above`/`Trending`).
     pub adx_sma_mode: AdxSmaFilterMode,
     /// Adaptive ADX vs SMA lookback period (`10 | 14 | 20 | 30`).
     pub adx_sma_period: u32,
-    /// Execution cost preset for the filtered test run.
+    /// Execution cost preset for Filter Lab scans and runs.
     pub cost_mode: CostMode,
+    /// Async state for the 5-card Trading Days decomposition scan.
+    pub dow_scan_state: DecomposeRunState,
+    /// Async state for the 8-card Adaptive ADX regime slice scan.
+    pub adx_scan_state: DecomposeRunState,
     /// Async run state for the filtered comparison card.
     pub run_state: FilterRunState,
 }
@@ -578,12 +655,29 @@ impl FilterLabState {
     pub fn new(baseline: StrategyRunResult, cost_mode: CostMode) -> Self {
         Self {
             baseline,
+            baseline_cost_mode: cost_mode,
             enabled_dows: [true; 5],
             adx_sma_mode: AdxSmaFilterMode::Off,
             adx_sma_period: 14,
             cost_mode,
+            dow_scan_state: DecomposeRunState::Idle,
+            adx_scan_state: DecomposeRunState::Idle,
             run_state: FilterRunState::Idle,
         }
+    }
+
+    /// Returns `true` when the active Filter Lab cost mode differs from the
+    /// picked baseline card's cost mode.
+    pub fn is_cost_basis_changed(&self) -> bool {
+        self.cost_mode != self.baseline_cost_mode
+    }
+
+    /// Returns `true` when any weekday is dropped, an ADX slice is selected,
+    /// or the cost mode differs from the baseline.
+    pub fn has_modifications(&self) -> bool {
+        self.enabled_dows.iter().any(|&enabled| !enabled)
+            || self.adx_sma_mode != AdxSmaFilterMode::Off
+            || self.is_cost_basis_changed()
     }
 
     /// Returns unchecked weekday indices in `bajang-quant` numbering (`0=Mon .. 4=Fri`).
@@ -618,20 +712,41 @@ impl FilterLabState {
         self.adx_sma_period = period;
     }
 
+    /// Mutually exclusive ADX slice selection: clicking an already-selected
+    /// slice clears the filter back to [`AdxSmaFilterMode::Off`].
+    pub fn toggle_adx_slice(&mut self, mode: AdxSmaFilterMode, period: u32) {
+        if self.adx_sma_mode == mode && self.adx_sma_period == period {
+            self.adx_sma_mode = AdxSmaFilterMode::Off;
+        } else {
+            self.adx_sma_mode = mode;
+            self.adx_sma_period = period;
+        }
+    }
+
     pub fn set_cost_mode(&mut self, mode: CostMode) {
         self.cost_mode = mode;
     }
 }
 
-/// Build an [`EngineRequest`] that locks the picked card's exact parameters,
-/// forces `sweep: false` and `filter_stage: "filtered"`, and attaches active filters.
-pub fn build_filtered_request(
-    lab: &FilterLabState,
+/// Smart primary CTA label for the Filter Lab comparison run button.
+pub fn filter_lab_cta_label(lab: &FilterLabState) -> &'static str {
+    if matches!(lab.run_state, FilterRunState::Running) {
+        return "Running…";
+    }
+    if lab.has_modifications() {
+        "Run Filtered Test"
+    } else {
+        "Run Full Audit"
+    }
+}
+
+fn build_locked_base_params(
+    baseline: &StrategyRunResult,
     parquet_dir: Option<&Path>,
-) -> EngineRequest {
+) -> BTreeMap<String, Value> {
     let mut params = BTreeMap::new();
 
-    if let Some(obj) = lab.baseline.params.as_ref().and_then(Value::as_object) {
+    if let Some(obj) = baseline.params.as_ref().and_then(Value::as_object) {
         for key in [
             "base_price",
             "offset_mode",
@@ -649,10 +764,8 @@ pub fn build_filtered_request(
     }
 
     params.insert("sweep".to_string(), serde_json::json!(false));
-    params.insert("filter_stage".to_string(), serde_json::json!("filtered"));
 
-    let is_fraction = lab
-        .baseline
+    let is_fraction = baseline
         .params
         .as_ref()
         .and_then(Value::as_object)
@@ -661,6 +774,31 @@ pub fn build_filtered_request(
         .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
         .unwrap_or(0.7);
     params.insert("is_fraction".to_string(), serde_json::json!(is_fraction));
+
+    let mut parquet_paths = serde_json::Map::new();
+    if let Some(path) = resolve_fortress_parquet_path(&baseline.ticker, parquet_dir) {
+        if path.is_file() {
+            parquet_paths.insert(
+                baseline.ticker.clone(),
+                Value::String(path.to_string_lossy().into_owned()),
+            );
+        }
+    }
+    if !parquet_paths.is_empty() {
+        params.insert("parquet_paths".to_string(), Value::Object(parquet_paths));
+    }
+
+    params
+}
+
+/// Build an [`EngineRequest`] that locks the picked card's exact parameters,
+/// forces `sweep: false` and `filter_stage: "filtered"`, and attaches active filters.
+pub fn build_filtered_request(
+    lab: &FilterLabState,
+    parquet_dir: Option<&Path>,
+) -> EngineRequest {
+    let mut params = build_locked_base_params(&lab.baseline, parquet_dir);
+    params.insert("filter_stage".to_string(), serde_json::json!("filtered"));
 
     let excluded = lab.exclude_dows();
     if !excluded.is_empty() {
@@ -675,18 +813,27 @@ pub fn build_filtered_request(
         );
     }
 
-    let mut parquet_paths = serde_json::Map::new();
-    if let Some(path) = resolve_fortress_parquet_path(&lab.baseline.ticker, parquet_dir) {
-        if path.is_file() {
-            parquet_paths.insert(
-                lab.baseline.ticker.clone(),
-                Value::String(path.to_string_lossy().into_owned()),
-            );
-        }
+    EngineRequest {
+        tickers: vec![lab.baseline.ticker.clone()],
+        strategy_ids: vec![lab.baseline.strategy_id.clone()],
+        date_range: None,
+        session: "utc_daily".to_string(),
+        params,
+        ambiguity_policy: "ohlc".to_string(),
+        costs: lab.cost_mode.to_cost_params(),
+        initial_cash: 100_000.0,
     }
-    if !parquet_paths.is_empty() {
-        params.insert("parquet_paths".to_string(), Value::Object(parquet_paths));
-    }
+}
+
+/// Build an [`EngineRequest`] for weekday (`"dow"`) or ADX regime (`"adx"`)
+/// decomposition with locked card params, `sweep: false`, `is_fraction`, and active costs.
+pub fn build_decompose_request(
+    lab: &FilterLabState,
+    kind: &str,
+    parquet_dir: Option<&Path>,
+) -> EngineRequest {
+    let mut params = build_locked_base_params(&lab.baseline, parquet_dir);
+    params.insert("decompose".to_string(), serde_json::json!(kind));
 
     EngineRequest {
         tickers: vec![lab.baseline.ticker.clone()],
@@ -865,6 +1012,88 @@ impl StrategiesHomeState {
             }
             Err(err) => {
                 lab.run_state = FilterRunState::Error(err);
+            }
+        }
+    }
+
+    /// Returns `true` when a weekday decomposition scan can be started.
+    pub fn can_scan_dow(&self) -> bool {
+        self.sidecar_available
+            && self
+                .picked_lab
+                .as_ref()
+                .is_some_and(|lab| !matches!(lab.dow_scan_state, DecomposeRunState::Running))
+    }
+
+    /// Transition the weekday scan state to `Running` and return its [`EngineRequest`].
+    pub fn begin_dow_scan(&mut self) -> Option<EngineRequest> {
+        if !self.can_scan_dow() {
+            return None;
+        }
+        let lab = self.picked_lab.as_mut()?;
+        let req = build_decompose_request(lab, "dow", None);
+        lab.dow_scan_state = DecomposeRunState::Running;
+        Some(req)
+    }
+
+    /// Apply the result of a `decompose: "dow"` sidecar call.
+    pub fn apply_dow_scan_result(&mut self, result: Result<EngineResponse, String>) {
+        let Some(lab) = self.picked_lab.as_mut() else {
+            return;
+        };
+        match result {
+            Ok(resp) => {
+                self.last_schema_version = Some(resp.schema_version);
+                if resp.results.is_empty() {
+                    lab.dow_scan_state =
+                        DecomposeRunState::Error("Weekday scan returned no cards.".to_string());
+                } else {
+                    lab.dow_scan_state = DecomposeRunState::Done(resp.results);
+                }
+            }
+            Err(err) => {
+                lab.dow_scan_state = DecomposeRunState::Error(err);
+            }
+        }
+    }
+
+    /// Returns `true` when an ADX regime slice scan can be started.
+    pub fn can_scan_adx(&self) -> bool {
+        self.sidecar_available
+            && self
+                .picked_lab
+                .as_ref()
+                .is_some_and(|lab| !matches!(lab.adx_scan_state, DecomposeRunState::Running))
+    }
+
+    /// Transition the ADX slice scan state to `Running` and return its [`EngineRequest`].
+    pub fn begin_adx_scan(&mut self) -> Option<EngineRequest> {
+        if !self.can_scan_adx() {
+            return None;
+        }
+        let lab = self.picked_lab.as_mut()?;
+        let req = build_decompose_request(lab, "adx", None);
+        lab.adx_scan_state = DecomposeRunState::Running;
+        Some(req)
+    }
+
+    /// Apply the result of a `decompose: "adx"` sidecar call.
+    pub fn apply_adx_scan_result(&mut self, result: Result<EngineResponse, String>) {
+        let Some(lab) = self.picked_lab.as_mut() else {
+            return;
+        };
+        match result {
+            Ok(resp) => {
+                self.last_schema_version = Some(resp.schema_version);
+                if resp.results.is_empty() {
+                    lab.adx_scan_state =
+                        DecomposeRunState::Error("ADX slice scan returned no cards.".to_string());
+                } else {
+                    lab.adx_scan_state = DecomposeRunState::Done(resp.results);
+                }
+            }
+            Err(err) => {
+                lab.adx_scan_state = DecomposeRunState::Error(err);
             }
         }
     }
@@ -4714,5 +4943,207 @@ mod tests {
         state.clear_picked_card();
         assert!(state.picked_lab.is_none());
         assert!(matches!(state.run_state, RunState::Done(ref v) if v.len() == 2));
+    }
+
+    #[test]
+    fn build_decompose_request_locks_params_and_resolves_parquet_paths() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "bajang_decompose_req_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp fortress dir");
+        let xau_file = tmp_dir.join("xauusd_m5.parquet");
+        std::fs::write(&xau_file, b"").expect("write dummy parquet");
+
+        let mut baseline = sample_result("XAUUSD", "volatility_breakout", "Screened", false);
+        baseline.params = Some(json!({
+            "filter_stage": "unfiltered",
+            "base_price": "session_open",
+            "offset_mode": "atr",
+            "atr_window": 14,
+            "k": 0.75,
+            "direction": "long",
+            "exit_mode": "max_bars",
+            "max_bars": 8,
+            "weekend_exit": true
+        }));
+
+        let mut lab = FilterLabState::new(baseline, CostMode::Cfd1Pt);
+        // Active weekday/ADX filters must NOT leak into decompose requests.
+        lab.toggle_dow(0);
+        lab.set_adx_sma_mode(AdxSmaFilterMode::Below);
+        lab.set_adx_sma_period(20);
+
+        let dow_req = build_decompose_request(&lab, "dow", Some(&tmp_dir));
+        assert_eq!(dow_req.tickers, vec!["XAUUSD"]);
+        assert_eq!(dow_req.strategy_ids, vec!["volatility_breakout"]);
+        assert_eq!(dow_req.params.get("decompose"), Some(&json!("dow")));
+        assert_eq!(dow_req.params.get("sweep"), Some(&json!(false)));
+        assert_eq!(dow_req.params.get("is_fraction"), Some(&json!(0.7)));
+        assert_eq!(
+            dow_req.params.get("base_price"),
+            Some(&json!("session_open"))
+        );
+        assert_eq!(dow_req.params.get("offset_mode"), Some(&json!("atr")));
+        assert_eq!(dow_req.params.get("atr_window"), Some(&json!(14)));
+        assert_eq!(dow_req.params.get("k"), Some(&json!(0.75)));
+        assert_eq!(dow_req.params.get("direction"), Some(&json!("long")));
+        assert_eq!(dow_req.params.get("exit_mode"), Some(&json!("max_bars")));
+        assert_eq!(dow_req.params.get("max_bars"), Some(&json!(8)));
+        assert_eq!(dow_req.params.get("weekend_exit"), Some(&json!(true)));
+        assert_eq!(
+            dow_req.params.get("parquet_paths"),
+            Some(&json!({ "XAUUSD": xau_file.to_string_lossy() }))
+        );
+        assert!(!dow_req.params.contains_key("exclude_dows"));
+        assert!(!dow_req.params.contains_key("adx_sma_mode"));
+        assert!(!dow_req.params.contains_key("adx_sma_period"));
+        assert_eq!(dow_req.costs, CostMode::Cfd1Pt.to_cost_params());
+
+        lab.set_cost_mode(CostMode::Gross0Pt);
+        let adx_req = build_decompose_request(&lab, "adx", Some(&tmp_dir));
+        assert_eq!(adx_req.params.get("decompose"), Some(&json!("adx")));
+        assert_eq!(adx_req.params.get("sweep"), Some(&json!(false)));
+        assert_eq!(adx_req.params.get("is_fraction"), Some(&json!(0.7)));
+        assert_eq!(adx_req.costs, CostMode::Gross0Pt.to_cost_params());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn adx_labels_and_mode_names_use_coiling_and_trending() {
+        assert_eq!(AdxSmaFilterMode::Off.label(), "Off");
+        assert_eq!(AdxSmaFilterMode::Below.label(), "Coiling");
+        assert_eq!(AdxSmaFilterMode::Above.label(), "Trending");
+        assert_eq!(
+            AdxSmaFilterMode::ALL,
+            &[
+                AdxSmaFilterMode::Off,
+                AdxSmaFilterMode::Below,
+                AdxSmaFilterMode::Above
+            ]
+        );
+        assert_eq!(format_adx_slice_label("below", 14), "Coiling · ADX(14)");
+        assert_eq!(format_adx_slice_label("above", 20), "Trending · ADX(20)");
+        assert_eq!(format_adx_slice_label("unknown", 10), "ADX(10)");
+
+        let mut card = sample_result("US500", "volatility_breakout", "Screened", false);
+        card.params = Some(json!({
+            "adx_sma_mode": "below",
+            "adx_sma_period": 30,
+            "decompose_label": "Coiling (30)"
+        }));
+        assert_eq!(
+            extract_adx_slice_params(&card),
+            Some((AdxSmaFilterMode::Below, 30))
+        );
+    }
+
+    #[test]
+    fn dow_card_toggle_and_adx_slice_selection_stay_synced() {
+        let baseline = sample_result("XAUUSD", "volatility_breakout", "Screened", false);
+        let mut lab = FilterLabState::new(baseline, CostMode::Gross0Pt);
+
+        // Weekday card index resolution from decompose_label and exclude_dows fallback.
+        let mut wed_card = sample_result("XAUUSD", "volatility_breakout", "Screened", false);
+        wed_card.params = Some(json!({
+            "decompose_label": "Wed",
+            "exclude_dows": [0, 1, 3, 4]
+        }));
+        assert_eq!(dow_index_for_card(&wed_card, 0), Some(2));
+        assert_eq!(dow_label_for_index(2), "Wed");
+
+        // Keep/Drop toggle updates enabled_dows and exclude_dows immediately.
+        assert!(lab.is_dow_enabled(2));
+        lab.toggle_dow(2);
+        assert!(!lab.is_dow_enabled(2));
+        assert_eq!(lab.exclude_dows(), vec![2]);
+        lab.toggle_dow(2);
+        assert!(lab.is_dow_enabled(2));
+        assert!(lab.exclude_dows().is_empty());
+
+        // ADX slice selection is mutually exclusive and clicking selected clears to Off.
+        lab.toggle_adx_slice(AdxSmaFilterMode::Below, 14);
+        assert_eq!(lab.adx_sma_mode, AdxSmaFilterMode::Below);
+        assert_eq!(lab.adx_sma_period, 14);
+
+        lab.toggle_adx_slice(AdxSmaFilterMode::Above, 20);
+        assert_eq!(lab.adx_sma_mode, AdxSmaFilterMode::Above);
+        assert_eq!(lab.adx_sma_period, 20);
+
+        lab.toggle_adx_slice(AdxSmaFilterMode::Above, 20);
+        assert_eq!(lab.adx_sma_mode, AdxSmaFilterMode::Off);
+    }
+
+    #[test]
+    fn smart_cta_label_and_cost_basis_change_detection() {
+        let baseline = sample_result("XAUUSD", "volatility_breakout", "Screened", false);
+        let mut lab = FilterLabState::new(baseline, CostMode::Gross0Pt);
+
+        assert_eq!(lab.baseline_cost_mode, CostMode::Gross0Pt);
+        assert!(!lab.is_cost_basis_changed());
+        assert!(!lab.has_modifications());
+        assert_eq!(filter_lab_cta_label(&lab), "Run Full Audit");
+
+        // Dropping a weekday switches CTA to Run Filtered Test.
+        lab.toggle_dow(4);
+        assert!(lab.has_modifications());
+        assert_eq!(filter_lab_cta_label(&lab), "Run Filtered Test");
+        lab.toggle_dow(4);
+        assert_eq!(filter_lab_cta_label(&lab), "Run Full Audit");
+
+        // Selecting an ADX slice switches CTA to Run Filtered Test.
+        lab.toggle_adx_slice(AdxSmaFilterMode::Below, 10);
+        assert_eq!(filter_lab_cta_label(&lab), "Run Filtered Test");
+        lab.toggle_adx_slice(AdxSmaFilterMode::Below, 10);
+        assert_eq!(filter_lab_cta_label(&lab), "Run Full Audit");
+
+        // Changing cost mode marks cost basis changed and switches CTA.
+        lab.set_cost_mode(CostMode::Cfd1Pt);
+        assert!(lab.is_cost_basis_changed());
+        assert_eq!(filter_lab_cta_label(&lab), "Run Filtered Test");
+        lab.set_cost_mode(CostMode::Gross0Pt);
+        assert!(!lab.is_cost_basis_changed());
+        assert_eq!(filter_lab_cta_label(&lab), "Run Full Audit");
+
+        // Running state overrides label.
+        lab.run_state = FilterRunState::Running;
+        assert_eq!(filter_lab_cta_label(&lab), "Running…");
+    }
+
+    #[test]
+    fn decompose_scan_state_transitions_work_cleanly() {
+        let mut state = StrategiesHomeState::new(true, Some("XAUUSD"));
+        state.focus_strategy("volatility_breakout");
+        let base = sample_result("XAUUSD", "volatility_breakout", "Screened", false);
+        state.pick_card(base);
+
+        // DOW scan flow.
+        assert!(state.can_scan_dow());
+        let dow_req = state.begin_dow_scan().expect("dow req");
+        assert_eq!(dow_req.params.get("decompose"), Some(&json!("dow")));
+        assert!(!state.can_scan_dow());
+        state.apply_dow_scan_result(Ok(EngineResponse {
+            schema_version: "0.2.0".to_string(),
+            results: vec![sample_result("XAUUSD", "volatility_breakout", "Screened", false)],
+        }));
+        assert!(state.can_scan_dow());
+        assert!(matches!(
+            state.picked_lab.as_ref().unwrap().dow_scan_state,
+            DecomposeRunState::Done(ref v) if v.len() == 1
+        ));
+
+        // ADX scan flow.
+        assert!(state.can_scan_adx());
+        let adx_req = state.begin_adx_scan().expect("adx req");
+        assert_eq!(adx_req.params.get("decompose"), Some(&json!("adx")));
+        assert!(!state.can_scan_adx());
+        state.apply_adx_scan_result(Err("boom".to_string()));
+        assert!(state.can_scan_adx());
+        assert!(matches!(
+            state.picked_lab.as_ref().unwrap().adx_scan_state,
+            DecomposeRunState::Error(ref e) if e == "boom"
+        ));
     }
 }
