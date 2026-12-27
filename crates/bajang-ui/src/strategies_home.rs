@@ -21,8 +21,8 @@ use serde_json::Value;
 
 use crate::nav_rail::AppView;
 use crate::theme::{
-    ACCENT, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, NEUTRAL_FG, ROW_ALT, TEXT, UP_BG,
-    UP_FG, WARN_BG, WARN_FG,
+    ACCENT, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, NEUTRAL_FG, ROW_ALT, SCREENED_BG,
+    SCREENED_FG, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
 };
 
 /// Status message shown on Home when no `bajang-quant` binary is available.
@@ -848,6 +848,7 @@ pub fn active_strategy_title(state: &StrategiesHomeState) -> String {
 pub enum VerdictKind {
     Strong,
     Acceptable,
+    Screened,
     Fragile,
     Weak,
     Unknown,
@@ -858,6 +859,7 @@ impl VerdictKind {
         match verdict.trim().to_ascii_lowercase().as_str() {
             "strong" | "pass" | "robust" => Self::Strong,
             "acceptable" | "moderate" | "ok" => Self::Acceptable,
+            "screened" | "screen" => Self::Screened,
             "fragile" | "caution" | "warn" | "marginal" => Self::Fragile,
             "weak" | "fail" | "reject" | "poor" => Self::Weak,
             _ => Self::Unknown,
@@ -868,6 +870,7 @@ impl VerdictKind {
         match self {
             Self::Strong => "Strong",
             Self::Acceptable => "Acceptable",
+            Self::Screened => "Screened",
             Self::Fragile => "Fragile",
             Self::Weak => "Weak",
             Self::Unknown => "Unknown",
@@ -879,6 +882,7 @@ impl VerdictKind {
         match self {
             Self::Strong => (UP_FG, UP_BG),
             Self::Acceptable => (ACCENT, NEUTRAL_BG),
+            Self::Screened => (SCREENED_FG, SCREENED_BG),
             Self::Fragile => (WARN_FG, WARN_BG),
             Self::Weak => (DOWN_FG, DOWN_BG),
             Self::Unknown => (NEUTRAL_FG, NEUTRAL_BG),
@@ -1512,6 +1516,7 @@ pub fn offline_card() -> Div {
 /// Format a compact chip list summarizing a report card's exact parameters.
 ///
 /// Falls back gracefully to a clean strategy label when `params` is `None`.
+#[cfg(test)]
 pub fn format_param_chips(strategy_id: &str, params: Option<&Value>) -> Vec<String> {
     let fallback_label = || -> String {
         match classify_strategy_study(strategy_id) {
@@ -1786,33 +1791,520 @@ pub fn empty_profitable_message(total: usize) -> String {
     )
 }
 
-/// Small chip row summarizing a report card's exact parameters under its header.
-pub fn param_chips_row(strategy_id: &str, params: Option<&Value>) -> Div {
-    let chips = format_param_chips(strategy_id, params);
-    chips.into_iter().fold(
-        div().flex().flex_row().flex_wrap().items_center().gap_1(),
-        |row, chip| {
-            let (fg, bg, border) = if chip == "Filtered" || chip.starts_with("Excl:") {
-                (WARN_FG, WARN_BG, BORDER)
-            } else if chip == "Unfiltered" {
-                (NEUTRAL_FG, NEUTRAL_BG, BORDER)
-            } else {
-                (TEXT, ROW_ALT, BORDER)
+/// Visual tone for a labeled parameter pill on a report card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParamPillTone {
+    Param,
+    Warning,
+}
+
+/// Structured labeled parameter pill rendered on a Home report card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParamPill {
+    pub key: Option<&'static str>,
+    pub value: String,
+    pub tone: ParamPillTone,
+}
+
+impl ParamPill {
+    fn labeled(key: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            key: Some(key),
+            value: value.into(),
+            tone: ParamPillTone::Param,
+        }
+    }
+
+    fn plain(value: impl Into<String>) -> Self {
+        Self {
+            key: None,
+            value: value.into(),
+            tone: ParamPillTone::Param,
+        }
+    }
+
+    fn warning(value: impl Into<String>) -> Self {
+        Self {
+            key: None,
+            value: value.into(),
+            tone: ParamPillTone::Warning,
+        }
+    }
+}
+
+/// Extract the stage label (`"Unfiltered"` / `"Filtered"`) from a result's `params`.
+pub fn extract_filter_stage_label(params: Option<&Value>) -> Option<String> {
+    let stage = params
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("filter_stage"))
+        .and_then(Value::as_str)?;
+    Some(match stage {
+        "unfiltered" => "Unfiltered".to_string(),
+        "filtered" => "Filtered".to_string(),
+        other => format_strategy_category_label(other),
+    })
+}
+
+/// Compact stage pill (`Unfiltered` / `Filtered`) rendered alongside the verdict badge.
+pub fn filter_stage_badge(params: Option<&Value>) -> Option<Div> {
+    let label = extract_filter_stage_label(params)?;
+    let (fg, bg) = if label == "Filtered" {
+        (WARN_FG, WARN_BG)
+    } else {
+        (NEUTRAL_FG, NEUTRAL_BG)
+    };
+    Some(
+        div()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .bg(bg)
+            .border_1()
+            .border_color(BORDER)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .whitespace_nowrap()
+            .child(label),
+    )
+}
+
+/// Format structured labeled parameter pills for a report card from `params`.
+///
+/// Always derives values from the `params` emitted by `bajang-quant` (never guesses).
+/// Falls back cleanly to the strategy label when `params` is `None`.
+pub fn format_param_pills(strategy_id: &str, params: Option<&Value>) -> Vec<ParamPill> {
+    let fallback_label = || -> String {
+        match classify_strategy_study(strategy_id) {
+            StudyMatch::Breakout => "Volatility Breakout".to_string(),
+            StudyMatch::InitialBalance => "Initial Balance".to_string(),
+            StudyMatch::None => format_strategy_category_label(strategy_id),
+        }
+    };
+
+    let Some(obj) = params.and_then(Value::as_object) else {
+        return vec![ParamPill::plain(fallback_label())];
+    };
+
+    let mut pills = Vec::new();
+    let is_breakout = classify_strategy_study(strategy_id) == StudyMatch::Breakout
+        || obj.contains_key("base_price")
+        || obj.contains_key("offset_mode");
+    let is_ib = classify_strategy_study(strategy_id) == StudyMatch::InitialBalance
+        || obj.contains_key("ib_mode")
+        || obj.contains_key("ib_bars");
+
+    if is_breakout {
+        if let Some(base) = obj.get("base_price").and_then(Value::as_str) {
+            let label = match base {
+                "session_open" => "Session Open",
+                "prev_close" => "Prev Close",
+                "prev_high" => "Prev High",
+                "prev_low" => "Prev Low",
+                other => other,
             };
-            row.child(
+            pills.push(ParamPill::labeled("Base:", label));
+        }
+        if let Some(mode) = obj.get("offset_mode").and_then(Value::as_str) {
+            let label = match mode {
+                "atr" => match obj.get("atr_window").and_then(Value::as_u64) {
+                    Some(w) => format!("ATR({w})"),
+                    None => "ATR".to_string(),
+                },
+                "prev_range" => "Prev Range".to_string(),
+                "sheldon" => "Sheldon".to_string(),
+                "crabel" => "Crabel".to_string(),
+                other => format_strategy_category_label(other),
+            };
+            pills.push(ParamPill::labeled("Offset:", label));
+        }
+        if let Some(k) = obj.get("k").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            pills.push(ParamPill::labeled("k:", format!("{k:.2}")));
+        }
+        if let Some(dir) = obj.get("direction").and_then(Value::as_str) {
+            let label = match dir {
+                "both" => "Both",
+                "long" => "Long",
+                "short" => "Short",
+                other => other,
+            };
+            pills.push(ParamPill::labeled("Dir:", label));
+        }
+        if let Some(exit) = obj.get("exit_mode").and_then(Value::as_str) {
+            let label = match exit {
+                "eod" => "EOD".to_string(),
+                "max_bars" => match obj.get("max_bars").and_then(Value::as_u64) {
+                    Some(bars) => format!("Max {bars} bars"),
+                    None => "Max Bars".to_string(),
+                },
+                other => format_strategy_category_label(other),
+            };
+            pills.push(ParamPill::labeled("Exit:", label));
+        } else if let Some(bars) = obj.get("max_bars").and_then(Value::as_u64) {
+            pills.push(ParamPill::labeled("Max Bars:", bars.to_string()));
+        }
+        if obj.get("weekend_exit").and_then(Value::as_bool) == Some(true) {
+            pills.push(ParamPill::plain("Weekend Exit"));
+        }
+    } else if is_ib {
+        if let Some(mode) = obj.get("ib_mode").and_then(Value::as_str) {
+            let label = match mode {
+                "breakout" => "Breakout",
+                "reversal" => "Reversal",
+                "both" => "Both",
+                other => other,
+            };
+            pills.push(ParamPill::labeled("Mode:", label));
+        }
+        if let Some(bars) = obj.get("ib_bars").and_then(Value::as_u64) {
+            pills.push(ParamPill::labeled("IB:", format!("{bars} bars")));
+        }
+        if let Some(stop) = obj.get("stop_r").and_then(Value::as_f64).filter(|v| v.is_finite()) {
+            let label = if stop.abs() < f64::EPSILON {
+                "0R".to_string()
+            } else {
+                format!("{stop:.2}R")
+            };
+            pills.push(ParamPill::labeled("Stop:", label));
+        }
+    }
+
+    if pills.is_empty() {
+        pills.push(ParamPill::plain(fallback_label()));
+    }
+
+    if let Some(arr) = obj.get("exclude_dows").and_then(Value::as_array) {
+        let day_names: Vec<&'static str> = arr
+            .iter()
+            .filter_map(Value::as_u64)
+            .filter_map(|d| match d {
+                0 => Some("Mon"),
+                1 => Some("Tue"),
+                2 => Some("Wed"),
+                3 => Some("Thu"),
+                4 => Some("Fri"),
+                5 => Some("Sat"),
+                6 => Some("Sun"),
+                _ => None,
+            })
+            .collect();
+        if !day_names.is_empty() {
+            pills.push(ParamPill::warning(format!("Excl: {}", day_names.join(", "))));
+        }
+    }
+
+    pills
+}
+
+/// Format an integer with comma thousands separators (e.g. `1001089` -> `"1,001,089"`).
+fn format_with_commas(n: u64) -> String {
+    let s = n.to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(b as char);
+    }
+    out
+}
+
+/// Format initial cash compactly (e.g. `100000.0` -> `"$100k"`).
+fn format_initial_cash(cash: f64) -> String {
+    if !cash.is_finite() {
+        return "—".to_string();
+    }
+    if cash >= 1_000_000.0 {
+        let m = cash / 1_000_000.0;
+        if (m.fract()).abs() < 1e-6 {
+            format!("${m:.0}M")
+        } else {
+            format!("${m:.1}M")
+        }
+    } else if cash >= 1_000.0 {
+        let k = cash / 1_000.0;
+        if (k.fract()).abs() < 1e-6 {
+            format!("${k:.0}k")
+        } else {
+            format!("${k:.1}k")
+        }
+    } else {
+        format!("${cash:.0}")
+    }
+}
+
+/// Extract a 4-digit year prefix from an ISO timestamp/date string if present.
+fn extract_year(s: &str) -> Option<&str> {
+    let trimmed = s.trim();
+    if trimmed.len() >= 4 && trimmed.as_bytes()[..4].iter().all(|b| b.is_ascii_digit()) {
+        Some(&trimmed[..4])
+    } else {
+        None
+    }
+}
+
+/// Extracted summary of backtest assumptions displayed above the report grid.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BacktestAssumptions {
+    pub items: Vec<(&'static str, String)>,
+    pub data_source: Option<String>,
+    pub warning: Option<String>,
+}
+
+/// Build display-ready backtest assumptions from a slice of run results.
+///
+/// Uses optional `run_meta`, `data_source`, and `warning` when emitted by
+/// `bajang-quant`. When `run_meta` is absent (older sidecar binary), falls
+/// back gracefully to known facts without ever showing `Unknown`.
+pub fn extract_backtest_assumptions(results: &[StrategyRunResult]) -> BacktestAssumptions {
+    let meta = results.iter().find_map(|r| r.run_meta.as_ref().and_then(Value::as_object));
+    let data_source = results
+        .iter()
+        .find_map(|r| r.data_source.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned);
+    let warning = results
+        .iter()
+        .find_map(|r| r.warning.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned);
+
+    let mut items: Vec<(&'static str, String)> = Vec::new();
+
+    if let Some(m) = meta {
+        if let Some(bars) = m
+            .get("bars")
+            .or_else(|| m.get("bar_count"))
+            .or_else(|| m.get("num_bars"))
+            .or_else(|| m.get("n_bars"))
+            .or_else(|| m.get("total_bars"))
+            .and_then(Value::as_u64)
+        {
+            items.push(("Bars", format_with_commas(bars)));
+        }
+
+        if let Some(period) = m.get("period").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            items.push(("Period", period.to_string()));
+        } else {
+            let start = m
+                .get("start")
+                .or_else(|| m.get("date_start"))
+                .or_else(|| m.get("first_ts"))
+                .and_then(Value::as_str);
+            let end = m
+                .get("end")
+                .or_else(|| m.get("date_end"))
+                .or_else(|| m.get("last_ts"))
+                .and_then(Value::as_str);
+            if let (Some(s), Some(e)) = (start, end) {
+                let sy = extract_year(s).unwrap_or(s);
+                let ey = extract_year(e).unwrap_or(e);
+                items.push(("Period", format!("{sy}–{ey}")));
+            }
+        }
+
+        if let Some(session) = m
+            .get("session")
+            .or_else(|| m.get("session_mode"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            items.push(("Session", session.to_string()));
+        }
+
+        if let Some(costs_val) = m.get("costs") {
+            if let Some(s) = costs_val.as_str().filter(|s| !s.is_empty()) {
+                items.push(("Costs", s.to_string()));
+            } else if let Some(co) = costs_val.as_object() {
+                let spread = co.get("spread").and_then(Value::as_f64).unwrap_or(0.0);
+                let comm = co
+                    .get("commission_per_side")
+                    .or_else(|| co.get("commission"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let slip = co.get("slippage").and_then(Value::as_f64).unwrap_or(0.0);
+                items.push(("Costs", format!("{spread} / {comm} / {slip}")));
+            }
+        }
+
+        if let Some(split_str) = m.get("split").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            items.push(("Split", split_str.to_string()));
+        } else if let Some(frac) = m
+            .get("is_fraction")
+            .or_else(|| m.get("train_fraction"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
+        {
+            let is_pct = (frac * 100.0).round() as u32;
+            let oos_pct = 100u32.saturating_sub(is_pct);
+            items.push(("Split", format!("{is_pct}% IS / {oos_pct}% OOS")));
+        }
+
+        if let Some(cash) = m
+            .get("initial_cash")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+        {
+            items.push(("Initial Cash", format_initial_cash(cash)));
+        }
+    }
+
+    if items.is_empty() {
+        items.push(("Split", "70/30".to_string()));
+        if let Some(stage) = results
+            .iter()
+            .find_map(|r| extract_filter_stage_label(r.params.as_ref()))
+        {
+            items.push(("Stage", stage));
+        } else if let Some(kind) = results
+            .iter()
+            .map(|r| VerdictKind::from_raw(&r.verdict))
+            .find(|k| *k != VerdictKind::Unknown)
+        {
+            items.push(("Mode", kind.label().to_string()));
+        }
+    }
+
+    BacktestAssumptions {
+        items,
+        data_source,
+        warning,
+    }
+}
+
+/// Compact `Backtest Assumptions` strip rendered right above the report grid.
+///
+/// Includes a subtle amber warning banner when `warning` is present (e.g. synthetic
+/// fallback data) so real vs synthetic data is never confused.
+pub fn backtest_assumptions_strip(results: &[StrategyRunResult]) -> Div {
+    let assumptions = extract_backtest_assumptions(results);
+    let mut container = div().flex().flex_col().gap_1p5();
+
+    if let Some(warning) = assumptions.warning {
+        let label = match assumptions.data_source.as_deref() {
+            Some(src) => format!("Warning ({src}): {warning}"),
+            None => format!("Warning: {warning}"),
+        };
+        container = container.child(
+            div()
+                .px_3()
+                .py_1p5()
+                .rounded_md()
+                .bg(WARN_BG)
+                .border_1()
+                .border_color(WARN_FG)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(WARN_FG)
+                .child(label),
+        );
+    }
+
+    let mut strip = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_x_3()
+        .gap_y_1()
+        .px_3()
+        .py_1p5()
+        .rounded_md()
+        .bg(ROW_ALT)
+        .border_1()
+        .border_color(BORDER)
+        .child(
+            div()
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(MUTED)
+                .whitespace_nowrap()
+                .child("Backtest Assumptions"),
+        );
+
+    if let Some(src) = assumptions.data_source {
+        let src_color = if src.to_ascii_lowercase().contains("synthetic") {
+            WARN_FG
+        } else {
+            UP_FG
+        };
+        strip = strip.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .whitespace_nowrap()
+                .child(div().text_color(MUTED).child("Source:"))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(src_color)
+                        .child(src),
+                ),
+        );
+    }
+
+    for (key, value) in assumptions.items {
+        strip = strip.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .whitespace_nowrap()
+                .child(div().text_color(MUTED).child(format!("{key}:")))
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child(value),
+                ),
+        );
+    }
+
+    container.child(strip)
+}
+
+/// Small labeled pill row summarizing a report card's exact parameters under its header.
+pub fn param_chips_row(strategy_id: &str, params: Option<&Value>) -> Div {
+    let pills = format_param_pills(strategy_id, params);
+    pills.into_iter().fold(
+        div().flex().flex_row().flex_wrap().items_center().gap_1(),
+        |row, pill| {
+            let (bg, border, value_color) = match pill.tone {
+                ParamPillTone::Warning => (WARN_BG, BORDER, WARN_FG),
+                ParamPillTone::Param => (ROW_ALT, BORDER, TEXT),
+            };
+            let mut chip = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(bg)
+                .border_1()
+                .border_color(border)
+                .text_size(px(11.))
+                .whitespace_nowrap();
+            if let Some(key) = pill.key {
+                chip = chip.child(
+                    div()
+                        .text_color(MUTED)
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(key),
+                );
+            }
+            chip = chip.child(
                 div()
-                    .px_1p5()
-                    .py_0p5()
-                    .rounded_sm()
-                    .bg(bg)
-                    .border_1()
-                    .border_color(border)
-                    .text_size(px(10.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(fg)
-                    .whitespace_nowrap()
-                    .child(chip),
-            )
+                    .text_color(value_color)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(pill.value),
+            );
+            row.child(chip)
         },
     )
 }
@@ -1944,6 +2436,9 @@ mod tests {
             strategy_id: strategy_id.to_string(),
             params: None,
             is_split_index: None,
+            run_meta: None,
+            data_source: None,
+            warning: None,
             summary: json!({
                 "net_pnl": 1420.75,
                 "win_rate": 0.625,
@@ -2099,6 +2594,10 @@ mod tests {
         assert_eq!(VerdictKind::from_raw("Strong"), VerdictKind::Strong);
         assert_eq!(VerdictKind::from_raw("pass"), VerdictKind::Strong);
         assert_eq!(VerdictKind::from_raw("Acceptable"), VerdictKind::Acceptable);
+        assert_eq!(VerdictKind::from_raw("Screened"), VerdictKind::Screened);
+        assert_eq!(VerdictKind::from_raw("screened"), VerdictKind::Screened);
+        assert_eq!(VerdictKind::Screened.label(), "Screened");
+        assert_ne!(VerdictKind::Screened.label(), "Unknown");
         assert_eq!(VerdictKind::from_raw("Fragile"), VerdictKind::Fragile);
         assert_eq!(VerdictKind::from_raw("Weak"), VerdictKind::Weak);
         assert_eq!(VerdictKind::from_raw("fail"), VerdictKind::Weak);
@@ -2974,5 +3473,135 @@ mod tests {
         assert!(!show_vb_workspace(&state));
         assert!(!show_ib_workspace(&state));
         assert!(!show_fortress_terminal(&state));
+    }
+
+    #[test]
+    fn screened_verdict_maps_cleanly_without_unknown() {
+        for raw in ["Screened", "screened", "  SCREENED  ", "screen"] {
+            let kind = VerdictKind::from_raw(raw);
+            assert_eq!(kind, VerdictKind::Screened);
+            assert_eq!(kind.label(), "Screened");
+            assert_ne!(kind.label(), "Unknown");
+            let (fg, bg) = kind.colors();
+            assert_eq!((fg, bg), (SCREENED_FG, SCREENED_BG));
+        }
+    }
+
+    #[test]
+    fn param_pills_format_volatility_breakout_and_initial_balance() {
+        let vb = json!({
+            "base_price": "session_open",
+            "offset_mode": "atr",
+            "atr_window": 5,
+            "k": 0.75,
+            "direction": "both",
+            "exit_mode": "eod",
+            "weekend_exit": true,
+            "filter_stage": "unfiltered"
+        });
+        assert_eq!(
+            format_param_pills("volatility_breakout", Some(&vb)),
+            vec![
+                ParamPill::labeled("Base:", "Session Open"),
+                ParamPill::labeled("Offset:", "ATR(5)"),
+                ParamPill::labeled("k:", "0.75"),
+                ParamPill::labeled("Dir:", "Both"),
+                ParamPill::labeled("Exit:", "EOD"),
+                ParamPill::plain("Weekend Exit"),
+            ]
+        );
+        assert_eq!(
+            extract_filter_stage_label(Some(&vb)).as_deref(),
+            Some("Unfiltered")
+        );
+
+        let vb_max_bars = json!({
+            "base_price": "prev_close",
+            "offset_mode": "prev_range",
+            "k": 0.5,
+            "direction": "long",
+            "exit_mode": "max_bars",
+            "max_bars": 24,
+            "filter_stage": "filtered"
+        });
+        assert_eq!(
+            format_param_pills("volatility_breakout", Some(&vb_max_bars)),
+            vec![
+                ParamPill::labeled("Base:", "Prev Close"),
+                ParamPill::labeled("Offset:", "Prev Range"),
+                ParamPill::labeled("k:", "0.50"),
+                ParamPill::labeled("Dir:", "Long"),
+                ParamPill::labeled("Exit:", "Max 24 bars"),
+            ]
+        );
+        assert_eq!(
+            extract_filter_stage_label(Some(&vb_max_bars)).as_deref(),
+            Some("Filtered")
+        );
+
+        let ib = json!({
+            "ib_mode": "both",
+            "ib_bars": 12,
+            "stop_r": 1.0,
+            "filter_stage": "unfiltered"
+        });
+        assert_eq!(
+            format_param_pills("ib_breakout", Some(&ib)),
+            vec![
+                ParamPill::labeled("Mode:", "Both"),
+                ParamPill::labeled("IB:", "12 bars"),
+                ParamPill::labeled("Stop:", "1.00R"),
+            ]
+        );
+        assert_eq!(
+            format_param_pills("volatility_breakout", None),
+            vec![ParamPill::plain("Volatility Breakout")]
+        );
+    }
+
+    #[test]
+    fn backtest_assumptions_handles_present_omitted_and_warning() {
+        let mut with_meta = sample_result("US500", "volatility_breakout", "Screened", false);
+        with_meta.run_meta = Some(json!({
+            "bars": 1001089,
+            "period": "2016–2026",
+            "session": "utc_daily",
+            "costs": { "spread": 0.4, "commission_per_side": 0.0, "slippage": 0.1 },
+            "is_fraction": 0.7,
+            "initial_cash": 100000.0
+        }));
+        with_meta.data_source = Some("synthetic".to_string());
+        with_meta.warning = Some("Using synthetic bars for US500".to_string());
+
+        let parsed = extract_backtest_assumptions(&[with_meta]);
+        assert_eq!(parsed.data_source.as_deref(), Some("synthetic"));
+        assert_eq!(
+            parsed.warning.as_deref(),
+            Some("Using synthetic bars for US500")
+        );
+        assert_eq!(
+            parsed.items,
+            vec![
+                ("Bars", "1,001,089".to_string()),
+                ("Period", "2016–2026".to_string()),
+                ("Session", "utc_daily".to_string()),
+                ("Costs", "0.4 / 0 / 0.1".to_string()),
+                ("Split", "70% IS / 30% OOS".to_string()),
+                ("Initial Cash", "$100k".to_string()),
+            ]
+        );
+
+        let mut without_meta = sample_result("US500", "volatility_breakout", "Screened", false);
+        without_meta.params = Some(json!({ "filter_stage": "unfiltered" }));
+        let fallback = extract_backtest_assumptions(&[without_meta]);
+        assert!(fallback.warning.is_none());
+        assert!(fallback.data_source.is_none());
+        assert_eq!(
+            fallback.items,
+            vec![
+                ("Split", "70/30".to_string()),
+                ("Stage", "Unfiltered".to_string()),
+            ]
+        );
     }
 }

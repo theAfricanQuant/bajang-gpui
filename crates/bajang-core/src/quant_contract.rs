@@ -91,6 +91,12 @@ pub struct StrategyRunResult {
     pub params: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub is_split_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_meta: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     pub summary: Value,
     pub robustness: Value,
     pub verdict: String,
@@ -220,6 +226,9 @@ mod tests {
                 strategy_id: "ib_demo".to_string(),
                 params: Some(json!({ "ib_mode": "both", "ib_bars": 12, "stop_r": 0.25 })),
                 is_split_index: Some(1),
+                run_meta: None,
+                data_source: None,
+                warning: None,
                 summary: json!({ "net_pnl": 1250.5, "trades": 4 }),
                 robustness: json!({ "score": 0.82 }),
                 verdict: "pass".to_string(),
@@ -279,6 +288,57 @@ mod tests {
         assert_eq!(
             value["results"][0]["chart_payload"]["bands"][1]["label"],
             "Bearish IB"
+        );
+    }
+
+    #[test]
+    fn strategy_run_result_optional_meta_fields_backwards_compatible() {
+        let omitted = json!({
+            "ticker": "US500",
+            "strategy_id": "volatility_breakout",
+            "summary": { "net_pnl": 100.0 },
+            "robustness": {},
+            "verdict": "Screened",
+            "trades": [],
+            "equity": [],
+            "chart_payload": { "segments": [], "bands": [], "markers": [], "series": [] }
+        });
+        let decoded_omitted: StrategyRunResult =
+            serde_json::from_value(omitted).expect("deserialize without meta");
+        assert!(decoded_omitted.run_meta.is_none());
+        assert!(decoded_omitted.data_source.is_none());
+        assert!(decoded_omitted.warning.is_none());
+        assert_eq!(decoded_omitted.verdict, "Screened");
+
+        let present = json!({
+            "ticker": "US500",
+            "strategy_id": "volatility_breakout",
+            "run_meta": {
+                "bars": 1001089,
+                "period": "2016–2026",
+                "session": "utc_daily",
+                "is_fraction": 0.7,
+                "initial_cash": 100000.0
+            },
+            "data_source": "synthetic",
+            "warning": "Synthetic fallback data used for US500",
+            "summary": { "net_pnl": 250.0 },
+            "robustness": {},
+            "verdict": "Screened",
+            "trades": [],
+            "equity": [],
+            "chart_payload": { "segments": [], "bands": [], "markers": [], "series": [] }
+        });
+        let decoded_present: StrategyRunResult =
+            serde_json::from_value(present).expect("deserialize with meta");
+        assert_eq!(
+            decoded_present.run_meta.as_ref().and_then(|v| v["bars"].as_u64()),
+            Some(1_001_089)
+        );
+        assert_eq!(decoded_present.data_source.as_deref(), Some("synthetic"));
+        assert_eq!(
+            decoded_present.warning.as_deref(),
+            Some("Synthetic fallback data used for US500")
         );
     }
 }

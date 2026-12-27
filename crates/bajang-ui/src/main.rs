@@ -39,10 +39,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
-    active_strategy_title, build_chart_handoff, empty_profitable_message, empty_report_state,
-    equity_sparkline_with_view, extract_report_metrics, extract_robustness_stats,
-    filter_and_sort_reports, format_k_pill, format_report_count_label, format_stop_r_pill,
-    format_strategy_category_label, normalize_ib_terminology, offline_card, param_chips_row,
+    active_strategy_title, backtest_assumptions_strip, build_chart_handoff,
+    empty_profitable_message, empty_report_state, equity_sparkline_with_view,
+    extract_report_metrics, extract_robustness_stats, filter_and_sort_reports, filter_stage_badge,
+    format_k_pill, format_report_count_label, format_stop_r_pill, format_strategy_category_label,
+    normalize_ib_terminology, offline_card, param_chips_row,
     should_show_runner, show_fortress_terminal, show_ib_workspace, show_vb_workspace,
     verdict_badge, BasePrice, EquityView, ExitMode, FilterStage, IbMode, OffsetMode, ReportSort,
     RunMode, RunState, SidecarLoadState, StrategiesHomeState, TradeDirection, ATR_WINDOWS,
@@ -2521,7 +2522,15 @@ impl BajangApp {
                                                     .child(result.strategy_id.clone()),
                                             ),
                                     )
-                                    .child(verdict_badge(&result.verdict)),
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .children(filter_stage_badge(result.params.as_ref()))
+                                            .child(verdict_badge(&result.verdict)),
+                                    ),
                             )
                             .child(param_chips_row(
                                 &result.strategy_id,
@@ -2597,6 +2606,7 @@ impl BajangApp {
                     .flex()
                     .flex_col()
                     .gap_2()
+                    .child(backtest_assumptions_strip(results))
                     .child(controls_bar)
                     .child(cards_content)
             }
