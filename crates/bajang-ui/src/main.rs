@@ -50,7 +50,7 @@ use strategies_home::{
     param_chips_row, run_button_label, should_show_runner, show_fortress_terminal,
     show_ib_workspace, show_vb_workspace, verdict_badge, verdict_badge_muted, AdxSmaFilterMode,
     BasePrice, CostMode, DecomposeRunState, EquityView, ExitMode, FilterRunState, FilterStage,
-    IbMode, MetricDirection,
+    IbMode, MetricDirection, MetricPolarity,
     OffsetMode, ReportSort, RunMode, RunState, SidecarLoadState, StrategiesHomeState, StudyMatch,
     TradeDirection, ADX_SMA_PERIODS, ATR_WINDOWS, IB_BARS_OPTIONS, MAX_BARS_OPTIONS,
     OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
@@ -2974,31 +2974,34 @@ impl BajangApp {
                 }
             });
 
-            let metric_cell =
-                |label: &'static str, value: String, color: Rgba, dir: Option<MetricDirection>| {
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .min_w(px(72.))
-                        .child(div().text_xs().text_color(MUTED).child(label))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(color)
-                                        .child(value),
-                                )
-                                .children(metric_direction_arrow(dir)),
-                        )
-                };
+            let metric_cell = |label: &'static str,
+                               value: String,
+                               color: Rgba,
+                               dir: Option<MetricDirection>,
+                               polarity: MetricPolarity| {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w(px(72.))
+                    .child(div().text_xs().text_color(MUTED).child(label))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color)
+                                    .child(value),
+                            )
+                            .children(metric_direction_arrow(dir, polarity)),
+                    )
+            };
 
             let baseline_card = div()
                 .flex_1()
@@ -3047,10 +3050,34 @@ impl BajangApp {
                         .flex()
                         .flex_row()
                         .gap_2()
-                        .child(metric_cell("Net PnL", base_metrics.pnl, base_pnl_color, None))
-                        .child(metric_cell("Win Rate", base_metrics.win_rate, TEXT, None))
-                        .child(metric_cell("NP/DD", base_metrics.np_dd, TEXT, None))
-                        .child(metric_cell("Max DD", base_metrics.max_dd, TEXT, None)),
+                        .child(metric_cell(
+                            "Net PnL",
+                            base_metrics.pnl,
+                            base_pnl_color,
+                            None,
+                            MetricPolarity::HigherIsBetter,
+                        ))
+                        .child(metric_cell(
+                            "Win Rate",
+                            base_metrics.win_rate,
+                            TEXT,
+                            None,
+                            MetricPolarity::HigherIsBetter,
+                        ))
+                        .child(metric_cell(
+                            "NP/DD",
+                            base_metrics.np_dd,
+                            TEXT,
+                            None,
+                            MetricPolarity::HigherIsBetter,
+                        ))
+                        .child(metric_cell(
+                            "Max DD",
+                            base_metrics.max_dd,
+                            TEXT,
+                            None,
+                            MetricPolarity::LowerIsBetter,
+                        )),
                 )
                 .child(
                     div()
@@ -3060,24 +3087,33 @@ impl BajangApp {
                         .pt_1p5()
                         .border_t_1()
                         .border_color(BORDER)
-                        .child(metric_cell("Trades", base_metrics.trades, TEXT, None))
+                        .child(metric_cell(
+                            "Trades",
+                            base_metrics.trades,
+                            TEXT,
+                            None,
+                            MetricPolarity::Neutral,
+                        ))
                         .child(metric_cell(
                             "K-Ratio",
                             base_rob.k_ratio.unwrap_or_else(|| "—".to_string()),
                             MUTED,
                             None,
+                            MetricPolarity::HigherIsBetter,
                         ))
                         .child(metric_cell(
                             "SQN",
                             base_rob.sqn.unwrap_or_else(|| "—".to_string()),
                             MUTED,
                             None,
+                            MetricPolarity::HigherIsBetter,
                         ))
                         .child(metric_cell(
                             "DSR",
                             base_rob.dsr.unwrap_or_else(|| "—".to_string()),
                             MUTED,
                             None,
+                            MetricPolarity::HigherIsBetter,
                         )),
                 )
                 .child(
@@ -3261,6 +3297,7 @@ impl BajangApp {
                                     f_metrics.pnl,
                                     f_pnl_color,
                                     compute_metric_direction(base_raw.net_pnl, f_raw.net_pnl),
+                                    MetricPolarity::HigherIsBetter,
                                 ))
                                 .child(metric_cell(
                                     "Win Rate",
@@ -3270,18 +3307,21 @@ impl BajangApp {
                                         base_raw.win_rate_pct,
                                         f_raw.win_rate_pct,
                                     ),
+                                    MetricPolarity::HigherIsBetter,
                                 ))
                                 .child(metric_cell(
                                     "NP/DD",
                                     f_metrics.np_dd,
                                     TEXT,
                                     compute_metric_direction(base_raw.np_dd, f_raw.np_dd),
+                                    MetricPolarity::HigherIsBetter,
                                 ))
                                 .child(metric_cell(
                                     "Max DD",
                                     f_metrics.max_dd,
                                     TEXT,
                                     compute_metric_direction(base_raw.max_dd, f_raw.max_dd),
+                                    MetricPolarity::LowerIsBetter,
                                 )),
                         )
                         .child(
@@ -3297,6 +3337,7 @@ impl BajangApp {
                                     f_metrics.trades,
                                     TEXT,
                                     compute_metric_direction(base_raw.trades, f_raw.trades),
+                                    MetricPolarity::Neutral,
                                 ))
                                 .child(metric_cell(
                                     "K-Ratio",
@@ -3306,18 +3347,21 @@ impl BajangApp {
                                         base_rob_raw.k_ratio,
                                         f_rob_raw.k_ratio,
                                     ),
+                                    MetricPolarity::HigherIsBetter,
                                 ))
                                 .child(metric_cell(
                                     "SQN",
                                     f_rob.sqn.unwrap_or_else(|| "—".to_string()),
                                     MUTED,
                                     compute_metric_direction(base_rob_raw.sqn, f_rob_raw.sqn),
+                                    MetricPolarity::HigherIsBetter,
                                 ))
                                 .child(metric_cell(
                                     "DSR",
                                     f_rob.dsr.unwrap_or_else(|| "—".to_string()),
                                     MUTED,
                                     compute_metric_direction(base_rob_raw.dsr, f_rob_raw.dsr),
+                                    MetricPolarity::HigherIsBetter,
                                 )),
                         )
                         .child(
