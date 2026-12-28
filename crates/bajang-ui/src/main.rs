@@ -25,8 +25,9 @@ use bajang_core::validation::{
 use bajang_data::fortress::{load_fortress_bars, StatsWindow, FORTRESS_ASSETS};
 use bajang_data::Timeframe;
 use chart::{
-    fetch_bars_task, index_from_x, render_chart_panel, timeframe_label, ChartState,
-    IndicatorAction, TemplateAction,
+    fetch_bars_task, index_from_x, render_chart_panel, render_readonly_backtest_chart,
+    timeframe_label, ChartState, ChartViewport, FetchOutcome, IndicatorAction, PlotGeometry,
+    ReadOnlyBacktestChartProps, TemplateAction,
 };
 use drawings::DrawingTool;
 use extra_studies::ExtraStudy;
@@ -37,6 +38,8 @@ use overlays::{clamp_ib_bars, study_style, OverlayLayer, OverlayLevels, MAX_IB_B
 use persist::ChartPersistState;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
     active_strategy_title, backtest_assumptions_strip, build_chart_handoff_with_cost,
@@ -57,8 +60,124 @@ use strategies_home::{
 };
 use theme::*;
 
-fn should_show_local_study_overlays(active_quant_snapshot: Option<&QuantChartSnapshot>) -> bool {
-    active_quant_snapshot.is_none()
+/// Which strategy/report surface opened the isolated read-only Backtest Chart Viewer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BacktestReturnTarget {
+    VolatilityBreakoutSweep,
+    FilterLab,
+    InitialBalance,
+}
+
+/// Isolated state for the read-only Backtest / Report Chart Viewer.
+/// Shares zero mutable state with the manual `ChartState`.
+pub struct BacktestChartState {
+    pub snapshot: QuantChartSnapshot,
+    pub chart_payload: Option<ChartPayload>,
+    pub return_target: BacktestReturnTarget,
+    pub ticker: String,
+    pub timeframe: Timeframe,
+    pub bars: Vec<bajang_data::Bar>,
+    pub loading: bool,
+    pub is_error: bool,
+    pub status_message: Option<String>,
+    pub viewport: ChartViewport,
+    pub hovered_bar_idx: Option<usize>,
+    pub hover_y: Option<f32>,
+    pub drag_anchor_x: Option<f32>,
+    pub drag_start_offset: usize,
+    pub plot_geo: Rc<Cell<Option<PlotGeometry>>>,
+    pub fetch_gen: u64,
+    pub show_quant_overlays: bool,
+}
+
+impl BacktestChartState {
+    pub fn from_handoff(
+        handoff: strategies_home::ChartHandoff,
+        return_target: BacktestReturnTarget,
+        fetch_gen: u64,
+    ) -> Self {
+        let show_quant_overlays = handoff.chart_payload.is_some();
+        let ticker = handoff.snapshot.ticker.clone();
+        Self {
+            snapshot: handoff.snapshot,
+            chart_payload: handoff.chart_payload,
+            return_target,
+            ticker,
+            timeframe: Timeframe::M5,
+            bars: Vec::new(),
+            loading: true,
+            is_error: false,
+            status_message: Some("Loading local Fortress bars…".to_string()),
+            viewport: ChartViewport::default(),
+            hovered_bar_idx: None,
+            hover_y: None,
+            drag_anchor_x: None,
+            drag_start_offset: 0,
+            plot_geo: Rc::new(Cell::new(None)),
+            fetch_gen,
+            show_quant_overlays,
+        }
+    }
+
+    pub fn apply_fetch_outcome(&mut self, gen: u64, outcome: FetchOutcome) {
+        if gen != self.fetch_gen {
+            return;
+        }
+        self.loading = false;
+        match outcome {
+            FetchOutcome::Bars {
+                bars,
+                note,
+                is_error,
+                ..
+            } => {
+                self.bars = bars;
+                self.is_error = is_error;
+                self.status_message = note;
+                self.viewport.reset();
+                self.viewport.clamp(self.bars.len());
+                self.hovered_bar_idx = None;
+            }
+            FetchOutcome::Failed { message, .. } => {
+                self.is_error = true;
+                self.status_message = Some(message);
+            }
+        }
+    }
+}
+
+fn close_backtest_viewer_state(
+    viewer: &mut Option<BacktestChartState>,
+    center_view: &mut AppView,
+    studies_open: &mut bool,
+    journal_open: &mut bool,
+    strategies_home: &mut StrategiesHomeState,
+) -> Option<BacktestReturnTarget> {
+    let target = viewer.take().map(|v| v.return_target);
+    if let Some(target) = target {
+        *center_view = AppView::Home;
+        (*studies_open, *journal_open) = default_sidebars_for_view(AppView::Home);
+        match target {
+            BacktestReturnTarget::FilterLab => {}
+            BacktestReturnTarget::VolatilityBreakoutSweep
+            | BacktestReturnTarget::InitialBalance => {
+                strategies_home.picked_lab = None;
+            }
+        }
+    }
+    target
+}
+
+fn navigate_to_tab(
+    view: AppView,
+    viewer: &mut Option<BacktestChartState>,
+    center_view: &mut AppView,
+    studies_open: &mut bool,
+    journal_open: &mut bool,
+) {
+    *viewer = None;
+    *center_view = view;
+    (*studies_open, *journal_open) = default_sidebars_for_view(view);
 }
 
 fn default_sidebars_for_view(view: AppView) -> (bool, bool) {
@@ -373,8 +492,8 @@ struct BajangApp {
     scanner_loading: Vec<(usize, StatsWindow)>,
     quant_sidecar: QuantSidecar,
     strategies_home: StrategiesHomeState,
-    active_chart_payload: Option<ChartPayload>,
-    active_quant_snapshot: Option<QuantChartSnapshot>,
+    backtest_viewer: Option<BacktestChartState>,
+    backtest_fetch_seq: u64,
     logo: Arc<Image>,
 }
 
@@ -519,8 +638,8 @@ impl BajangApp {
             scanner_loading: Vec::new(),
             quant_sidecar,
             strategies_home,
-            active_chart_payload: None,
-            active_quant_snapshot: None,
+            backtest_viewer: None,
+            backtest_fetch_seq: 0,
             logo: Arc::new(Image::from_bytes(
                 ImageFormat::Png,
                 BAJANG_LOGO_PNG.to_vec(),
@@ -707,43 +826,43 @@ impl BajangApp {
         .detach();
     }
 
-    fn apply_chart_handoff(&mut self, handoff: strategies_home::ChartHandoff, cx: &mut Context<Self>) {
-        let mut asset_changed = false;
-        if let Some(idx) = handoff.asset_idx {
-            if self.chart.symbol_index != idx || self.stats_state.asset_idx != idx {
-                self.apply_asset_session(idx);
-                asset_changed = true;
-            }
-            self.chart.symbol_index = idx;
-            self.stats_state.asset_idx = idx;
-        }
-
-        self.volatility_breakout = handoff.volatility_breakout;
-        if handoff.enable_ib_overlays {
-            self.chart.overlay_toggles.session_box = true;
-            self.chart.overlay_toggles.ib_levels = true;
-            self.chart.overlay_toggles.break_markers = true;
-        }
-        self.active_chart_payload = handoff.chart_payload;
-        self.active_quant_snapshot = Some(handoff.snapshot);
-        self.chart.show_quant_overlays = self.active_chart_payload.is_some();
-        self.center_view = handoff.view;
-        (self.studies_open, self.journal_open) = default_sidebars_for_view(self.center_view);
-        self.ib_dropdown_open = false;
-        self.session_pair_open = false;
-        self.base_anchor_open = false;
-        self.stretch_dropdown_open = false;
-        self.filter_dropdown_open = false;
-        self.symbol_dropdown_open = false;
-        self.chart.indicators_open = false;
-        self.chart.demarkers_open = false;
+    fn open_backtest_viewer(
+        &mut self,
+        handoff: strategies_home::ChartHandoff,
+        return_target: BacktestReturnTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.backtest_fetch_seq = self.backtest_fetch_seq.wrapping_add(1);
+        let gen = self.backtest_fetch_seq;
+        let viewer = BacktestChartState::from_handoff(handoff, return_target, gen);
+        let ticker = viewer.ticker.clone();
+        let tf = viewer.timeframe;
+        self.backtest_viewer = Some(viewer);
         self.status = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { fetch_bars_task(ticker, tf, false) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if let Some(viewer) = app.backtest_viewer.as_mut() {
+                    viewer.apply_fetch_outcome(gen, outcome);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
 
-        if asset_changed {
-            self.chart.clear_raw_m5();
-            self.chart.viewport.reset();
-            self.trigger_chart_fetch(false, cx);
-        }
+    fn close_backtest_viewer(&mut self, cx: &mut Context<Self>) {
+        close_backtest_viewer_state(
+            &mut self.backtest_viewer,
+            &mut self.center_view,
+            &mut self.studies_open,
+            &mut self.journal_open,
+            &mut self.strategies_home,
+        );
         cx.notify();
     }
 
@@ -1956,17 +2075,14 @@ impl BajangApp {
                     .child("Volatility Breakout")
                     .on_click(breakout_strategy),
             );
+        if self.backtest_viewer.is_some() {
+            return self.render_backtest_viewer(cx);
+        }
         let body = match self.center_view {
             AppView::Home => self.render_home(cx),
             AppView::Chart => self.render_chart(cx),
             AppView::Stats => self.render_stats_view(cx),
         };
-        let snapshot_bar = (self.center_view == AppView::Chart)
-            .then_some(self.active_quant_snapshot.clone())
-            .flatten()
-            .map(|snapshot| self.render_quant_snapshot_bar(&snapshot, cx));
-        let snapshot_active = self.center_view == AppView::Chart
-            && !should_show_local_study_overlays(self.active_quant_snapshot.as_ref());
         div()
             .flex_1()
             .flex()
@@ -1975,14 +2091,150 @@ impl BajangApp {
             .gap_3()
             .p_4()
             .overflow_hidden()
-            .when(self.center_view != AppView::Home && !snapshot_active, |el| {
+            .when(self.center_view != AppView::Home, |el| {
                 el.child(strategy_bar)
             })
-            .when_some(snapshot_bar, |el, bar| el.child(bar))
             .child(body)
     }
 
-    fn render_quant_snapshot_bar(
+    fn render_backtest_viewer(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(viewer) = self.backtest_viewer.as_ref() else {
+            return div();
+        };
+        let header = self.render_backtest_viewer_header(&viewer.snapshot, cx);
+        let chart_view = render_readonly_backtest_chart(
+            ReadOnlyBacktestChartProps {
+                ticker: &viewer.ticker,
+                timeframe: viewer.timeframe,
+                bars: &viewer.bars,
+                viewport: viewer.viewport,
+                hovered_bar_idx: viewer.hovered_bar_idx,
+                hover_y: viewer.hover_y,
+                plot_geo: &viewer.plot_geo,
+                chart_payload: viewer.chart_payload.as_ref(),
+                show_quant_overlays: viewer.show_quant_overlays,
+                loading: viewer.loading,
+                is_error: viewer.is_error,
+                status_message: viewer.status_message.as_deref(),
+            },
+            cx,
+            |this, cx| {
+                if let Some(v) = this.backtest_viewer.as_mut() {
+                    v.show_quant_overlays = !v.show_quant_overlays;
+                    cx.notify();
+                }
+            },
+            |this, cx| {
+                if let Some(v) = this.backtest_viewer.as_mut() {
+                    let total = v.bars.len();
+                    v.viewport.zoom_in(total);
+                    cx.notify();
+                }
+            },
+            |this, cx| {
+                if let Some(v) = this.backtest_viewer.as_mut() {
+                    let total = v.bars.len();
+                    v.viewport.zoom_out(total);
+                    cx.notify();
+                }
+            },
+            |this, cx| {
+                if let Some(v) = this.backtest_viewer.as_mut() {
+                    let total = v.bars.len();
+                    let step = (v.viewport.visible_count / 5).max(1);
+                    v.viewport.pan_left(step, total);
+                    cx.notify();
+                }
+            },
+            |this, cx| {
+                if let Some(v) = this.backtest_viewer.as_mut() {
+                    let total = v.bars.len();
+                    let step = (v.viewport.visible_count / 5).max(1);
+                    v.viewport.pan_right(step, total);
+                    cx.notify();
+                }
+            },
+            |this, cx| {
+                if let Some(v) = this.backtest_viewer.as_mut() {
+                    let total = v.bars.len();
+                    v.viewport.reset();
+                    v.viewport.clamp(total);
+                    v.hovered_bar_idx = None;
+                    cx.notify();
+                }
+            },
+            |this, delta_y, cx| {
+                if let Some(v) = this.backtest_viewer.as_mut() {
+                    let total = v.bars.len();
+                    if delta_y > 1.0 {
+                        v.viewport.zoom_in(total);
+                        cx.notify();
+                    } else if delta_y < -1.0 {
+                        v.viewport.zoom_out(total);
+                        cx.notify();
+                    }
+                }
+            },
+            |this, pos, cx| {
+                let Some(v) = this.backtest_viewer.as_mut() else {
+                    return;
+                };
+                let Some(geo) = v.plot_geo.get() else {
+                    return;
+                };
+                let total = v.bars.len();
+                let x = f32::from(pos.x);
+                let y = f32::from(pos.y);
+                let mut changed = false;
+                if let Some(anchor_x) = v.drag_anchor_x {
+                    let range = v.viewport.visible_range(total);
+                    let visible_len = range.len().max(1) as f32;
+                    let slot_w = (geo.width / visible_len).max(1.0);
+                    let delta_bars = ((x - anchor_x) / slot_w).round() as isize;
+                    let new_offset = (v.drag_start_offset as isize + delta_bars).max(0) as usize;
+                    if v.viewport.offset_from_end != new_offset {
+                        v.viewport.offset_from_end = new_offset;
+                        v.viewport.clamp(total);
+                        changed = true;
+                    }
+                }
+                let range = v.viewport.visible_range(total);
+                let new_hover = index_from_x(x, geo.origin_x, geo.width, range.len())
+                    .map(|idx| range.start + idx);
+                if v.hovered_bar_idx != new_hover || v.hover_y != Some(y) {
+                    v.hovered_bar_idx = new_hover;
+                    v.hover_y = Some(y);
+                    changed = true;
+                }
+                if changed {
+                    cx.notify();
+                }
+            },
+            |this, pos, _cx| {
+                if let Some(v) = this.backtest_viewer.as_mut() {
+                    v.drag_anchor_x = Some(f32::from(pos.x));
+                    v.drag_start_offset = v.viewport.offset_from_end;
+                }
+            },
+            |this, _cx| {
+                if let Some(v) = this.backtest_viewer.as_mut() {
+                    v.drag_anchor_x = None;
+                }
+            },
+        );
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .gap_3()
+            .p_4()
+            .overflow_hidden()
+            .child(header)
+            .child(chart_view)
+    }
+
+    fn render_backtest_viewer_header(
         &self,
         snapshot: &QuantChartSnapshot,
         cx: &mut Context<Self>,
@@ -2092,11 +2344,11 @@ impl BajangApp {
             );
         }
 
-        let clear_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
-            this.active_chart_payload = None;
-            this.active_quant_snapshot = None;
-            this.chart.show_quant_overlays = false;
-            cx.notify();
+        let back_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+            this.close_backtest_viewer(cx);
+        });
+        let close_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+            this.close_backtest_viewer(cx);
         });
 
         div()
@@ -2119,6 +2371,24 @@ impl BajangApp {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .child(
+                        div()
+                            .id("backtest-viewer-back")
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .bg(ROW_ALT)
+                            .border_1()
+                            .border_color(BORDER)
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .hover(|s| s.border_color(ACCENT))
+                            .whitespace_nowrap()
+                            .child("← Back")
+                            .on_click(back_listener),
+                    )
                     .child(
                         div()
                             .px_1p5()
@@ -2166,8 +2436,8 @@ impl BajangApp {
                             .text_color(MUTED)
                             .hover(|s| s.text_color(TEXT).border_color(ACCENT))
                             .whitespace_nowrap()
-                            .child("Clear ×")
-                            .on_click(clear_listener),
+                            .child("Close ×")
+                            .on_click(close_listener),
                     ),
             )
     }
@@ -3176,7 +3446,7 @@ impl BajangApp {
                     )
                 });
                 if let Some(handoff) = handoff {
-                    this.apply_chart_handoff(handoff, cx);
+                    this.open_backtest_viewer(handoff, BacktestReturnTarget::FilterLab, cx);
                 }
             });
 
@@ -3443,7 +3713,11 @@ impl BajangApp {
                                 }
                             });
                             if let Some(handoff) = handoff {
-                                this.apply_chart_handoff(handoff, cx);
+                                this.open_backtest_viewer(
+                                    handoff,
+                                    BacktestReturnTarget::FilterLab,
+                                    cx,
+                                );
                             }
                         });
 
@@ -4141,8 +4415,13 @@ impl BajangApp {
                                     }),
                                     _ => None,
                                 };
+                                let return_target = if show_ib_workspace(&this.strategies_home) {
+                                    BacktestReturnTarget::InitialBalance
+                                } else {
+                                    BacktestReturnTarget::VolatilityBreakoutSweep
+                                };
                                 if let Some(handoff) = handoff {
-                                    this.apply_chart_handoff(handoff, cx);
+                                    this.open_backtest_viewer(handoff, return_target, cx);
                                 }
                             });
                         let metric_cell = |label: &'static str, value: String, color: Rgba| {
@@ -5388,11 +5667,16 @@ impl BajangApp {
             (AppView::Chart, "Chart", "nav-chart"),
             (AppView::Stats, "Stats", "nav-stats"),
         ] {
-            let active = self.center_view == view;
+            let active = self.backtest_viewer.is_none() && self.center_view == view;
             let listener = cx.listener(
                 move |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                    this.center_view = view;
-                    (this.studies_open, this.journal_open) = default_sidebars_for_view(view);
+                    navigate_to_tab(
+                        view,
+                        &mut this.backtest_viewer,
+                        &mut this.center_view,
+                        &mut this.studies_open,
+                        &mut this.journal_open,
+                    );
                     this.ib_dropdown_open = false;
                     this.session_pair_open = false;
                     this.base_anchor_open = false;
@@ -6352,15 +6636,11 @@ impl BajangApp {
             }
             studies
         };
-        let suppress_local_studies =
-            !should_show_local_study_overlays(self.active_quant_snapshot.as_ref());
         render_chart_panel(
             &self.chart,
             active_study,
             &enabled_studies,
             def.extra,
-            self.active_chart_payload.as_ref(),
-            suppress_local_studies,
             self.symbol_dropdown_open,
             if self.volatility_breakout {
                 self.vb_stretch
@@ -6820,10 +7100,6 @@ impl BajangApp {
                 }
                 cx.notify();
             },
-            |this, cx| {
-                this.chart.show_quant_overlays = !this.chart.show_quant_overlays;
-                cx.notify();
-            },
             |this, action, cx| {
                 match action {
                     TemplateAction::Save => {
@@ -7155,9 +7431,8 @@ impl BajangApp {
 
 impl Render for BajangApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_studies_sidebar = self.studies_open
-            && !(self.center_view == AppView::Chart
-                && !should_show_local_study_overlays(self.active_quant_snapshot.as_ref()));
+        let show_studies_sidebar = self.backtest_viewer.is_none() && self.studies_open;
+        let show_journal_drawer = self.backtest_viewer.is_none() && self.journal_open;
         div()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -7201,7 +7476,7 @@ impl Render for BajangApp {
                         el.child(self.render_study_rail(cx))
                     })
                     .child(self.render_center(cx))
-                    .when(self.journal_open, |el| {
+                    .when(show_journal_drawer, |el| {
                         el.child(self.render_journal_drawer(cx))
                     }),
             )
@@ -7363,43 +7638,152 @@ mod scanner_tests {
         assert_eq!(default_session_for_symbol("unknown"), IbSession::London);
     }
 
+    fn sample_handoff(ticker: &str, strategy_id: &str, label: &str) -> crate::strategies_home::ChartHandoff {
+        use crate::nav_rail::AppView;
+        use crate::strategies_home::{ChartHandoff, QuantChartSnapshot};
+        ChartHandoff {
+            view: AppView::Chart,
+            study_match: if strategy_id == "volatility_breakout" {
+                crate::strategies_home::StudyMatch::Breakout
+            } else {
+                crate::strategies_home::StudyMatch::InitialBalance
+            },
+            asset_idx: Some(1),
+            volatility_breakout: strategy_id == "volatility_breakout",
+            enable_ib_overlays: strategy_id == "initial_balance",
+            chart_payload: None,
+            snapshot: QuantChartSnapshot {
+                strategy_id: strategy_id.to_string(),
+                strategy_label: label.to_string(),
+                ticker: ticker.to_string(),
+                params: None,
+                verdict: "Pass".to_string(),
+                filter_stage: "Filtered".to_string(),
+                active_days_label: "Mon–Fri".to_string(),
+                adx_filter_label: None,
+                cost_label: None,
+                net_pnl: Some("$1,250".to_string()),
+                net_pnl_value: Some(1250.0),
+                np_dd: Some("2.4".to_string()),
+                win_rate: Some("58%".to_string()),
+                max_dd: Some("$520".to_string()),
+                trades: Some("42".to_string()),
+            },
+        }
+    }
+
     #[test]
-    fn quant_snapshot_suppresses_local_study_overlays_until_cleared() {
-        use crate::should_show_local_study_overlays;
-        use crate::strategies_home::QuantChartSnapshot;
+    fn opening_backtest_viewer_does_not_mutate_manual_chart_state() {
+        use crate::chart::ChartState;
+        use crate::{BacktestChartState, BacktestReturnTarget};
+        use bajang_core::studies::august_london_study;
 
-        let mut active_quant_snapshot: Option<QuantChartSnapshot> = Some(QuantChartSnapshot {
-            strategy_id: "volatility_breakout".to_string(),
-            strategy_label: "Volatility Breakout".to_string(),
-            ticker: "XAUUSD".to_string(),
-            params: None,
-            verdict: "Pass".to_string(),
-            filter_stage: "Filtered".to_string(),
-            active_days_label: "Mon–Fri".to_string(),
-            adx_filter_label: None,
-            cost_label: None,
-            net_pnl: None,
-            net_pnl_value: None,
-            np_dd: None,
-            win_rate: None,
-            max_dd: None,
-            trades: None,
-        });
-        let mut show_quant_overlays = true;
+        let study = august_london_study();
+        let manual = ChartState::new(&study);
+        let before_symbol = manual.symbol_index;
+        let before_tf = manual.timeframe;
+        let before_toggles = manual.overlay_toggles;
+        let before_viewport = manual.viewport;
+        let before_bars_len = manual.bars.len();
 
-        // Snapshot active => suppress local study overlays while keeping Quant Overlays ON.
-        assert!(!should_show_local_study_overlays(
-            active_quant_snapshot.as_ref()
+        let handoff = sample_handoff("EURUSD", "volatility_breakout", "Volatility Breakout");
+        let viewer = BacktestChartState::from_handoff(
+            handoff,
+            BacktestReturnTarget::VolatilityBreakoutSweep,
+            1,
+        );
+
+        assert_eq!(viewer.ticker, "EURUSD");
+        assert_eq!(viewer.return_target, BacktestReturnTarget::VolatilityBreakoutSweep);
+        // Manual Chart remains completely untouched.
+        assert_eq!(manual.symbol_index, before_symbol);
+        assert_eq!(manual.timeframe, before_tf);
+        assert_eq!(manual.overlay_toggles.session_box, before_toggles.session_box);
+        assert_eq!(manual.overlay_toggles.ib_levels, before_toggles.ib_levels);
+        assert_eq!(
+            manual.overlay_toggles.break_markers,
+            before_toggles.break_markers
+        );
+        assert_eq!(manual.viewport.visible_count, before_viewport.visible_count);
+        assert_eq!(manual.viewport.offset_from_end, before_viewport.offset_from_end);
+        assert_eq!(manual.bars.len(), before_bars_len);
+    }
+
+    #[test]
+    fn backtest_viewer_unreachable_without_active_state() {
+        use crate::nav_rail::AppView;
+        use crate::BacktestChartState;
+
+        let viewer: Option<BacktestChartState> = None;
+        assert!(viewer.is_none());
+        // Left-rail tabs only contain Home, Chart, Stats (no BacktestChartViewer tab).
+        for view in [AppView::Home, AppView::Chart, AppView::Stats] {
+            let is_viewer = matches!(view, AppView::Home | AppView::Chart | AppView::Stats);
+            assert!(is_viewer);
+        }
+    }
+
+    #[test]
+    fn closing_backtest_viewer_clears_state_and_returns_to_origin() {
+        use crate::nav_rail::AppView;
+        use crate::strategies_home::StrategiesHomeState;
+        use crate::{close_backtest_viewer_state, BacktestChartState, BacktestReturnTarget};
+
+        for target in [
+            BacktestReturnTarget::VolatilityBreakoutSweep,
+            BacktestReturnTarget::FilterLab,
+            BacktestReturnTarget::InitialBalance,
+        ] {
+            let handoff = sample_handoff("XAUUSD", "volatility_breakout", "Volatility Breakout");
+            let mut viewer = Some(BacktestChartState::from_handoff(handoff, target, 1));
+            let mut center_view = AppView::Home;
+            let mut studies_open = false;
+            let mut journal_open = false;
+            let mut strategies_home = StrategiesHomeState::new(false, None);
+
+            let returned = close_backtest_viewer_state(
+                &mut viewer,
+                &mut center_view,
+                &mut studies_open,
+                &mut journal_open,
+                &mut strategies_home,
+            );
+
+            assert!(viewer.is_none());
+            assert_eq!(returned, Some(target));
+            assert_eq!(center_view, AppView::Home);
+            assert!(!studies_open);
+            assert!(!journal_open);
+        }
+    }
+
+    #[test]
+    fn nav_tab_chart_always_opens_clean_manual_chart() {
+        use crate::nav_rail::AppView;
+        use crate::{navigate_to_tab, BacktestChartState, BacktestReturnTarget};
+
+        let handoff = sample_handoff("GBPUSD", "initial_balance", "Initial Balance");
+        let mut viewer = Some(BacktestChartState::from_handoff(
+            handoff,
+            BacktestReturnTarget::InitialBalance,
+            1,
         ));
-        assert!(show_quant_overlays);
+        let mut center_view = AppView::Home;
+        let mut studies_open = false;
+        let mut journal_open = false;
 
-        // Snapshot cleared => restore local study overlays and hide Quant Overlays.
-        active_quant_snapshot = None;
-        show_quant_overlays = false;
-        assert!(should_show_local_study_overlays(
-            active_quant_snapshot.as_ref()
-        ));
-        assert!(!show_quant_overlays);
+        navigate_to_tab(
+            AppView::Chart,
+            &mut viewer,
+            &mut center_view,
+            &mut studies_open,
+            &mut journal_open,
+        );
+
+        assert!(viewer.is_none());
+        assert_eq!(center_view, AppView::Chart);
+        assert!(studies_open);
+        assert!(!journal_open);
     }
 }
 

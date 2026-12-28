@@ -712,7 +712,6 @@ pub struct ChartState {
     pub show_daily_demarkers: bool,
     pub show_weekly_demarkers: bool,
     pub demarkers_open: bool,
-    pub show_quant_overlays: bool,
     pub symbol_index: usize,
     pub session_pair: bajang_core::sessions::SessionPair,
     pub timeframe: Timeframe,
@@ -1070,7 +1069,6 @@ impl ChartState {
             show_daily_demarkers: true,
             show_weekly_demarkers: false,
             demarkers_open: false,
-            show_quant_overlays: true,
             symbol_index: default_symbol_idx,
             session_pair: bajang_core::sessions::default_session_pair_for_symbol("XAUUSD"),
             timeframe: tf,
@@ -1347,8 +1345,6 @@ pub fn render_chart_panel<V: 'static>(
     active_study: &Study,
     enabled_studies: &[&Study],
     active_extra: Option<ExtraStudy>,
-    active_chart_payload: Option<&bajang_core::quant_contract::ChartPayload>,
-    suppress_local_studies: bool,
     symbol_dropdown_open: bool,
     active_stretch: StretchSpec,
     active_filter: BreakoutFilter,
@@ -1379,7 +1375,6 @@ pub fn render_chart_panel<V: 'static>(
     on_toggle_daily_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_weekly_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
-    on_toggle_quant_overlays: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_template_action: impl Fn(&mut V, TemplateAction, &mut Context<V>) + 'static + Clone,
 ) -> Div {
     let symbol = state.active_symbol();
@@ -1390,20 +1385,16 @@ pub fn render_chart_panel<V: 'static>(
     let is_offline = state.source == DataSource::OfflineFixture;
     // Extra studies (Slice 8b) draw only their own overlays; session studies
     // keep the IB machinery.
-    let overlay_comp = if suppress_local_studies || active_extra.is_some() {
-        Rc::new(OverlayComputation {
+    let overlay_comp = match active_extra {
+        Some(_) => Rc::new(OverlayComputation {
             overlays: Vec::new(),
             status_chip: None,
             is_illustrative: false,
-        })
-    } else {
-        cached_overlay_computation(state, tf, enabled_studies, is_offline)
+        }),
+        None => cached_overlay_computation(state, tf, enabled_studies, is_offline),
     };
-    let extra_data: Option<Rc<ExtraStudyData>> = if suppress_local_studies {
-        None
-    } else {
-        active_extra.map(|study| cached_extra_data(state, study))
-    };
+    let extra_data: Option<Rc<ExtraStudyData>> =
+        active_extra.map(|study| cached_extra_data(state, study));
     let (overlay_style, mut study_badge_text) = match active_extra {
         Some(es) => {
             let accent = es.accent();
@@ -1499,7 +1490,7 @@ pub fn render_chart_panel<V: 'static>(
             format_header_badge(active_study, &overlay_comp, state.ib_bars, format_price),
         ),
     };
-    if volatility_breakout && !suppress_local_studies {
+    if volatility_breakout {
         let latest = cached_chart_breakouts(
             state,
             base_anchor,
@@ -1554,14 +1545,12 @@ pub fn render_chart_panel<V: 'static>(
             },
         };
     }
-    let london_enabled = !suppress_local_studies
-        && !volatility_breakout
+    let london_enabled = !volatility_breakout
         && active_extra.is_none()
         && enabled_studies.iter().any(|study| {
             study.study_key.contains("london-open") || study.study_key.contains("ldn-open")
         });
-    let new_york_enabled = !suppress_local_studies
-        && !volatility_breakout
+    let new_york_enabled = !volatility_breakout
         && active_extra.is_none()
         && enabled_studies.iter().any(|study| {
             study.study_key.contains("ny-open") || study.study_key.contains("new-york-open")
@@ -2100,36 +2089,6 @@ pub fn render_chart_panel<V: 'static>(
                 .is_some(),
             |e| e.child(div().text_xs().text_color(ACCENT).child("Click 2nd point…")),
         )
-        .when(active_chart_payload.is_some(), |el| {
-            let active = state.show_quant_overlays;
-            el.child(
-                div()
-                    .id("chart-quant-overlays-pill")
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .whitespace_nowrap()
-                    .border_1()
-                    .when(active, |pill| {
-                        pill.bg(CARD).border_color(ACCENT).text_color(ACCENT)
-                    })
-                    .when(!active, |pill| {
-                        pill.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
-                    })
-                    .child("◈")
-                    .child("Quant Overlays")
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        on_toggle_quant_overlays(this, cx);
-                    })),
-            )
-        })
         .child(
             div()
                 .id("chart-refresh")
@@ -2195,7 +2154,7 @@ pub fn render_chart_panel<V: 'static>(
                 .text_color(badge_fg)
                 .child(badge_label),
         )
-        .when(!suppress_local_studies && !(london_enabled || new_york_enabled), |el| {
+        .when(!(london_enabled || new_york_enabled), |el| {
             el.child(
                 div()
                     .px_2()
@@ -2700,14 +2659,12 @@ pub fn render_chart_panel<V: 'static>(
     let (all_bars_for_canvas, raw_bars_for_canvas) = cached_bar_vectors(state);
     let extra_canvas: Option<(ExtraStudy, Rc<ExtraStudyData>)> = active_extra.zip(extra_data);
     let drawings_for_canvas = state.drawings.active(symbol, timeframe_label(tf));
-    let stretch_for_canvas = if suppress_local_studies || active_stretch == StretchSpec::None {
+    let stretch_for_canvas = if active_stretch == StretchSpec::None {
         Rc::new(Vec::new())
     } else {
         cached_stretch_values(state, active_stretch)
     };
-    let breakout_for_canvas = if suppress_local_studies || !volatility_breakout {
-        Rc::new(Vec::new())
-    } else {
+    let breakout_for_canvas = if volatility_breakout {
         cached_chart_breakouts(
             state,
             base_anchor,
@@ -2715,14 +2672,10 @@ pub fn render_chart_panel<V: 'static>(
             session_pair,
             active_filter,
         )
+    } else {
+        Rc::new(Vec::new())
     };
     let breakout_source_for_canvas = raw_bars_for_canvas;
-    let show_quant_overlays_for_canvas = state.show_quant_overlays;
-    let quant_payload_for_canvas = if show_quant_overlays_for_canvas {
-        active_chart_payload.cloned()
-    } else {
-        None
-    };
 
     let visible_indicator_series: Vec<(IndicatorInstance, Vec<Option<f64>>)> = indicator_series
         .iter()
@@ -2743,9 +2696,6 @@ pub fn render_chart_panel<V: 'static>(
             let bw = f32::from(bounds.size.width);
             let bh = f32::from(bounds.size.height);
 
-            // Background
-            window.paint_quad(fill(bounds, c(0x11151f)));
-
             let plot_left = bx + PAD_LEFT;
             let plot_top = by + PAD_TOP;
             let plot_width = (bw - PAD_LEFT - PRICE_AXIS_WIDTH).max(1.0);
@@ -2758,42 +2708,24 @@ pub fn render_chart_panel<V: 'static>(
                 height: plot_height,
             }));
 
-            // Axis separator lines
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(plot_left + plot_width), px(by)),
-                    size(px(1.0), px(bh - TIME_AXIS_HEIGHT)),
-                ),
-                AXIS_LINE_COLOR,
-            ));
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(bx), px(plot_top + plot_height)),
-                    size(px(bw), px(1.0)),
-                ),
-                AXIS_LINE_COLOR,
-            ));
+            // Background & axis separator lines
+            paint_plot_frame(
+                window,
+                bounds,
+                plot_left,
+                plot_top,
+                plot_width,
+                plot_height,
+            );
 
             if visible_bars.is_empty() {
-                let run = TextRun {
-                    len: 0,
-                    font: font("sans-serif"),
-                    color: MUTED.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let msg = SharedString::from("No bars available for this study / symbol.");
-                let mut r = run;
-                r.len = msg.len();
-                let line = window.text_system().shape_line(msg, px(13.0), &[r], None);
-                let _ = line.paint(
-                    point(px(plot_left + 16.0), px(plot_top + plot_height * 0.45)),
-                    px(18.0),
-                    TextAlign::Left,
-                    None,
+                paint_empty_message(
                     window,
                     cx,
+                    "No bars available for this study / symbol.",
+                    plot_left,
+                    plot_top,
+                    plot_height,
                 );
                 return;
             }
@@ -2837,14 +2769,6 @@ pub fn render_chart_panel<V: 'static>(
             if let Some((es, ref data)) = extra_canvas {
                 extra_levels.extend(data.levels(es));
             }
-            let visible_timestamps: Vec<i64> = visible_bars.iter().map(|b| b.timestamp).collect();
-            if show_quant_overlays_for_canvas {
-                extra_levels.extend(crate::quant_overlays::visible_payload_prices(
-                    quant_payload_for_canvas.as_ref(),
-                    true,
-                    &visible_timestamps,
-                ));
-            }
             let scale = PriceScale::from_bars_with_levels(
                 &visible_bars,
                 &extra_levels,
@@ -2852,18 +2776,6 @@ pub fn render_chart_panel<V: 'static>(
                 price_area_h,
             );
             drawing_scale_ref.set(Some(scale));
-            let quant_draw_list = crate::quant_overlays::build_draw_list(
-                quant_payload_for_canvas.as_ref(),
-                show_quant_overlays_for_canvas,
-                &visible_timestamps,
-                crate::quant_overlays::QuantOverlayBounds {
-                    plot_left,
-                    plot_width,
-                    plot_top,
-                    plot_height: price_area_h,
-                },
-                |p| scale.price_to_y(p),
-            );
 
             if show_sessions_for_canvas {
                 let mut last_day = None;
@@ -3225,34 +3137,7 @@ pub fn render_chart_panel<V: 'static>(
             }
 
             // Horizontal grid lines + right-side price axis labels
-            let tick_count = 5usize;
-            for tick in scale.ticks(tick_count) {
-                let y = scale.price_to_y(tick);
-                window.paint_quad(fill(
-                    Bounds::new(point(px(plot_left), px(y)), size(px(plot_width), px(1.0))),
-                    GRID_COLOR,
-                ));
-                let label = SharedString::from(format_price(tick));
-                let run = TextRun {
-                    len: label.len(),
-                    font: font("sans-serif"),
-                    color: MUTED.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window
-                    .text_system()
-                    .shape_line(label, px(11.0), &[run], None);
-                let _ = line.paint(
-                    point(px(plot_left + plot_width + 6.0), px(y - 7.0)),
-                    px(14.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
+            paint_price_grid_and_axis(window, cx, &scale, plot_left, plot_width, 5);
 
             // Volume panel separator + histogram
             let max_vol = if has_volume {
@@ -3294,15 +3179,6 @@ pub fn render_chart_panel<V: 'static>(
                 plot_top,
                 price_area_h,
             );
-            if !quant_draw_list.is_empty() {
-                crate::quant_overlays::paint_quant_bands(
-                    window,
-                    cx,
-                    &quant_draw_list,
-                    plot_top,
-                    price_area_h,
-                );
-            }
 
             for (i, bar) in visible_bars.iter().enumerate() {
                 let cx_pos = plot_left + (i as f32 + 0.5) * slot_w;
@@ -3565,17 +3441,6 @@ pub fn render_chart_panel<V: 'static>(
                 slot_w,
                 |p| scale.price_to_y(p),
             );
-            if !quant_draw_list.is_empty() {
-                crate::quant_overlays::paint_quant_foreground(
-                    window,
-                    cx,
-                    &quant_draw_list,
-                    plot_left,
-                    plot_width,
-                    plot_top,
-                    price_area_h,
-                );
-            }
 
             // Slice 8b extra studies: only the active study's overlays are drawn
             if let Some((es, ref data)) = extra_canvas {
@@ -4254,119 +4119,35 @@ pub fn render_chart_panel<V: 'static>(
             }
 
             // Bottom time axis labels
-            let label_step = (n / 6).max(1);
-            let mut i = 0;
-            while i < n {
-                let cx_pos = plot_left + (i as f32 + 0.5) * slot_w;
-                let text = SharedString::from(format_timestamp(visible_bars[i].timestamp, tf));
-                let run = TextRun {
-                    len: text.len(),
-                    font: font("sans-serif"),
-                    color: MUTED.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window
-                    .text_system()
-                    .shape_line(text, px(10.5), &[run], None);
-                let tx = (cx_pos - 28.0).clamp(plot_left, plot_left + plot_width - 56.0);
-                let _ = line.paint(
-                    point(px(tx), px(plot_top + plot_height + 4.0)),
-                    px(14.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-                i += label_step;
-            }
+            paint_time_axis(
+                window,
+                cx,
+                &visible_bars,
+                tf,
+                plot_left,
+                plot_top,
+                plot_width,
+                plot_height,
+                slot_w,
+            );
 
             // Last-price marker on right axis
-            if let Some(last) = visible_bars.last() {
-                let y = scale.price_to_y(last.close);
-                let lcolor = if last.close >= last.open {
-                    BULL_COLOR
-                } else {
-                    BEAR_COLOR
-                };
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(plot_left + plot_width + 1.0), px(y - 8.0)),
-                        size(px(PRICE_AXIS_WIDTH - 2.0), px(16.0)),
-                    ),
-                    lcolor,
-                ));
-                let text = SharedString::from(format_price(last.close));
-                let run = TextRun {
-                    len: text.len(),
-                    font: font("sans-serif"),
-                    color: ACCENT_DARK.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window
-                    .text_system()
-                    .shape_line(text, px(10.5), &[run], None);
-                let _ = line.paint(
-                    point(px(plot_left + plot_width + 5.0), px(y - 6.5)),
-                    px(13.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
+            paint_last_price_marker(window, cx, &visible_bars, &scale, plot_left, plot_width);
 
             // Interactive crosshair
-            if let Some(vis_idx) = hovered_vis_idx {
-                let cx_pos = slot_center_x(vis_idx, plot_left, plot_width, n);
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(cx_pos), px(plot_top)),
-                        size(px(1.0), px(plot_height)),
-                    ),
-                    CROSSHAIR_COLOR,
-                ));
-                if let Some(hy) = hover_y {
-                    let clamped_y = hy.clamp(plot_top, plot_top + price_area_h);
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(px(plot_left), px(clamped_y)),
-                            size(px(plot_width), px(1.0)),
-                        ),
-                        CROSSHAIR_COLOR,
-                    ));
-                    let p_text = SharedString::from(format_price(scale.y_to_price(clamped_y)));
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(px(plot_left + plot_width + 1.0), px(clamped_y - 8.0)),
-                            size(px(PRICE_AXIS_WIDTH - 2.0), px(16.0)),
-                        ),
-                        c(0x3a4358),
-                    ));
-                    let run = TextRun {
-                        len: p_text.len(),
-                        font: font("sans-serif"),
-                        color: TEXT.into(),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let line = window
-                        .text_system()
-                        .shape_line(p_text, px(10.5), &[run], None);
-                    let _ = line.paint(
-                        point(px(plot_left + plot_width + 5.0), px(clamped_y - 6.5)),
-                        px(13.0),
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
-                }
-            }
+            paint_crosshair(
+                window,
+                cx,
+                hovered_vis_idx,
+                hover_y,
+                &scale,
+                plot_left,
+                plot_top,
+                plot_width,
+                plot_height,
+                price_area_h,
+                n,
+            );
         },
     )
     .size_full();
@@ -4557,6 +4338,708 @@ pub fn render_chart_panel<V: 'static>(
                 .child(drawing_strip)
                 .child(interactive_canvas),
         )
+        .child(status_line)
+}
+
+// -------------------------------------------- shared stateless painters ---
+
+fn paint_plot_frame(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    plot_left: f32,
+    plot_top: f32,
+    plot_width: f32,
+    plot_height: f32,
+) {
+    let bx = f32::from(bounds.origin.x);
+    let by = f32::from(bounds.origin.y);
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    window.paint_quad(fill(bounds, c(0x11151f)));
+    window.paint_quad(fill(
+        Bounds::new(
+            point(px(plot_left + plot_width), px(by)),
+            size(px(1.0), px(bh - TIME_AXIS_HEIGHT)),
+        ),
+        AXIS_LINE_COLOR,
+    ));
+    window.paint_quad(fill(
+        Bounds::new(
+            point(px(bx), px(plot_top + plot_height)),
+            size(px(bw), px(1.0)),
+        ),
+        AXIS_LINE_COLOR,
+    ));
+}
+
+fn paint_empty_message(
+    window: &mut Window,
+    cx: &mut App,
+    message: &str,
+    plot_left: f32,
+    plot_top: f32,
+    plot_height: f32,
+) {
+    let msg = SharedString::from(message.to_string());
+    let run = TextRun {
+        len: msg.len(),
+        font: font("sans-serif"),
+        color: MUTED.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(msg, px(13.0), &[run], None);
+    let _ = line.paint(
+        point(px(plot_left + 16.0), px(plot_top + plot_height * 0.45)),
+        px(18.0),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+fn paint_price_grid_and_axis(
+    window: &mut Window,
+    cx: &mut App,
+    scale: &PriceScale,
+    plot_left: f32,
+    plot_width: f32,
+    tick_count: usize,
+) {
+    for tick in scale.ticks(tick_count) {
+        let y = scale.price_to_y(tick);
+        window.paint_quad(fill(
+            Bounds::new(point(px(plot_left), px(y)), size(px(plot_width), px(1.0))),
+            GRID_COLOR,
+        ));
+        let label = SharedString::from(format_price(tick));
+        let run = TextRun {
+            len: label.len(),
+            font: font("sans-serif"),
+            color: MUTED.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(label, px(11.0), &[run], None);
+        let _ = line.paint(
+            point(px(plot_left + plot_width + 6.0), px(y - 7.0)),
+            px(14.0),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+}
+
+fn paint_candlesticks(
+    window: &mut Window,
+    visible_bars: &[Bar],
+    scale: &PriceScale,
+    plot_left: f32,
+    slot_w: f32,
+    body_w: f32,
+    wick_w: f32,
+) {
+    for (i, bar) in visible_bars.iter().enumerate() {
+        let cx_pos = plot_left + (i as f32 + 0.5) * slot_w;
+        let is_bull = bar.close >= bar.open;
+        let color = if is_bull { BULL_COLOR } else { BEAR_COLOR };
+
+        let y_high = scale.price_to_y(bar.high);
+        let y_low = scale.price_to_y(bar.low);
+        let wick_top = y_high.min(y_low);
+        let wick_h = (y_low - y_high).abs().max(1.0);
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(cx_pos - wick_w * 0.5), px(wick_top)),
+                size(px(wick_w), px(wick_h)),
+            ),
+            color,
+        ));
+
+        let y_open = scale.price_to_y(bar.open);
+        let y_close = scale.price_to_y(bar.close);
+        let body_top = y_open.min(y_close);
+        let body_h = (y_close - y_open).abs().max(1.0);
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(cx_pos - body_w * 0.5), px(body_top)),
+                size(px(body_w), px(body_h)),
+            ),
+            color,
+        ));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_time_axis(
+    window: &mut Window,
+    cx: &mut App,
+    visible_bars: &[Bar],
+    tf: Timeframe,
+    plot_left: f32,
+    plot_top: f32,
+    plot_width: f32,
+    plot_height: f32,
+    slot_w: f32,
+) {
+    let n = visible_bars.len();
+    let label_step = (n / 6).max(1);
+    let mut i = 0;
+    while i < n {
+        let cx_pos = plot_left + (i as f32 + 0.5) * slot_w;
+        let text = SharedString::from(format_timestamp(visible_bars[i].timestamp, tf));
+        let run = TextRun {
+            len: text.len(),
+            font: font("sans-serif"),
+            color: MUTED.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(text, px(10.5), &[run], None);
+        let tx = (cx_pos - 28.0).clamp(plot_left, plot_left + plot_width - 56.0);
+        let _ = line.paint(
+            point(px(tx), px(plot_top + plot_height + 4.0)),
+            px(14.0),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+        i += label_step;
+    }
+}
+
+fn paint_last_price_marker(
+    window: &mut Window,
+    cx: &mut App,
+    visible_bars: &[Bar],
+    scale: &PriceScale,
+    plot_left: f32,
+    plot_width: f32,
+) {
+    let Some(last) = visible_bars.last() else {
+        return;
+    };
+    let y = scale.price_to_y(last.close);
+    let lcolor = if last.close >= last.open {
+        BULL_COLOR
+    } else {
+        BEAR_COLOR
+    };
+    window.paint_quad(fill(
+        Bounds::new(
+            point(px(plot_left + plot_width + 1.0), px(y - 8.0)),
+            size(px(PRICE_AXIS_WIDTH - 2.0), px(16.0)),
+        ),
+        lcolor,
+    ));
+    let text = SharedString::from(format_price(last.close));
+    let run = TextRun {
+        len: text.len(),
+        font: font("sans-serif"),
+        color: ACCENT_DARK.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window
+        .text_system()
+        .shape_line(text, px(10.5), &[run], None);
+    let _ = line.paint(
+        point(px(plot_left + plot_width + 5.0), px(y - 6.5)),
+        px(13.0),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_crosshair(
+    window: &mut Window,
+    cx: &mut App,
+    hovered_vis_idx: Option<usize>,
+    hover_y: Option<f32>,
+    scale: &PriceScale,
+    plot_left: f32,
+    plot_top: f32,
+    plot_width: f32,
+    plot_height: f32,
+    price_area_h: f32,
+    n: usize,
+) {
+    let Some(vis_idx) = hovered_vis_idx else {
+        return;
+    };
+    let cx_pos = slot_center_x(vis_idx, plot_left, plot_width, n);
+    window.paint_quad(fill(
+        Bounds::new(
+            point(px(cx_pos), px(plot_top)),
+            size(px(1.0), px(plot_height)),
+        ),
+        CROSSHAIR_COLOR,
+    ));
+    if let Some(hy) = hover_y {
+        let clamped_y = hy.clamp(plot_top, plot_top + price_area_h);
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(plot_left), px(clamped_y)),
+                size(px(plot_width), px(1.0)),
+            ),
+            CROSSHAIR_COLOR,
+        ));
+        let p_text = SharedString::from(format_price(scale.y_to_price(clamped_y)));
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(plot_left + plot_width + 1.0), px(clamped_y - 8.0)),
+                size(px(PRICE_AXIS_WIDTH - 2.0), px(16.0)),
+            ),
+            c(0x3a4358),
+        ));
+        let run = TextRun {
+            len: p_text.len(),
+            font: font("sans-serif"),
+            color: TEXT.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(p_text, px(10.5), &[run], None);
+        let _ = line.paint(
+            point(px(plot_left + plot_width + 5.0), px(clamped_y - 6.5)),
+            px(13.0),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
+}
+
+// ----------------------------------------- read-only backtest viewer ---
+
+pub struct ReadOnlyBacktestChartProps<'a> {
+    pub ticker: &'a str,
+    pub timeframe: Timeframe,
+    pub bars: &'a [Bar],
+    pub viewport: ChartViewport,
+    pub hovered_bar_idx: Option<usize>,
+    pub hover_y: Option<f32>,
+    pub plot_geo: &'a Rc<Cell<Option<PlotGeometry>>>,
+    pub chart_payload: Option<&'a bajang_core::quant_contract::ChartPayload>,
+    pub show_quant_overlays: bool,
+    pub loading: bool,
+    pub is_error: bool,
+    pub status_message: Option<&'a str>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_readonly_backtest_chart<V: 'static>(
+    props: ReadOnlyBacktestChartProps<'_>,
+    cx: &mut Context<V>,
+    on_toggle_quant_overlays: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_zoom_in: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_zoom_out: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_pan_left: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_pan_right: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_reset: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_scroll_zoom: impl Fn(&mut V, f32, &mut Context<V>) + 'static,
+    on_pointer_move: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
+    on_pointer_down: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
+    on_pointer_up: impl Fn(&mut V, &mut Context<V>) + 'static,
+) -> Div {
+    let tf = props.timeframe;
+    let total = props.bars.len();
+    let range = props.viewport.visible_range(total);
+    let visible_bars: Vec<Bar> = props.bars.get(range.clone()).unwrap_or(&[]).to_vec();
+    let hovered_vis_idx = props.hovered_bar_idx.and_then(|idx| {
+        if range.contains(&idx) {
+            Some(idx - range.start)
+        } else {
+            None
+        }
+    });
+    let hover_bar = props.hovered_bar_idx.and_then(|i| props.bars.get(i));
+    let hud_text = match hover_bar {
+        Some(b) => format!(
+            "{}  O {}  H {}  L {}  C {}",
+            format_timestamp(b.timestamp, tf),
+            format_price(b.open),
+            format_price(b.high),
+            format_price(b.low),
+            format_price(b.close),
+        ),
+        None => visible_bars
+            .last()
+            .map(|b| {
+                format!(
+                    "{}  O {}  H {}  L {}  C {}",
+                    format_timestamp(b.timestamp, tf),
+                    format_price(b.open),
+                    format_price(b.high),
+                    format_price(b.low),
+                    format_price(b.close),
+                )
+            })
+            .unwrap_or_default(),
+    };
+
+    let has_payload = props.chart_payload.is_some();
+    let show_quant = props.show_quant_overlays;
+    let quant_payload_for_canvas = if show_quant {
+        props.chart_payload.cloned()
+    } else {
+        None
+    };
+    let hover_y = props.hover_y;
+    let plot_geo_ref = Rc::clone(props.plot_geo);
+    let empty_message = if props.loading {
+        "Loading market bars…".to_string()
+    } else if let Some(msg) = props.status_message {
+        msg.to_string()
+    } else {
+        "No bars available for this backtest symbol.".to_string()
+    };
+
+    let toolbar_btn = |id: &'static str, label: &'static str| {
+        div()
+            .id(id)
+            .px_2()
+            .py_0p5()
+            .rounded_sm()
+            .cursor_pointer()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(TEXT)
+            .hover(|s| s.border_color(ACCENT))
+            .child(label)
+    };
+
+    let toolbar = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .px_3()
+        .py_1p5()
+        .bg(CARD)
+        .border_b_1()
+        .border_color(BORDER)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(TEXT)
+                        .child(props.ticker.to_string()),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(ROW_ALT)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(MUTED)
+                        .child(timeframe_label(tf)),
+                )
+                .when(!hud_text.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(MUTED)
+                            .whitespace_nowrap()
+                            .child(hud_text),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .when(has_payload, |el| {
+                    el.child(
+                        div()
+                            .id("ro-chart-quant-overlays-pill")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .whitespace_nowrap()
+                            .border_1()
+                            .when(show_quant, |pill| {
+                                pill.bg(CARD).border_color(ACCENT).text_color(ACCENT)
+                            })
+                            .when(!show_quant, |pill| {
+                                pill.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
+                            })
+                            .child("◈ Quant Overlays")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                on_toggle_quant_overlays(this, cx);
+                            })),
+                    )
+                })
+                .child(
+                    toolbar_btn("ro-chart-zoom-out", "−").on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| on_zoom_out(this, cx)),
+                    ),
+                )
+                .child(
+                    toolbar_btn("ro-chart-zoom-in", "+").on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| on_zoom_in(this, cx)),
+                    ),
+                )
+                .child(
+                    toolbar_btn("ro-chart-pan-left", "←").on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| on_pan_left(this, cx)),
+                    ),
+                )
+                .child(
+                    toolbar_btn("ro-chart-pan-right", "→").on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| on_pan_right(this, cx)),
+                    ),
+                )
+                .child(
+                    toolbar_btn("ro-chart-reset", "Fit").on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| on_reset(this, cx)),
+                    ),
+                ),
+        );
+
+    let chart_canvas = canvas(
+        |_bounds, _window, _cx| (),
+        move |bounds: Bounds<Pixels>, _, window: &mut Window, cx: &mut App| {
+            let bx = f32::from(bounds.origin.x);
+            let by = f32::from(bounds.origin.y);
+            let bw = f32::from(bounds.size.width);
+            let bh = f32::from(bounds.size.height);
+
+            let plot_left = bx + PAD_LEFT;
+            let plot_top = by + PAD_TOP;
+            let plot_width = (bw - PAD_LEFT - PRICE_AXIS_WIDTH).max(1.0);
+            let plot_height = (bh - PAD_TOP - TIME_AXIS_HEIGHT).max(1.0);
+
+            plot_geo_ref.set(Some(PlotGeometry {
+                origin_x: plot_left,
+                origin_y: plot_top,
+                width: plot_width,
+                height: plot_height,
+            }));
+
+            paint_plot_frame(
+                window,
+                bounds,
+                plot_left,
+                plot_top,
+                plot_width,
+                plot_height,
+            );
+
+            if visible_bars.is_empty() {
+                paint_empty_message(
+                    window,
+                    cx,
+                    &empty_message,
+                    plot_left,
+                    plot_top,
+                    plot_height,
+                );
+                return;
+            }
+
+            let visible_timestamps: Vec<i64> = visible_bars.iter().map(|b| b.timestamp).collect();
+            let extra_levels = if show_quant {
+                crate::quant_overlays::visible_payload_prices(
+                    quant_payload_for_canvas.as_ref(),
+                    true,
+                    &visible_timestamps,
+                )
+            } else {
+                Vec::new()
+            };
+            let scale = PriceScale::from_bars_with_levels(
+                &visible_bars,
+                &extra_levels,
+                plot_top,
+                plot_height,
+            );
+            let quant_draw_list = crate::quant_overlays::build_draw_list(
+                quant_payload_for_canvas.as_ref(),
+                show_quant,
+                &visible_timestamps,
+                crate::quant_overlays::QuantOverlayBounds {
+                    plot_left,
+                    plot_width,
+                    plot_top,
+                    plot_height,
+                },
+                |p| scale.price_to_y(p),
+            );
+
+            paint_price_grid_and_axis(window, cx, &scale, plot_left, plot_width, 5);
+
+            let n = visible_bars.len();
+            let slot_w = plot_width / n as f32;
+            let body_w = (slot_w * 0.66).clamp(1.0, 18.0);
+            let wick_w = if slot_w >= 4.0 { 1.25 } else { 1.0 };
+
+            if !quant_draw_list.is_empty() {
+                crate::quant_overlays::paint_quant_bands(
+                    window,
+                    cx,
+                    &quant_draw_list,
+                    plot_top,
+                    plot_height,
+                );
+            }
+
+            paint_candlesticks(
+                window,
+                &visible_bars,
+                &scale,
+                plot_left,
+                slot_w,
+                body_w,
+                wick_w,
+            );
+
+            if !quant_draw_list.is_empty() {
+                crate::quant_overlays::paint_quant_foreground(
+                    window,
+                    cx,
+                    &quant_draw_list,
+                    plot_left,
+                    plot_width,
+                    plot_top,
+                    plot_height,
+                );
+            }
+
+            paint_time_axis(
+                window,
+                cx,
+                &visible_bars,
+                tf,
+                plot_left,
+                plot_top,
+                plot_width,
+                plot_height,
+                slot_w,
+            );
+            paint_last_price_marker(window, cx, &visible_bars, &scale, plot_left, plot_width);
+            paint_crosshair(
+                window,
+                cx,
+                hovered_vis_idx,
+                hover_y,
+                &scale,
+                plot_left,
+                plot_top,
+                plot_width,
+                plot_height,
+                plot_height,
+                n,
+            );
+        },
+    )
+    .size_full();
+
+    let interactive_canvas = div()
+        .id("ro-backtest-canvas-wrap")
+        .flex_1()
+        .min_h(px(260.0))
+        .overflow_hidden()
+        .cursor_crosshair()
+        .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+            on_pointer_move(this, ev.position, cx);
+        }))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                on_pointer_down(this, ev.position, cx);
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                on_pointer_up(this, cx);
+            }),
+        )
+        .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
+            let delta = f32::from(ev.delta.pixel_delta(px(18.0)).y);
+            on_scroll_zoom(this, delta, cx);
+        }))
+        .child(chart_canvas);
+
+    let status_line = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_3()
+        .py_1()
+        .bg(CARD)
+        .border_t_1()
+        .border_color(BORDER)
+        .text_size(px(11.))
+        .text_color(if props.is_error { DOWN_FG } else { MUTED })
+        .child(
+            if props.loading {
+                "Loading local Fortress bars…"
+            } else {
+                props.status_message.unwrap_or(
+                    "Read-only backtest viewer · Drag to pan · Scroll to zoom · Manual Chart untouched",
+                )
+            }
+            .to_string(),
+        )
+        .child(format!("{total} bars"));
+
+    div()
+        .flex_1()
+        .flex()
+        .flex_col()
+        .min_h_0()
+        .rounded_lg()
+        .bg(CARD)
+        .border_1()
+        .border_color(BORDER)
+        .overflow_hidden()
+        .child(toolbar)
+        .child(interactive_canvas)
         .child(status_line)
 }
 
