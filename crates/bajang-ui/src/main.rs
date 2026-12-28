@@ -7432,6 +7432,7 @@ impl BajangApp {
 impl Render for BajangApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let show_studies_sidebar = self.backtest_viewer.is_none() && self.studies_open;
+        let show_journal_drawer = self.backtest_viewer.is_none() && self.journal_open;
         div()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -7475,7 +7476,7 @@ impl Render for BajangApp {
                         el.child(self.render_study_rail(cx))
                     })
                     .child(self.render_center(cx))
-                    .when(self.journal_open, |el| {
+                    .when(show_journal_drawer, |el| {
                         el.child(self.render_journal_drawer(cx))
                     }),
             )
