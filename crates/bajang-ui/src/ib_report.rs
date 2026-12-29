@@ -1,13 +1,15 @@
-//! Initial Balance Report #1 — Formation Order → Outcome.
+//! Initial Balance Reports — Report #1 (Formation Order → Outcome) and
+//! Report #2 (Post-Break Retest & Extension Probabilities).
 //!
-//! Renders an Edgeful-inspired 2-column `Charts` + `Insights` report inside the
-//! `Initial Balance` workspace using strictly Bàjāng `theme.rs` palette tokens.
+//! Renders clean 2-column reports inside the `Initial Balance` workspace using
+//! strictly Bàjāng `theme.rs` palette tokens.
 
 use std::sync::Arc;
 
 use bajang_core::ib_stats::{
-    compute_ib_formation_report_for_weekdays, format_date_key, BreakRule, FormationOrderBucket,
-    FormationOrderOutcomeStats, IbFormationOrder, IbOutcome, IbSession,
+    compute_ib_formation_report_for_weekdays, compute_ib_retest_extension_report_for_weekdays,
+    format_date_key, BreakRule, BreakSide, FormationOrderBucket, FormationOrderOutcomeStats,
+    IbFormationOrder, IbOutcome, IbRetestExtensionReport, IbSession, RetestExtensionBucket,
 };
 use bajang_core::indicators::OhlcvBar;
 use bajang_data::fortress::{StatsWindow, FORTRESS_ASSETS};
@@ -15,8 +17,194 @@ use gpui::{deferred, div, prelude::*, px, ClickEvent, Div, FontWeight, MouseButt
 
 use crate::theme::{
     ACCENT, ACCENT_DARK, BG, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, NEUTRAL_FG,
-    ROW_ALT, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
+    ROW_ALT, SCREENED_FG, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
 };
+
+/// Active sub-report inside the Initial Balance report card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IbReportTab {
+    #[default]
+    FormationOrder,
+    RetestAndExtensions,
+}
+
+impl IbReportTab {
+    pub const ALL: &'static [Self] = &[Self::FormationOrder, Self::RetestAndExtensions];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FormationOrder => "Formation Order",
+            Self::RetestAndExtensions => "Retest & Extensions",
+        }
+    }
+}
+
+/// One of the 4 post-break scenario buckets shown in IB Report #2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RetestScenario {
+    #[default]
+    BullishUp,
+    BearishDown,
+    BearishUp,
+    BullishDown,
+}
+
+impl RetestScenario {
+    pub const ALL: &'static [Self] = &[
+        Self::BullishUp,
+        Self::BearishDown,
+        Self::BearishUp,
+        Self::BullishDown,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::BullishUp => "Bullish IB → Up Break",
+            Self::BearishDown => "Bearish IB → Down Break",
+            Self::BearishUp => "Bearish IB → Up Break",
+            Self::BullishDown => "Bullish IB → Down Break",
+        }
+    }
+
+    pub fn formation_order(self) -> IbFormationOrder {
+        match self {
+            Self::BullishUp | Self::BullishDown => IbFormationOrder::LowFirst,
+            Self::BearishDown | Self::BearishUp => IbFormationOrder::HighFirst,
+        }
+    }
+
+    pub fn break_side(self) -> BreakSide {
+        match self {
+            Self::BullishUp | Self::BearishUp => BreakSide::Up,
+            Self::BearishDown | Self::BullishDown => BreakSide::Down,
+        }
+    }
+
+    pub fn accent_color(self) -> Rgba {
+        match self {
+            Self::BullishUp => UP_FG,
+            Self::BearishDown => DOWN_FG,
+            Self::BearishUp => WARN_FG,
+            Self::BullishDown => SCREENED_FG,
+        }
+    }
+}
+
+/// Fixed IB duration options in M5 bars (`15m | 30m | 60m | 90m | 120m`).
+pub const REPORT_IB_DURATIONS: &[usize] = &[3, 6, 12, 18, 24];
+
+/// Default IB duration in M5 bars (`60m`).
+pub const DEFAULT_IB_BARS: usize = 12;
+
+/// Formats an IB duration in M5 bars as `IB{bars} · {mins}m` (e.g. `12` → `"IB12 · 60m"`).
+pub fn format_ib_duration(ib_bars: usize) -> String {
+    let bars = ib_bars.clamp(1, 25);
+    format!("IB{bars} · {}m", bars * 5)
+}
+
+/// Single horizontal bar row used in IB Report #2 (`Post-Break Retest` / `Extension Hit Rate`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HorizontalBarSpec {
+    pub label: &'static str,
+    pub count: usize,
+    pub pct: f64,
+    pub color: Rgba,
+}
+
+/// Builds the 5 ordered post-break retest bars for Report #2.
+pub fn build_retest_bars(bucket: RetestExtensionBucket) -> [HorizontalBarSpec; 5] {
+    [
+        HorizontalBarSpec {
+            label: "No Retest",
+            count: bucket.no_retest,
+            pct: bucket.no_retest_pct(),
+            color: UP_FG,
+        },
+        HorizontalBarSpec {
+            label: "100% (Broken Edge)",
+            count: bucket.retest_100,
+            pct: bucket.retest_100_pct(),
+            color: ACCENT,
+        },
+        HorizontalBarSpec {
+            label: "75% Quadrant",
+            count: bucket.retest_75,
+            pct: bucket.retest_75_pct(),
+            color: SCREENED_FG,
+        },
+        HorizontalBarSpec {
+            label: "50% Midpoint",
+            count: bucket.retest_50,
+            pct: bucket.retest_50_pct(),
+            color: WARN_FG,
+        },
+        HorizontalBarSpec {
+            label: "25% Deep",
+            count: bucket.retest_25,
+            pct: bucket.retest_25_pct(),
+            color: DOWN_FG,
+        },
+    ]
+}
+
+/// Builds the 4 ordered post-break extension bars for Report #2.
+pub fn build_extension_bars(bucket: RetestExtensionBucket) -> [HorizontalBarSpec; 4] {
+    [
+        HorizontalBarSpec {
+            label: "+0.5R",
+            count: bucket.ext_05,
+            pct: bucket.ext_05_pct(),
+            color: UP_FG,
+        },
+        HorizontalBarSpec {
+            label: "+1.0R",
+            count: bucket.ext_10,
+            pct: bucket.ext_10_pct(),
+            color: UP_FG,
+        },
+        HorizontalBarSpec {
+            label: "+1.5R",
+            count: bucket.ext_15,
+            pct: bucket.ext_15_pct(),
+            color: SCREENED_FG,
+        },
+        HorizontalBarSpec {
+            label: "+2.0R",
+            count: bucket.ext_20,
+            pct: bucket.ext_20_pct(),
+            color: ACCENT,
+        },
+    ]
+}
+
+/// Formats the `Settings` footer for IB Report #2 (`Retest & Extensions`).
+pub fn format_retest_settings_footer(
+    ib_bars: usize,
+    session: IbSession,
+    break_rule: BreakRule,
+    weekdays: &[bool; 5],
+    report: &IbRetestExtensionReport,
+    scenario: RetestScenario,
+) -> String {
+    let range = format_date_range(report.first_date_key, report.last_date_key);
+    let days = format_active_days(weekdays);
+    let scenario_total = report
+        .bucket(scenario.formation_order(), scenario.break_side())
+        .total;
+    format!(
+        "{} · {} · {} · Days: {days} · {range} · {} scenario sessions ({} total)",
+        format_ib_duration(ib_bars),
+        session.label(),
+        break_rule.label(),
+        scenario_total,
+        report.overall_total
+    )
+}
+
+/// Formats a horizontal bar's value readout (`"42.3% (17)"`).
+pub fn format_bar_value(pct: f64, count: usize) -> String {
+    format!("{} ({count})", format_pct(pct))
+}
 
 /// Minimum segment height percentage required to display an inline `%` label.
 pub const INLINE_PCT_THRESHOLD: f64 = 10.0;
@@ -188,36 +376,43 @@ pub fn format_settings_footer(
     weekdays: &[bool; 5],
     stats: &FormationOrderOutcomeStats,
 ) -> String {
-    let ib_mins = ib_bars.clamp(1, 25) * 5;
     let range = format_date_range(stats.first_date_key, stats.last_date_key);
     let days = format_active_days(weekdays);
     format!(
-        "IB {ib_mins}m ({ib_bars} bars) · {} · {} · Days: {days} · {range} · {} sessions",
+        "{} · {} · {} · Days: {days} · {range} · {} sessions",
+        format_ib_duration(ib_bars),
         session.label(),
         break_rule.label(),
         stats.overall_total
     )
 }
 
-/// Self-contained UI state for Initial Balance Report #1.
+/// Self-contained UI state for Initial Balance Reports (#1 and #2).
 ///
 /// Loaded bars are held behind `Arc` so flipping `By Close | By Wick`,
-/// `Session`, or weekday pills recomputes without cloning bar vectors on render.
+/// `IB Duration`, `Session`, tabs, scenarios, or weekday pills recomputes
+/// without cloning bar vectors on render.
 pub struct IbReportState {
+    pub active_tab: IbReportTab,
+    pub scenario: RetestScenario,
     pub asset_idx: usize,
+    pub ib_bars: usize,
     pub session: IbSession,
     pub window: StatsWindow,
     pub break_rule: BreakRule,
     /// Active trading weekdays `[Mon, Tue, Wed, Thu, Fri]`. Defaults to all ON.
     pub weekdays: [bool; 5],
     pub ticker_menu_open: bool,
+    pub duration_menu_open: bool,
     pub loading: bool,
     pub error: Option<String>,
     /// Last loaded `(asset_idx, window)` pair for the currently stored `bars`.
     pub loaded_key: Option<(usize, StatsWindow)>,
     pub bars: Option<Arc<Vec<OhlcvBar>>>,
-    /// Cached report matching `(loaded_key, session, ib_bars, break_rule, weekdays)`.
+    /// Cached Report #1 matching `(loaded_key, session, ib_bars, break_rule, weekdays)`.
     pub report: Option<FormationOrderOutcomeStats>,
+    /// Cached Report #2 matching `(loaded_key, session, ib_bars, break_rule, weekdays)`.
+    pub retest_report: Option<IbRetestExtensionReport>,
     pub report_key: Option<(usize, StatsWindow, IbSession, usize, BreakRule, [bool; 5])>,
     pub fetch_gen: u64,
 }
@@ -225,17 +420,22 @@ pub struct IbReportState {
 impl Default for IbReportState {
     fn default() -> Self {
         Self {
+            active_tab: IbReportTab::FormationOrder,
+            scenario: RetestScenario::BullishUp,
             asset_idx: 0,
+            ib_bars: DEFAULT_IB_BARS,
             session: IbSession::NewYork,
             window: StatsWindow::SixMonths,
             break_rule: BreakRule::ByClose,
             weekdays: [true; 5],
             ticker_menu_open: false,
+            duration_menu_open: false,
             loading: false,
             error: None,
             loaded_key: None,
             bars: None,
             report: None,
+            retest_report: None,
             report_key: None,
             fetch_gen: 0,
         }
@@ -260,10 +460,10 @@ impl IbReportState {
         self.weekdays[idx] = !self.weekdays[idx];
     }
 
-    /// Ensures `self.report` reflects the current `(session, ib_bars, break_rule, weekdays)`
+    /// Ensures both cached reports reflect the current `(session, ib_bars, break_rule, weekdays)`
     /// whenever bars are already loaded in memory.
-    pub fn recompute_if_loaded(&mut self, ib_bars: usize) {
-        let clamped_bars = ib_bars.clamp(1, 25);
+    pub fn recompute_if_loaded(&mut self) {
+        let clamped_bars = self.ib_bars.clamp(1, 25);
         let Some((loaded_asset, loaded_window)) = self.loaded_key else {
             return;
         };
@@ -278,7 +478,10 @@ impl IbReportState {
             self.break_rule,
             self.weekdays,
         );
-        if self.report_key == Some(target_key) && self.report.is_some() {
+        if self.report_key == Some(target_key)
+            && self.report.is_some()
+            && self.retest_report.is_some()
+        {
             return;
         }
         if let Some(bars) = self.bars.as_deref() {
@@ -289,16 +492,22 @@ impl IbReportState {
                 self.break_rule,
                 &self.weekdays,
             ));
+            self.retest_report = Some(compute_ib_retest_extension_report_for_weekdays(
+                bars,
+                self.session,
+                clamped_bars,
+                self.break_rule,
+                &self.weekdays,
+            ));
             self.report_key = Some(target_key);
         }
     }
 
-    /// Stores newly fetched bars and immediately computes the report.
+    /// Stores newly fetched bars and immediately computes both reports.
     pub fn apply_loaded_bars(
         &mut self,
         asset_idx: usize,
         window: StatsWindow,
-        ib_bars: usize,
         result: Result<Vec<OhlcvBar>, String>,
     ) {
         self.loading = false;
@@ -308,26 +517,31 @@ impl IbReportState {
                 self.loaded_key = Some((asset_idx, window));
                 self.bars = Some(Arc::new(bars));
                 self.report_key = None;
-                self.recompute_if_loaded(ib_bars);
+                self.recompute_if_loaded();
             }
             Err(err) => {
                 self.error = Some(err);
                 self.bars = None;
                 self.loaded_key = None;
                 self.report = None;
+                self.retest_report = None;
                 self.report_key = None;
             }
         }
     }
 }
 
-/// Shared click callback type for IB Report #1 controls.
+/// Shared click callback type for IB Report controls.
 pub type ClickCb = Box<dyn Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App)>;
 
 /// Callback bundle passed from `BajangApp` into [`render_ib_report_panel`].
 pub struct IbReportHandlers {
+    pub on_pick_tab: Box<dyn Fn(IbReportTab) -> ClickCb>,
+    pub on_pick_scenario: Box<dyn Fn(RetestScenario) -> ClickCb>,
     pub on_toggle_ticker: ClickCb,
     pub on_pick_asset: Box<dyn Fn(usize) -> ClickCb>,
+    pub on_toggle_duration: ClickCb,
+    pub on_pick_duration: Box<dyn Fn(usize) -> ClickCb>,
     pub on_pick_session: Box<dyn Fn(IbSession) -> ClickCb>,
     pub on_pick_window: Box<dyn Fn(StatsWindow) -> ClickCb>,
     pub on_pick_rule: Box<dyn Fn(BreakRule) -> ClickCb>,
@@ -335,14 +549,48 @@ pub struct IbReportHandlers {
     pub on_run_report: ClickCb,
 }
 
-/// Renders the complete IB Report #1 card (`Latest Session` strip + controls +
-/// 2-column `Charts` and `Insights` panels).
+/// Renders the IB Report card with a shared header/tab switcher, shared single
+/// toolbar, and either Report #1 (`Formation Order`) or Report #2 (`Retest & Extensions`).
 pub fn render_ib_report_panel(
     state: &IbReportState,
-    ib_bars: usize,
     handlers: IbReportHandlers,
 ) -> gpui::Stateful<Div> {
-    let clamped_bars = ib_bars.clamp(1, 25);
+    let clamped_bars = state.ib_bars.clamp(1, 25);
+    let (title, subtitle) = match state.active_tab {
+        IbReportTab::FormationOrder => (
+            "Initial Balance Report #1 · Formation Order → Outcome",
+            "When the IB low forms first (Bullish IB) vs high first (Bearish IB), how often does the session break up, down, both, or hold inside?",
+        ),
+        IbReportTab::RetestAndExtensions => (
+            "Initial Balance Report #2 · Post-Break Retest & Extensions",
+            "Strictly after the first break bar, how often does price pull back to IB quadrants (100% / 75% / 50% / 25%) or reach extensions (+0.5R to +2.0R)?",
+        ),
+    };
+
+    let tab_pills = IbReportTab::ALL.iter().copied().fold(
+        div().flex().flex_row().items_center().gap_1(),
+        |row, tab| {
+            let selected = state.active_tab == tab;
+            row.child(
+                div()
+                    .id(format!("ib-report-tab-{}", tab.label()))
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(if selected { ACCENT } else { ROW_ALT })
+                    .border_1()
+                    .border_color(if selected { ACCENT } else { BORDER })
+                    .text_color(if selected { ACCENT_DARK } else { MUTED })
+                    .child(tab.label())
+                    .on_click((handlers.on_pick_tab)(tab)),
+            )
+        },
+    );
+
     let header = div()
         .flex()
         .flex_row()
@@ -360,30 +608,50 @@ pub fn render_ib_report_panel(
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
                         .text_color(TEXT)
-                        .child("Initial Balance Report #1 · Formation Order → Outcome"),
+                        .child(title),
                 )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(MUTED)
-                        .child("When the IB low forms first (Bullish IB) vs high first (Bearish IB), how often does the session break up, down, both, or hold inside?"),
-                ),
+                .child(div().text_xs().text_color(MUTED).child(subtitle)),
         )
         .child(
             div()
-                .px_2()
-                .py_0p5()
-                .rounded_md()
-                .bg(ROW_ALT)
-                .border_1()
-                .border_color(BORDER)
-                .text_xs()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(MUTED)
-                .child(format!("IB {}m · {}", clamped_bars * 5, state.break_rule.label())),
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(tab_pills)
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(ROW_ALT)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(MUTED)
+                        .child(format!(
+                            "{} · {}",
+                            format_ib_duration(clamped_bars),
+                            state.break_rule.label()
+                        )),
+                ),
         );
 
-    let controls = render_controls_row(state, handlers);
+    let on_pick_scenario = handlers.on_pick_scenario;
+    let controls_handlers = ControlsHandlers {
+        on_toggle_ticker: handlers.on_toggle_ticker,
+        on_pick_asset: handlers.on_pick_asset,
+        on_toggle_duration: handlers.on_toggle_duration,
+        on_pick_duration: handlers.on_pick_duration,
+        on_pick_session: handlers.on_pick_session,
+        on_pick_window: handlers.on_pick_window,
+        on_pick_rule: handlers.on_pick_rule,
+        on_toggle_weekday: handlers.on_toggle_weekday,
+        on_run_report: handlers.on_run_report,
+    };
+    let controls = render_controls_row(state, controls_handlers);
 
     let mut root = div()
         .id("ib-report-1-root")
@@ -432,56 +700,113 @@ pub fn render_ib_report_panel(
         );
     }
 
-    let Some(stats) = &state.report else {
-        return root.child(
-            div()
-                .px_3()
-                .py_6()
-                .rounded_md()
-                .bg(BG)
-                .border_1()
-                .border_color(BORDER)
-                .text_sm()
-                .text_color(MUTED)
-                .child("Click Run Report to compute Bullish IB / Bearish IB formation-order outcomes from local Fortress data."),
-        );
-    };
+    match state.active_tab {
+        IbReportTab::FormationOrder => {
+            let Some(stats) = &state.report else {
+                return root.child(
+                    div()
+                        .px_3()
+                        .py_6()
+                        .rounded_md()
+                        .bg(BG)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_sm()
+                        .text_color(MUTED)
+                        .child("Click Run Report to compute Bullish IB / Bearish IB formation-order outcomes from local Fortress data."),
+                );
+            };
 
-    if stats.overall_total == 0 {
-        return root.child(
-            div()
-                .px_3()
-                .py_6()
-                .rounded_md()
-                .bg(BG)
-                .border_1()
-                .border_color(BORDER)
-                .text_sm()
-                .text_color(MUTED)
-                .child("No completed Initial Balance sessions matched this window and session filter."),
-        );
+            if stats.overall_total == 0 {
+                return root.child(
+                    div()
+                        .px_3()
+                        .py_6()
+                        .rounded_md()
+                        .bg(BG)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_sm()
+                        .text_color(MUTED)
+                        .child("No completed Initial Balance sessions matched this window and session filter."),
+                );
+            }
+
+            if let Some(latest) = stats.latest {
+                root = root.child(render_latest_session_strip(latest));
+            }
+
+            let charts_panel =
+                render_charts_panel(clamped_bars, state.session, &state.weekdays, stats);
+            let insights_panel = render_insights_panel(stats);
+
+            root.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_3()
+                    .child(charts_panel)
+                    .child(insights_panel),
+            )
+        }
+        IbReportTab::RetestAndExtensions => {
+            let Some(report) = &state.retest_report else {
+                return root.child(
+                    div()
+                        .px_3()
+                        .py_6()
+                        .rounded_md()
+                        .bg(BG)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_sm()
+                        .text_color(MUTED)
+                        .child("Click Run Report to compute post-break retest and extension probabilities from local Fortress data."),
+                );
+            };
+
+            if report.overall_total == 0 {
+                return root.child(
+                    div()
+                        .px_3()
+                        .py_6()
+                        .rounded_md()
+                        .bg(BG)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_sm()
+                        .text_color(MUTED)
+                        .child("No post-break Bullish IB / Bearish IB sessions matched this window and session filter."),
+                );
+            }
+
+            root.child(render_retest_extension_view(
+                state.scenario,
+                clamped_bars,
+                state.session,
+                &state.weekdays,
+                report,
+                on_pick_scenario,
+            ))
+        }
     }
-
-    if let Some(latest) = stats.latest {
-        root = root.child(render_latest_session_strip(latest));
-    }
-
-    let charts_panel = render_charts_panel(clamped_bars, state.session, &state.weekdays, stats);
-    let insights_panel = render_insights_panel(stats);
-
-    root.child(
-        div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_start()
-            .gap_3()
-            .child(charts_panel)
-            .child(insights_panel),
-    )
 }
 
-fn render_controls_row(state: &IbReportState, handlers: IbReportHandlers) -> Div {
+struct ControlsHandlers {
+    on_toggle_ticker: ClickCb,
+    on_pick_asset: Box<dyn Fn(usize) -> ClickCb>,
+    on_toggle_duration: ClickCb,
+    on_pick_duration: Box<dyn Fn(usize) -> ClickCb>,
+    on_pick_session: Box<dyn Fn(IbSession) -> ClickCb>,
+    on_pick_window: Box<dyn Fn(StatsWindow) -> ClickCb>,
+    on_pick_rule: Box<dyn Fn(BreakRule) -> ClickCb>,
+    on_toggle_weekday: Box<dyn Fn(usize) -> ClickCb>,
+    on_run_report: ClickCb,
+}
+
+fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div {
     let cur_asset = &FORTRESS_ASSETS[state.asset_idx.min(FORTRESS_ASSETS.len() - 1)];
 
     let mut ticker_wrap = div().relative().child(
@@ -555,6 +880,76 @@ fn render_controls_row(state: &IbReportState, handlers: IbReportHandlers) -> Div
             );
         }
         ticker_wrap = ticker_wrap.child(deferred(menu).with_priority(1));
+    }
+
+    let mut duration_wrap = div().relative().child(
+        div()
+            .id("ib-report-duration-trigger")
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(if state.duration_menu_open {
+                ACCENT
+            } else {
+                BORDER
+            })
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(TEXT)
+            .whitespace_nowrap()
+            .child(format!("{} ▾", format_ib_duration(state.ib_bars)))
+            .on_click(handlers.on_toggle_duration),
+    );
+
+    if state.duration_menu_open {
+        let mut menu = div()
+            .id("ib-report-duration-menu")
+            .occlude()
+            .absolute()
+            .top_full()
+            .left_0()
+            .mt_1()
+            .w(px(140.0))
+            .p_1()
+            .rounded_md()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+        for &bars in REPORT_IB_DURATIONS {
+            let selected = state.ib_bars == bars;
+            menu = menu.child(
+                div()
+                    .id(format!("ib-report-duration-{bars}"))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .bg(if selected { ACCENT } else { CARD })
+                    .hover(|s| s.bg(if selected { ACCENT } else { ROW_ALT }))
+                    .text_xs()
+                    .text_color(if selected { ACCENT_DARK } else { TEXT })
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format_ib_duration(bars)),
+                    )
+                    .on_click((handlers.on_pick_duration)(bars)),
+            );
+        }
+        duration_wrap = duration_wrap.child(deferred(menu).with_priority(1));
     }
 
     let session_pills = REPORT_SESSIONS.iter().copied().fold(
@@ -688,6 +1083,7 @@ fn render_controls_row(state: &IbReportState, handlers: IbReportHandlers) -> Div
                 .items_center()
                 .gap_3()
                 .child(ticker_wrap)
+                .child(duration_wrap)
                 .child(control_group("Session", session_pills))
                 .child(control_group("Window", window_pills))
                 .child(control_group("Break Rule", rule_pills))
@@ -1169,6 +1565,239 @@ fn render_insights_group(title: &str, bucket: FormationOrderBucket, title_fg: Rg
     )
 }
 
+fn render_retest_extension_view(
+    selected_scenario: RetestScenario,
+    ib_bars: usize,
+    session: IbSession,
+    weekdays: &[bool; 5],
+    report: &IbRetestExtensionReport,
+    on_pick_scenario: Box<dyn Fn(RetestScenario) -> ClickCb>,
+) -> Div {
+    let scenario_pills = RetestScenario::ALL.iter().copied().fold(
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5(),
+        |row, scenario| {
+            let selected = scenario == selected_scenario;
+            let n = report
+                .bucket(scenario.formation_order(), scenario.break_side())
+                .total;
+            row.child(
+                div()
+                    .id(format!("ib-retest-scenario-{}", scenario.label()))
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(if selected { ACCENT } else { ROW_ALT })
+                    .border_1()
+                    .border_color(if selected { ACCENT } else { BORDER })
+                    .text_color(if selected { ACCENT_DARK } else { MUTED })
+                    .child(format!("{} (n={n})", scenario.label()))
+                    .on_click((on_pick_scenario)(scenario)),
+            )
+        },
+    );
+
+    let bucket = report.bucket(
+        selected_scenario.formation_order(),
+        selected_scenario.break_side(),
+    );
+    let retest_bars = build_retest_bars(bucket);
+    let ext_bars = build_extension_bars(bucket);
+
+    let left_panel = render_horizontal_bar_panel(
+        "ib-retest-left-panel",
+        "Post-Break Retest",
+        "Cumulative hit rate after break bar",
+        &retest_bars,
+        bucket.total,
+    );
+    let right_panel = render_horizontal_bar_panel(
+        "ib-retest-right-panel",
+        "Extension Hit Rate",
+        "Cumulative hit rate after break bar",
+        &ext_bars,
+        bucket.total,
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(BG)
+                .border_1()
+                .border_color(BORDER)
+                .child(scenario_pills)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(selected_scenario.accent_color())
+                        .child(format!("n={} sessions", bucket.total)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_start()
+                .gap_3()
+                .child(left_panel)
+                .child(right_panel),
+        )
+        .child(
+            div()
+                .id("ib-retest-settings-footer")
+                .px_3()
+                .py_2()
+                .rounded_md()
+                .bg(BG)
+                .border_1()
+                .border_color(BORDER)
+                .text_xs()
+                .text_color(MUTED)
+                .child(format_retest_settings_footer(
+                    ib_bars,
+                    session,
+                    report.break_rule,
+                    weekdays,
+                    report,
+                    selected_scenario,
+                )),
+        )
+}
+
+fn render_horizontal_bar_panel(
+    id: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    bars: &[HorizontalBarSpec],
+    total: usize,
+) -> gpui::Stateful<Div> {
+    let mut panel = div()
+        .id(id)
+        .flex_1()
+        .min_w(px(320.0))
+        .flex()
+        .flex_col()
+        .gap_2p5()
+        .p_3()
+        .rounded_md()
+        .bg(BG)
+        .border_1()
+        .border_color(BORDER)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child(title),
+                )
+                .child(div().text_xs().text_color(MUTED).child(subtitle)),
+        );
+
+    if total == 0 {
+        return panel.child(
+            div()
+                .px_3()
+                .py_4()
+                .rounded_md()
+                .bg(ROW_ALT)
+                .border_1()
+                .border_color(BORDER)
+                .text_xs()
+                .text_color(MUTED)
+                .child("No sessions in this scenario bucket."),
+        );
+    }
+
+    for spec in bars {
+        let clamped_pct = if spec.pct.is_finite() {
+            spec.pct.clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        let fill_w = px(220.0 * (clamped_pct / 100.0));
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .text_xs()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .text_color(TEXT)
+                                .child(div().w(px(8.0)).h(px(8.0)).rounded_sm().bg(spec.color))
+                                .child(spec.label),
+                        )
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(spec.color)
+                                .child(format_bar_value(spec.pct, spec.count)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(220.0))
+                        .h(px(10.0))
+                        .rounded_sm()
+                        .bg(ROW_ALT)
+                        .border_1()
+                        .border_color(BORDER)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(if spec.count > 0 {
+                                    fill_w.max(px(2.0))
+                                } else {
+                                    px(0.0)
+                                })
+                                .bg(spec.color),
+                        ),
+                ),
+        );
+    }
+
+    panel
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1237,7 +1866,7 @@ mod tests {
             &[true; 5],
             &stats,
         );
-        assert!(footer_all.contains("IB 60m (12 bars)"));
+        assert!(footer_all.contains("IB12 · 60m"));
         assert!(footer_all.contains("New York"));
         assert!(footer_all.contains("By Close"));
         assert!(footer_all.contains("Days: All (Mon–Fri)"));
@@ -1303,13 +1932,20 @@ mod tests {
             bar(day_ts(2026, 1, 6, 14, 40), 10.0, 7.5, 8.0),
         ];
 
-        let mut state = IbReportState::default();
-        state.apply_loaded_bars(0, StatsWindow::SixMonths, 2, Ok(bars));
+        let mut state = IbReportState {
+            ib_bars: 2,
+            ..Default::default()
+        };
+        state.apply_loaded_bars(0, StatsWindow::SixMonths, Ok(bars));
         assert_eq!(state.report.as_ref().map(|r| r.overall_total), Some(2));
+        assert_eq!(
+            state.retest_report.as_ref().map(|r| r.overall_total),
+            Some(2)
+        );
 
         // Monday only: excludes Tuesday.
         state.weekdays = [true, false, false, false, false];
-        state.recompute_if_loaded(2);
+        state.recompute_if_loaded();
         let mon = state.report.as_ref().expect("report should exist");
         assert_eq!(mon.overall_total, 1);
         assert_eq!(mon.low_first.single_up, 1);
@@ -1317,6 +1953,90 @@ mod tests {
         assert_eq!(mon.high_first.total, 0);
         assert_eq!(mon.high_first.single_down_pct(), 0.0);
         assert!(!mon.high_first.single_down_pct().is_nan());
+
+        let mon_retest = state
+            .retest_report
+            .as_ref()
+            .expect("retest report should exist");
+        assert_eq!(mon_retest.overall_total, 1);
+        assert_eq!(mon_retest.bullish_up.total, 1);
+        assert_eq!(mon_retest.bearish_down.total, 0);
+    }
+
+    #[test]
+    fn report_tab_scenario_duration_and_bar_formatting() {
+        let state = IbReportState::default();
+        assert_eq!(state.active_tab, IbReportTab::FormationOrder);
+        assert_eq!(state.scenario, RetestScenario::BullishUp);
+        assert_eq!(state.ib_bars, DEFAULT_IB_BARS);
+        assert_eq!(format_ib_duration(3), "IB3 · 15m");
+        assert_eq!(format_ib_duration(6), "IB6 · 30m");
+        assert_eq!(format_ib_duration(state.ib_bars), "IB12 · 60m");
+        assert_eq!(format_ib_duration(18), "IB18 · 90m");
+        assert_eq!(format_ib_duration(24), "IB24 · 120m");
+        assert_eq!(REPORT_IB_DURATIONS, &[3, 6, 12, 18, 24]);
+        assert_eq!(IbReportTab::FormationOrder.label(), "Formation Order");
+        assert_eq!(
+            IbReportTab::RetestAndExtensions.label(),
+            "Retest & Extensions"
+        );
+        assert_eq!(RetestScenario::BullishUp.label(), "Bullish IB → Up Break");
+        assert_eq!(
+            RetestScenario::BearishDown.label(),
+            "Bearish IB → Down Break"
+        );
+        assert_eq!(RetestScenario::BearishUp.label(), "Bearish IB → Up Break");
+        assert_eq!(
+            RetestScenario::BullishDown.label(),
+            "Bullish IB → Down Break"
+        );
+
+        let bucket = RetestExtensionBucket {
+            total: 10,
+            no_retest: 2,
+            retest_100: 8,
+            retest_75: 6,
+            retest_50: 4,
+            retest_25: 1,
+            ext_05: 7,
+            ext_10: 5,
+            ext_15: 3,
+            ext_20: 1,
+        };
+        let retest = build_retest_bars(bucket);
+        assert_eq!(retest[0].label, "No Retest");
+        assert_eq!(retest[0].color, UP_FG);
+        assert_eq!(format_bar_value(retest[0].pct, retest[0].count), "20.0% (2)");
+        assert_eq!(retest[1].label, "100% (Broken Edge)");
+        assert_eq!(retest[2].label, "75% Quadrant");
+        assert_eq!(retest[3].label, "50% Midpoint");
+        assert_eq!(retest[4].label, "25% Deep");
+
+        let exts = build_extension_bars(bucket);
+        assert_eq!(exts[0].label, "+0.5R");
+        assert_eq!(format_bar_value(exts[1].pct, exts[1].count), "50.0% (5)");
+        assert_eq!(exts[3].label, "+2.0R");
+
+        let report = IbRetestExtensionReport {
+            bullish_up: bucket,
+            overall_total: 10,
+            break_rule: BreakRule::ByClose,
+            first_date_key: Some(20089),
+            last_date_key: Some(20454),
+            ..Default::default()
+        };
+        let footer = format_retest_settings_footer(
+            12,
+            IbSession::NewYork,
+            BreakRule::ByClose,
+            &[true; 5],
+            &report,
+            RetestScenario::BullishUp,
+        );
+        assert!(footer.contains("IB12 · 60m"));
+        assert!(footer.contains("New York"));
+        assert!(footer.contains("By Close"));
+        assert!(footer.contains("10 scenario sessions"));
     }
 
     #[test]
