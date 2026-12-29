@@ -122,10 +122,6 @@ pub const WEEKDAYS: &[(u8, &str)] = &[
     (3, "Thu"),
     (4, "Fri"),
 ];
-/// Available IB duration presets (in bars) for Initial Balance.
-pub const IB_BARS_OPTIONS: &[u32] = &[6, 12, 18];
-/// Available stop presets (multiples of IB range R) for Initial Balance.
-pub const STOP_R_OPTIONS: &[f64] = &[0.0, 0.25, 0.5];
 
 /// 2-stage research workflow toggle for `Volatility Breakout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +269,7 @@ impl ExitMode {
 }
 
 /// Entry mode for the Initial Balance strategy.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IbMode {
     Breakout,
@@ -281,21 +278,11 @@ pub enum IbMode {
 }
 
 impl IbMode {
-    pub const ALL: &'static [Self] = &[Self::Breakout, Self::Reversal, Self::Both];
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Breakout => "breakout",
             Self::Reversal => "reversal",
             Self::Both => "both",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Breakout => "Breakout",
-            Self::Reversal => "Reversal",
-            Self::Both => "Both",
         }
     }
 }
@@ -441,6 +428,7 @@ pub fn format_k_pill(k: f64) -> String {
 }
 
 /// Format a `Stop (×R)` value for compact pill labels.
+#[cfg(test)]
 pub fn format_stop_r_pill(stop_r: f64) -> String {
     if stop_r.abs() < f64::EPSILON {
         "0".to_string()
@@ -1283,16 +1271,19 @@ impl StrategiesHomeState {
     }
 
     /// Set `IB Mode` for Initial Balance.
+    #[cfg(test)]
     pub fn set_ib_mode(&mut self, mode: IbMode) {
         self.ib_params.ib_mode = mode;
     }
 
     /// Set `IB Bars` for Initial Balance.
+    #[cfg(test)]
     pub fn set_ib_bars(&mut self, bars: u32) {
         self.ib_params.ib_bars = bars;
     }
 
     /// Set `Stop (×R)` for Initial Balance.
+    #[cfg(test)]
     pub fn set_stop_r(&mut self, stop_r: f64) {
         self.ib_params.stop_r = stop_r;
     }
