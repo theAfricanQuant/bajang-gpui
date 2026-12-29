@@ -285,6 +285,297 @@ pub struct IbDayRow {
     pub ext_15x: bool,
     pub ext_20x: bool,
 }
+/// Post-break cumulative retest and extension counts for one
+/// `(IbFormationOrder, BreakSide)` scenario.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RetestExtensionBucket {
+    pub total: usize,
+    pub no_retest: usize,
+    pub retest_100: usize,
+    pub retest_75: usize,
+    pub retest_50: usize,
+    pub retest_25: usize,
+    pub ext_05: usize,
+    pub ext_10: usize,
+    pub ext_15: usize,
+    pub ext_20: usize,
+}
+impl RetestExtensionBucket {
+    fn pct(count: usize, total: usize) -> f64 {
+        if total == 0 {
+            0.0
+        } else {
+            count as f64 * 100.0 / total as f64
+        }
+    }
+
+    pub fn no_retest_pct(self) -> f64 {
+        Self::pct(self.no_retest, self.total)
+    }
+
+    pub fn retest_100_pct(self) -> f64 {
+        Self::pct(self.retest_100, self.total)
+    }
+
+    pub fn retest_75_pct(self) -> f64 {
+        Self::pct(self.retest_75, self.total)
+    }
+
+    pub fn retest_50_pct(self) -> f64 {
+        Self::pct(self.retest_50, self.total)
+    }
+
+    pub fn retest_25_pct(self) -> f64 {
+        Self::pct(self.retest_25, self.total)
+    }
+
+    pub fn ext_05_pct(self) -> f64 {
+        Self::pct(self.ext_05, self.total)
+    }
+
+    pub fn ext_10_pct(self) -> f64 {
+        Self::pct(self.ext_10, self.total)
+    }
+
+    pub fn ext_15_pct(self) -> f64 {
+        Self::pct(self.ext_15, self.total)
+    }
+
+    pub fn ext_20_pct(self) -> f64 {
+        Self::pct(self.ext_20, self.total)
+    }
+}
+/// IB Report #2: strictly causal post-break retest and extension statistics
+/// keyed by `(IbFormationOrder, BreakSide)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IbRetestExtensionReport {
+    pub bullish_up: RetestExtensionBucket,
+    pub bearish_down: RetestExtensionBucket,
+    pub bearish_up: RetestExtensionBucket,
+    pub bullish_down: RetestExtensionBucket,
+    pub overall_total: usize,
+    pub break_rule: BreakRule,
+    pub first_date_key: Option<i64>,
+    pub last_date_key: Option<i64>,
+}
+impl Default for IbRetestExtensionReport {
+    fn default() -> Self {
+        Self {
+            bullish_up: RetestExtensionBucket::default(),
+            bearish_down: RetestExtensionBucket::default(),
+            bearish_up: RetestExtensionBucket::default(),
+            bullish_down: RetestExtensionBucket::default(),
+            overall_total: 0,
+            break_rule: BreakRule::ByClose,
+            first_date_key: None,
+            last_date_key: None,
+        }
+    }
+}
+impl IbRetestExtensionReport {
+    /// Returns the bucket for `(formation_order, first_break)`.
+    pub fn bucket(
+        &self,
+        formation_order: IbFormationOrder,
+        first_break: BreakSide,
+    ) -> RetestExtensionBucket {
+        match (formation_order, first_break) {
+            (IbFormationOrder::LowFirst, BreakSide::Up) => self.bullish_up,
+            (IbFormationOrder::HighFirst, BreakSide::Down) => self.bearish_down,
+            (IbFormationOrder::HighFirst, BreakSide::Up) => self.bearish_up,
+            (IbFormationOrder::LowFirst, BreakSide::Down) => self.bullish_down,
+            (IbFormationOrder::SameBarTie, _) => RetestExtensionBucket::default(),
+        }
+    }
+}
+/// Computes IB Report #2 (post-break retest and extension probabilities) using
+/// only bars strictly after the first break bar (`post[break_idx + 1..]`).
+pub fn compute_ib_retest_extension_report_for_weekdays(
+    bars: &[OhlcvBar],
+    session: IbSession,
+    ib_bars: usize,
+    break_rule: BreakRule,
+    weekdays: &[bool; 5],
+) -> IbRetestExtensionReport {
+    let mut rows = bars
+        .iter()
+        .copied()
+        .filter(|b| {
+            b.open.is_finite() && b.high.is_finite() && b.low.is_finite() && b.close.is_finite()
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|b| b.timestamp);
+    let n = ib_bars.clamp(1, 25);
+    let (start, end) = match session {
+        IbSession::Asian => (0, 9 * 3600),
+        IbSession::London => (8 * 3600, 16 * 3600 + 1800),
+        IbSession::NewYork => (9 * 3600 + 1800, 16 * 3600),
+    };
+    let mut out = IbRetestExtensionReport {
+        break_rule,
+        ..Default::default()
+    };
+    let mut i = 0;
+    while i < rows.len() {
+        let (d, t, _) = local_day(rows[i].timestamp, session);
+        if t < start || t >= end {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < rows.len() && local_day(rows[j].timestamp, session).0 == d {
+            j += 1;
+        }
+        let selected = &rows[i..j];
+        let ib = selected
+            .iter()
+            .filter(|b| {
+                let t = local_day(b.timestamp, session).1;
+                t >= start && t < end
+            })
+            .take(n)
+            .copied()
+            .collect::<Vec<_>>();
+        if ib.len() == n {
+            if let Some(day_weekday) = wd(d) {
+                if weekdays[weekday_index(day_weekday)] {
+                    let hi = ib.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max);
+                    let lo = ib.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+                    let range = hi - lo;
+                    let formation_order = classify_formation_order(&ib);
+                    if range.is_finite()
+                        && range > 0.0
+                        && formation_order != IbFormationOrder::SameBarTie
+                    {
+                        let ib_end_t = local_day(ib[n - 1].timestamp, session).1;
+                        let post = selected
+                            .iter()
+                            .filter(|b| {
+                                let t = local_day(b.timestamp, session).1;
+                                t > ib_end_t && t < end
+                            })
+                            .collect::<Vec<_>>();
+                        let first_break = post.iter().enumerate().find_map(|(idx, b)| {
+                            let side = match break_rule {
+                                BreakRule::ByClose => {
+                                    if b.close > hi {
+                                        Some(BreakSide::Up)
+                                    } else if b.close < lo {
+                                        Some(BreakSide::Down)
+                                    } else {
+                                        None
+                                    }
+                                }
+                                BreakRule::ByWick => {
+                                    if b.high > hi {
+                                        Some(BreakSide::Up)
+                                    } else if b.low < lo {
+                                        Some(BreakSide::Down)
+                                    } else {
+                                        None
+                                    }
+                                }
+                            };
+                            side.map(|s| (idx, s))
+                        });
+                        if let Some((break_idx, side)) = first_break {
+                            let after_break = &post[break_idx + 1..];
+                            let bucket = match (formation_order, side) {
+                                (IbFormationOrder::LowFirst, BreakSide::Up) => &mut out.bullish_up,
+                                (IbFormationOrder::HighFirst, BreakSide::Down) => {
+                                    &mut out.bearish_down
+                                }
+                                (IbFormationOrder::HighFirst, BreakSide::Up) => {
+                                    &mut out.bearish_up
+                                }
+                                (IbFormationOrder::LowFirst, BreakSide::Down) => {
+                                    &mut out.bullish_down
+                                }
+                                (IbFormationOrder::SameBarTie, _) => unreachable!(),
+                            };
+                            bucket.total += 1;
+                            out.overall_total += 1;
+                            out.first_date_key =
+                                Some(out.first_date_key.map_or(d, |cur| cur.min(d)));
+                            out.last_date_key = Some(out.last_date_key.map_or(d, |cur| cur.max(d)));
+
+                            match side {
+                                BreakSide::Up => {
+                                    let hit_100 = after_break.iter().any(|b| b.low <= hi);
+                                    let hit_75 =
+                                        after_break.iter().any(|b| b.low <= lo + 0.75 * range);
+                                    let hit_50 =
+                                        after_break.iter().any(|b| b.low <= lo + 0.50 * range);
+                                    let hit_25 =
+                                        after_break.iter().any(|b| b.low <= lo + 0.25 * range);
+                                    if hit_100 {
+                                        bucket.retest_100 += 1;
+                                    } else {
+                                        bucket.no_retest += 1;
+                                    }
+                                    bucket.retest_75 += hit_75 as usize;
+                                    bucket.retest_50 += hit_50 as usize;
+                                    bucket.retest_25 += hit_25 as usize;
+                                    bucket.ext_05 += after_break
+                                        .iter()
+                                        .any(|b| b.high >= hi + 0.5 * range)
+                                        as usize;
+                                    bucket.ext_10 += after_break
+                                        .iter()
+                                        .any(|b| b.high >= hi + 1.0 * range)
+                                        as usize;
+                                    bucket.ext_15 += after_break
+                                        .iter()
+                                        .any(|b| b.high >= hi + 1.5 * range)
+                                        as usize;
+                                    bucket.ext_20 += after_break
+                                        .iter()
+                                        .any(|b| b.high >= hi + 2.0 * range)
+                                        as usize;
+                                }
+                                BreakSide::Down => {
+                                    let hit_100 = after_break.iter().any(|b| b.high >= lo);
+                                    let hit_75 =
+                                        after_break.iter().any(|b| b.high >= hi - 0.75 * range);
+                                    let hit_50 =
+                                        after_break.iter().any(|b| b.high >= lo + 0.50 * range);
+                                    let hit_25 =
+                                        after_break.iter().any(|b| b.high >= hi - 0.25 * range);
+                                    if hit_100 {
+                                        bucket.retest_100 += 1;
+                                    } else {
+                                        bucket.no_retest += 1;
+                                    }
+                                    bucket.retest_75 += hit_75 as usize;
+                                    bucket.retest_50 += hit_50 as usize;
+                                    bucket.retest_25 += hit_25 as usize;
+                                    bucket.ext_05 += after_break
+                                        .iter()
+                                        .any(|b| b.low <= lo - 0.5 * range)
+                                        as usize;
+                                    bucket.ext_10 += after_break
+                                        .iter()
+                                        .any(|b| b.low <= lo - 1.0 * range)
+                                        as usize;
+                                    bucket.ext_15 += after_break
+                                        .iter()
+                                        .any(|b| b.low <= lo - 1.5 * range)
+                                        as usize;
+                                    bucket.ext_20 += after_break
+                                        .iter()
+                                        .any(|b| b.low <= lo - 2.0 * range)
+                                        as usize;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+    out
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IbSizeBucket {
     Small,
@@ -1329,5 +1620,161 @@ mod tests {
         assert_eq!(fri_only.low_first.single_up_pct(), 0.0);
         assert!(!fri_only.low_first.single_up_pct().is_nan());
         assert!(fri_only.latest.is_none());
+    }
+
+    #[test]
+    fn retest_extension_bullish_up_exact_counts_and_percentages() {
+        // IB = [9.0, 11.0], range = 2.0, LowFirst (Bullish IB)
+        // Quadrants: 100% = 11.0, 75% = 10.5, 50% = 10.0, 25% = 9.5
+        // Extensions: +0.5R = 12.0, +1.0R = 13.0, +1.5R = 14.0, +2.0R = 15.0
+        let mut bars = Vec::new();
+        // Mon: breaks up on bar 14:40, after break hits 100% & 75% (low=10.5) and +0.5R & +1.0R (high=13.0)
+        bars.extend([
+            b(ts(2026, 1, 5, 14, 30), 10.2, 9.0, 9.8),
+            b(ts(2026, 1, 5, 14, 35), 11.0, 9.6, 10.8),
+            b(ts(2026, 1, 5, 14, 40), 11.4, 10.6, 11.3),
+            b(ts(2026, 1, 5, 14, 45), 13.0, 10.5, 12.5),
+        ]);
+        // Tue: breaks up on bar 14:40, after break NO retest (low=11.1 > 11.0) and hits +0.5R..+2.0R (high=15.0)
+        bars.extend([
+            b(ts(2026, 1, 6, 14, 30), 10.2, 9.0, 9.8),
+            b(ts(2026, 1, 6, 14, 35), 11.0, 9.6, 10.8),
+            b(ts(2026, 1, 6, 14, 40), 11.4, 10.8, 11.3),
+            b(ts(2026, 1, 6, 14, 45), 15.0, 11.1, 14.8),
+        ]);
+        // Wed: breaks up on bar 14:40, after break hits 100/75/50/25 (low=9.5) and NO extensions (high=11.8)
+        bars.extend([
+            b(ts(2026, 1, 7, 14, 30), 10.2, 9.0, 9.8),
+            b(ts(2026, 1, 7, 14, 35), 11.0, 9.6, 10.8),
+            b(ts(2026, 1, 7, 14, 40), 11.4, 10.8, 11.3),
+            b(ts(2026, 1, 7, 14, 45), 11.8, 9.5, 10.0),
+        ]);
+        // Thu: breaks up on bar 14:40, after break hits 100/75/50 (low=10.0) and +0.5R (high=12.0)
+        bars.extend([
+            b(ts(2026, 1, 8, 14, 30), 10.2, 9.0, 9.8),
+            b(ts(2026, 1, 8, 14, 35), 11.0, 9.6, 10.8),
+            b(ts(2026, 1, 8, 14, 40), 11.4, 10.8, 11.3),
+            b(ts(2026, 1, 8, 14, 45), 12.0, 10.0, 11.5),
+        ]);
+
+        let report = compute_ib_retest_extension_report_for_weekdays(
+            &bars,
+            IbSession::NewYork,
+            2,
+            BreakRule::ByClose,
+            &[true; 5],
+        );
+        assert_eq!(report.overall_total, 4);
+        let b = report.bucket(IbFormationOrder::LowFirst, BreakSide::Up);
+        assert_eq!(b.total, 4);
+        assert_eq!((b.no_retest, b.retest_100, b.retest_75, b.retest_50, b.retest_25), (1, 3, 3, 2, 1));
+        assert_eq!((b.ext_05, b.ext_10, b.ext_15, b.ext_20), (3, 2, 1, 1));
+        assert!((b.no_retest_pct() - 25.0).abs() < 1e-9);
+        assert!((b.retest_100_pct() - 75.0).abs() < 1e-9);
+        assert!((b.retest_75_pct() - 75.0).abs() < 1e-9);
+        assert!((b.retest_50_pct() - 50.0).abs() < 1e-9);
+        assert!((b.retest_25_pct() - 25.0).abs() < 1e-9);
+        assert!((b.ext_05_pct() - 75.0).abs() < 1e-9);
+        assert!((b.ext_10_pct() - 50.0).abs() < 1e-9);
+        assert!((b.ext_15_pct() - 25.0).abs() < 1e-9);
+        assert!((b.ext_20_pct() - 25.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn retest_extension_bearish_down_symmetric_mirror() {
+        // IB = [9.0, 11.0], range = 2.0, HighFirst (Bearish IB)
+        // Down break mirror:
+        // 100% = 9.0, 75% = 9.5 (11 - 0.75*2), 50% = 10.0, 25% = 10.5 (11 - 0.25*2)
+        // Extensions: +0.5R = 8.0, +1.0R = 7.0, +1.5R = 6.0, +2.0R = 5.0
+        let mut bars = Vec::new();
+        // Mon: breaks down on bar 14:40, after break hits 100% & 75% (high=9.5) and +0.5R & +1.0R (low=7.0)
+        bars.extend([
+            b(ts(2026, 1, 5, 14, 30), 11.0, 9.8, 10.2),
+            b(ts(2026, 1, 5, 14, 35), 10.4, 9.0, 9.2),
+            b(ts(2026, 1, 5, 14, 40), 9.4, 8.6, 8.7),
+            b(ts(2026, 1, 5, 14, 45), 9.5, 7.0, 7.5),
+        ]);
+        // Tue: breaks down on bar 14:40, after break NO retest (high=8.9 < 9.0) and hits +0.5R..+2.0R (low=5.0)
+        bars.extend([
+            b(ts(2026, 1, 6, 14, 30), 11.0, 9.8, 10.2),
+            b(ts(2026, 1, 6, 14, 35), 10.4, 9.0, 9.2),
+            b(ts(2026, 1, 6, 14, 40), 9.4, 8.6, 8.7),
+            b(ts(2026, 1, 6, 14, 45), 8.9, 5.0, 5.5),
+        ]);
+
+        let report = compute_ib_retest_extension_report_for_weekdays(
+            &bars,
+            IbSession::NewYork,
+            2,
+            BreakRule::ByClose,
+            &[true; 5],
+        );
+        let b = report.bucket(IbFormationOrder::HighFirst, BreakSide::Down);
+        assert_eq!(b.total, 2);
+        assert_eq!((b.no_retest, b.retest_100, b.retest_75, b.retest_50, b.retest_25), (1, 1, 1, 0, 0));
+        assert_eq!((b.ext_05, b.ext_10, b.ext_15, b.ext_20), (2, 2, 1, 1));
+        assert!((b.no_retest_pct() - 50.0).abs() < 1e-9);
+        assert!((b.retest_100_pct() - 50.0).abs() < 1e-9);
+        assert!((b.ext_20_pct() - 50.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn retest_extension_is_strictly_causal_on_break_bar() {
+        // The break bar itself wicks down through 25% (low=9.2) AND up past +2.0R (high=16.0),
+        // then closes above IB high (11.5). No bars follow after break_idx.
+        // Because touches ON break_idx must NOT count, retest_100..25 and ext_05..20 must all be 0,
+        // and no_retest must be 1.
+        let bars = vec![
+            b(ts(2026, 1, 5, 14, 30), 10.2, 9.0, 9.8),
+            b(ts(2026, 1, 5, 14, 35), 11.0, 9.6, 10.8),
+            b(ts(2026, 1, 5, 14, 40), 16.0, 9.2, 11.5),
+        ];
+        let report = compute_ib_retest_extension_report_for_weekdays(
+            &bars,
+            IbSession::NewYork,
+            2,
+            BreakRule::ByClose,
+            &[true; 5],
+        );
+        let b = report.bucket(IbFormationOrder::LowFirst, BreakSide::Up);
+        assert_eq!(b.total, 1);
+        assert_eq!(b.no_retest, 1);
+        assert_eq!((b.retest_100, b.retest_75, b.retest_50, b.retest_25), (0, 0, 0, 0));
+        assert_eq!((b.ext_05, b.ext_10, b.ext_15, b.ext_20), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn retest_extension_empty_buckets_return_zero_without_nan() {
+        let report = compute_ib_retest_extension_report_for_weekdays(
+            &[],
+            IbSession::NewYork,
+            12,
+            BreakRule::ByClose,
+            &[true; 5],
+        );
+        assert_eq!(report.overall_total, 0);
+        for (order, side) in [
+            (IbFormationOrder::LowFirst, BreakSide::Up),
+            (IbFormationOrder::HighFirst, BreakSide::Down),
+            (IbFormationOrder::HighFirst, BreakSide::Up),
+            (IbFormationOrder::LowFirst, BreakSide::Down),
+        ] {
+            let b = report.bucket(order, side);
+            assert_eq!(b.total, 0);
+            for pct in [
+                b.no_retest_pct(),
+                b.retest_100_pct(),
+                b.retest_75_pct(),
+                b.retest_50_pct(),
+                b.retest_25_pct(),
+                b.ext_05_pct(),
+                b.ext_10_pct(),
+                b.ext_15_pct(),
+                b.ext_20_pct(),
+            ] {
+                assert_eq!(pct, 0.0);
+                assert!(!pct.is_nan());
+            }
+        }
     }
 }
