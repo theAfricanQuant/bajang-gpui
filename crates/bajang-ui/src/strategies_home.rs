@@ -25,6 +25,53 @@ use crate::theme::{
     SCREENED_FG, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
 };
 
+/// Canonical strategy ID for the isolated `XAUUSD`-only Gold Box strategy.
+pub const GOLD_BOX_ID: &str = "gold_box";
+/// Locked instrument for Gold Box.
+pub const GOLD_BOX_TICKER: &str = "XAUUSD";
+/// Crisp launch-card description for Gold Box.
+pub const GOLD_BOX_DESCRIPTION: &str =
+    "Fixed 03:05–06:05 NY+7 pre-London box on Gold (XAUUSD). OCO breakout, 1 trade/day, fixed 1% stop, 18:55 server exit. No filters.";
+/// Fixed rule pills shown inside the Gold Box workspace.
+pub const GOLD_BOX_RULE_PILLS: &[(&str, &str)] = &[
+    ("Clock:", "NY+7"),
+    ("Box:", "03:05–06:05"),
+    ("Exit:", "18:55"),
+    ("Stop:", "1%"),
+    ("", "1 Trade/Day"),
+    ("", "No Filters"),
+];
+
+/// Descriptor used to render Gold Box as a 3rd launch card alongside VB and IB.
+pub fn gold_box_descriptor() -> StrategyDescriptor {
+    StrategyDescriptor {
+        id: GOLD_BOX_ID.to_string(),
+        name: "Gold Box".to_string(),
+        description: GOLD_BOX_DESCRIPTION.to_string(),
+        category: "xauusd_only".to_string(),
+        params_schema: serde_json::json!({}),
+        overlay_kinds: vec![
+            "bands".to_string(),
+            "segments".to_string(),
+            "markers".to_string(),
+        ],
+    }
+}
+
+/// Build the launch screen strategy cards from sidecar descriptors.
+///
+/// Preserves existing VB/IB strategies unchanged and guarantees `Gold Box`
+/// appears exactly once with its locked `XAUUSD Only` metadata.
+pub fn launch_screen_strategies(sidecar_list: &[StrategyDescriptor]) -> Vec<StrategyDescriptor> {
+    let mut cards: Vec<StrategyDescriptor> = sidecar_list
+        .iter()
+        .filter(|d| classify_strategy_study(&d.id) != StudyMatch::GoldBox)
+        .cloned()
+        .collect();
+    cards.push(gold_box_descriptor());
+    cards
+}
+
 /// Status message shown on Home when no `bajang-quant` binary is available.
 pub const OFFLINE_TITLE: &str = "Quant engine not connected";
 
@@ -1160,10 +1207,13 @@ impl StrategiesHomeState {
 
     /// Returns `true` when a report run can be started.
     pub fn can_run_report(&self) -> bool {
-        self.sidecar_available
-            && !self.selected_strategies.is_empty()
-            && !self.selected_tickers.is_empty()
-            && !matches!(self.run_state, RunState::Running)
+        if !self.sidecar_available || matches!(self.run_state, RunState::Running) {
+            return false;
+        }
+        if show_gold_box_workspace(self) {
+            return true;
+        }
+        !self.selected_strategies.is_empty() && !self.selected_tickers.is_empty()
     }
 
     /// Returns `true` when at least one selected strategy is Volatility Breakout.
@@ -1286,6 +1336,36 @@ impl StrategiesHomeState {
     /// Build a deterministic [`EngineRequest`], optionally resolving local
     /// Fortress M5 Parquet files from `parquet_dir`.
     pub fn build_request_with_parquet_dir(&self, parquet_dir: Option<&Path>) -> Option<EngineRequest> {
+        if show_gold_box_workspace(self) {
+            let mut params = BTreeMap::new();
+            params.insert("sweep".to_string(), serde_json::json!(false));
+            params.insert("is_fraction".to_string(), serde_json::json!(0.7));
+
+            let mut parquet_paths = serde_json::Map::new();
+            if let Some(path) = resolve_fortress_parquet_path(GOLD_BOX_TICKER, parquet_dir) {
+                if path.is_file() {
+                    parquet_paths.insert(
+                        GOLD_BOX_TICKER.to_string(),
+                        Value::String(path.to_string_lossy().into_owned()),
+                    );
+                }
+            }
+            if !parquet_paths.is_empty() {
+                params.insert("parquet_paths".to_string(), Value::Object(parquet_paths));
+            }
+
+            return Some(EngineRequest {
+                tickers: vec![GOLD_BOX_TICKER.to_string()],
+                strategy_ids: vec![GOLD_BOX_ID.to_string()],
+                date_range: None,
+                session: "utc_daily".to_string(),
+                params,
+                ambiguity_policy: "ohlc".to_string(),
+                costs: CostParams::default(),
+                initial_cash: 100_000.0,
+            });
+        }
+
         if self.selected_strategies.is_empty() || self.selected_tickers.is_empty() {
             return None;
         }
@@ -1295,7 +1375,7 @@ impl StrategiesHomeState {
             let strategy_params = match classify_strategy_study(id) {
                 StudyMatch::Breakout => Some(self.breakout_params.to_json()),
                 StudyMatch::InitialBalance => Some(self.ib_params.to_json()),
-                StudyMatch::None => None,
+                StudyMatch::GoldBox | StudyMatch::None => None,
             };
             if let Some(Value::Object(obj)) = strategy_params {
                 for (k, v) in obj {
@@ -1341,7 +1421,11 @@ impl StrategiesHomeState {
             return None;
         }
         let req = self.build_request()?;
-        self.last_run_cost_mode = self.cost_mode;
+        self.last_run_cost_mode = if show_gold_box_workspace(self) {
+            CostMode::Gross0Pt
+        } else {
+            self.cost_mode
+        };
         self.run_state = RunState::Running;
         Some(req)
     }
@@ -1381,6 +1465,13 @@ pub fn show_ib_workspace(state: &StrategiesHomeState) -> bool {
         .is_some_and(|id| classify_strategy_study(id) == StudyMatch::InitialBalance)
 }
 
+/// Returns `true` when the dedicated `Gold Box` (`XAUUSD`-only) workspace is active.
+pub fn show_gold_box_workspace(state: &StrategiesHomeState) -> bool {
+    state
+        .active_strategy()
+        .is_some_and(|id| classify_strategy_study(id) == StudyMatch::GoldBox)
+}
+
 /// Returns `true` when the `Fortress M5 Terminal` 11-market IB scanner should render.
 /// Only visible inside the focused `Initial Balance` workspace.
 pub fn show_fortress_terminal(state: &StrategiesHomeState) -> bool {
@@ -1389,13 +1480,13 @@ pub fn show_fortress_terminal(state: &StrategiesHomeState) -> bool {
 
 /// Primary action button label for the focused strategy workspace.
 ///
-/// Uses `"Run Backtest"` on `Volatility Breakout` and `"Run Report"` on
+/// Uses `"Run Backtest"` on `Volatility Breakout` / `Gold Box` and `"Run Report"` on
 /// `Initial Balance` (or any other strategy).
 pub fn run_button_label(state: &StrategiesHomeState, is_running: bool) -> &'static str {
     if is_running {
         return "Running…";
     }
-    if show_vb_workspace(state) {
+    if show_vb_workspace(state) || show_gold_box_workspace(state) {
         "Run Backtest"
     } else {
         "Run Report"
@@ -1407,6 +1498,9 @@ pub fn active_strategy_title(state: &StrategiesHomeState) -> String {
     let Some(active_id) = state.active_strategy() else {
         return "Strategies".to_string();
     };
+    if classify_strategy_study(active_id) == StudyMatch::GoldBox {
+        return "Gold Box".to_string();
+    }
     if let SidecarLoadState::Ready(list) = &state.strategies {
         if let Some(desc) = list.iter().find(|d| d.id == active_id) {
             return normalize_ib_terminology(&desc.name);
@@ -1415,6 +1509,7 @@ pub fn active_strategy_title(state: &StrategiesHomeState) -> String {
     match classify_strategy_study(active_id) {
         StudyMatch::Breakout => "Volatility Breakout".to_string(),
         StudyMatch::InitialBalance => "Initial Balance".to_string(),
+        StudyMatch::GoldBox => "Gold Box".to_string(),
         StudyMatch::None => format_strategy_category_label(active_id),
     }
 }
@@ -2615,12 +2710,16 @@ pub fn extract_report_metrics(summary: &Value) -> ReportMetrics {
 pub enum StudyMatch {
     InitialBalance,
     Breakout,
+    GoldBox,
     None,
 }
 
 /// Classify a sidecar `strategy_id` into the existing Chart study mode.
 pub fn classify_strategy_study(strategy_id: &str) -> StudyMatch {
     let id = strategy_id.trim().to_ascii_lowercase();
+    if id == GOLD_BOX_ID || id.starts_with("gold_box_") || id.starts_with("gold-box") {
+        return StudyMatch::GoldBox;
+    }
     if id == "ib"
         || id.starts_with("ib_")
         || id.starts_with("ib-")
@@ -2645,6 +2744,7 @@ pub fn strategy_display_label(strategy_id: &str) -> String {
     match classify_strategy_study(strategy_id) {
         StudyMatch::Breakout => "Volatility Breakout".to_string(),
         StudyMatch::InitialBalance => "Initial Balance".to_string(),
+        StudyMatch::GoldBox => "Gold Box".to_string(),
         StudyMatch::None => format_strategy_category_label(strategy_id),
     }
 }
@@ -2963,6 +3063,7 @@ pub fn format_param_chips(strategy_id: &str, params: Option<&Value>) -> Vec<Stri
         match classify_strategy_study(strategy_id) {
             StudyMatch::Breakout => "Volatility Breakout".to_string(),
             StudyMatch::InitialBalance => "Initial Balance".to_string(),
+            StudyMatch::GoldBox => "Gold Box".to_string(),
             StudyMatch::None => format_strategy_category_label(strategy_id),
         }
     };
@@ -3331,9 +3432,20 @@ pub fn format_param_pills(strategy_id: &str, params: Option<&Value>) -> Vec<Para
         match classify_strategy_study(strategy_id) {
             StudyMatch::Breakout => "Volatility Breakout".to_string(),
             StudyMatch::InitialBalance => "Initial Balance".to_string(),
+            StudyMatch::GoldBox => "Gold Box".to_string(),
             StudyMatch::None => format_strategy_category_label(strategy_id),
         }
     };
+
+    if classify_strategy_study(strategy_id) == StudyMatch::GoldBox {
+        return vec![
+            ParamPill::labeled("Clock:", "NY+7"),
+            ParamPill::labeled("Box:", "03:05–06:05"),
+            ParamPill::labeled("Exit:", "18:55"),
+            ParamPill::labeled("Stop:", "1%"),
+            ParamPill::plain("1/Day"),
+        ];
+    }
 
     let Some(obj) = params.and_then(Value::as_object) else {
         return vec![ParamPill::plain(fallback_label())];
@@ -3768,6 +3880,8 @@ pub fn format_strategy_category_label(category: &str) -> String {
         "opening_range" => "Opening Range".to_string(),
         "volatility_breakout" => "Volatility Breakout".to_string(),
         "mean_reversion" => "Mean Reversion".to_string(),
+        "xauusd_only" => "XAUUSD Only".to_string(),
+        "gold_box" => "Gold Box".to_string(),
         "" => "Strategy".to_string(),
         _ => trimmed
             .split(|c: char| c == '_' || c == '-' || c.is_whitespace())
@@ -6192,5 +6306,128 @@ mod tests {
             Some("CFD 1pt")
         );
         assert_eq!(derive_cost_label(None, None), None);
+    }
+
+    #[test]
+    fn gold_box_build_request_locks_xauusd_and_resolves_parquet() {
+        let dir = std::env::temp_dir().join(format!(
+            "bajang_gold_box_req_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let parquet = dir.join("xauusd_m5.parquet");
+        std::fs::write(&parquet, b"stub").expect("write stub parquet");
+
+        let mut state = StrategiesHomeState::new(true, Some("EURUSD"));
+        state.set_run_mode(RunMode::GridSweep);
+        state.set_cost_mode(CostMode::Cfd1Pt);
+        state.focus_strategy(GOLD_BOX_ID);
+
+        assert!(show_gold_box_workspace(&state));
+        assert!(!show_vb_workspace(&state));
+        assert!(!show_ib_workspace(&state));
+        assert!(state.can_run_report());
+        assert_eq!(run_button_label(&state, false), "Run Backtest");
+        assert_eq!(active_strategy_title(&state), "Gold Box");
+
+        let req = state
+            .build_request_with_parquet_dir(Some(&dir))
+            .expect("gold_box request");
+        assert_eq!(req.strategy_ids, vec!["gold_box"]);
+        assert_eq!(req.tickers, vec!["XAUUSD"]);
+        assert_eq!(req.params.get("sweep"), Some(&json!(false)));
+        assert_eq!(req.params.get("is_fraction"), Some(&json!(0.7)));
+        assert_eq!(
+            req.params
+                .get("parquet_paths")
+                .and_then(|v| v.get("XAUUSD"))
+                .and_then(Value::as_str),
+            Some(parquet.to_string_lossy().as_ref())
+        );
+        assert_eq!(req.costs, CostParams::default());
+
+        // VB/IB ticker selection remains completely isolated.
+        assert!(state.selected_tickers.contains("EURUSD"));
+        assert!(!state.selected_tickers.contains("XAUUSD"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gold_box_param_pills_render_fixed_spec_without_vb_or_ib_leak() {
+        let mixed_params = json!({
+            "base_price": "session_open",
+            "offset_mode": "atr",
+            "ib_mode": "both",
+            "ib_bars": 12,
+            "exclude_dows": [0, 4]
+        });
+        let pills = format_param_pills(GOLD_BOX_ID, Some(&mixed_params));
+        let rendered: Vec<(Option<&'static str>, &str)> =
+            pills.iter().map(|p| (p.key, p.value.as_str())).collect();
+        assert_eq!(
+            rendered,
+            vec![
+                (Some("Clock:"), "NY+7"),
+                (Some("Box:"), "03:05–06:05"),
+                (Some("Exit:"), "18:55"),
+                (Some("Stop:"), "1%"),
+                (None, "1/Day"),
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_screen_lists_three_strategies_and_isolates_gold_box() {
+        let sidecar = vec![
+            sample_descriptor("volatility_breakout", "Volatility Breakout", "Breakout model"),
+            sample_descriptor("initial_balance", "Initial Balance", "IB model"),
+        ];
+        let cards = launch_screen_strategies(&sidecar);
+        assert_eq!(cards.len(), 3);
+        assert_eq!(cards[0].id, "volatility_breakout");
+        assert_eq!(cards[1].id, "initial_balance");
+        assert_eq!(cards[2].id, "gold_box");
+        assert_eq!(cards[2].name, "Gold Box");
+        assert_eq!(
+            format_strategy_category_label(&cards[2].category),
+            "XAUUSD Only"
+        );
+        assert_eq!(cards[2].description, GOLD_BOX_DESCRIPTION);
+
+        // Deduplicates if sidecar already returns gold_box.
+        let mut with_gb = sidecar.clone();
+        with_gb.push(sample_descriptor("gold_box", "Gold Box", "Old desc"));
+        let deduped = launch_screen_strategies(&with_gb);
+        assert_eq!(deduped.len(), 3);
+        assert_eq!(
+            deduped.iter().filter(|d| d.id == "gold_box").count(),
+            1
+        );
+
+        // Opening Gold Box clears stale VB/IB run state without mutating VB/IB params or tickers.
+        let mut state = StrategiesHomeState::new(true, Some("US500"));
+        state.breakout_params.atr_window = 14;
+        state.ib_params.ib_bars = 18;
+        state.focus_strategy("volatility_breakout");
+        state.run_state = RunState::Done(vec![sample_result(
+            "US500",
+            "volatility_breakout",
+            "Strong",
+            false,
+        )]);
+
+        state.focus_strategy("gold_box");
+        assert_eq!(state.active_strategy(), Some("gold_box"));
+        assert!(matches!(state.run_state, RunState::Idle));
+        assert_eq!(state.breakout_params.atr_window, 14);
+        assert_eq!(state.ib_params.ib_bars, 18);
+        assert!(state.selected_tickers.contains("US500"));
+
+        let gb_handoff =
+            build_chart_handoff(&sample_result("XAUUSD", "gold_box", "Screened", true), &["XAUUSD"]);
+        assert_eq!(gb_handoff.study_match, StudyMatch::GoldBox);
+        assert!(!gb_handoff.volatility_breakout);
+        assert!(!gb_handoff.enable_ib_overlays);
     }
 }

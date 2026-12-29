@@ -49,13 +49,14 @@ use strategies_home::{
     extract_report_metrics, extract_robustness_stats, filter_and_sort_reports,
     filter_comparison_badge, filter_comparison_verdict, filter_lab_cta_label, filter_stage_badge,
     format_adx_slice_label, format_compact_count_label, format_k_pill, format_param_pills,
-    format_stop_r_pill, format_strategy_category_label, metric_direction_arrow,
-    normalize_ib_terminology, offline_card, param_chips_row, run_button_label, should_show_runner,
-    show_fortress_terminal, show_ib_workspace, show_vb_workspace, verdict_badge,
-    verdict_badge_muted, AdxSmaFilterMode, BasePrice, CostMode, DecomposeRunState, EquityView,
-    ExitMode, FilterRunState, FilterStage, IbMode, MetricDirection, MetricPolarity, OffsetMode,
-    ParamPillTone, QuantChartSnapshot, ReportSort, RunMode, RunState, SidecarLoadState,
-    StrategiesHomeState, StudyMatch, TradeDirection, ADX_SMA_PERIODS, ATR_WINDOWS,
+    format_stop_r_pill, format_strategy_category_label, launch_screen_strategies,
+    metric_direction_arrow, normalize_ib_terminology, offline_card, param_chips_row,
+    run_button_label, should_show_runner, show_fortress_terminal, show_gold_box_workspace,
+    show_ib_workspace, show_vb_workspace, verdict_badge, verdict_badge_muted, AdxSmaFilterMode,
+    BasePrice, CostMode, DecomposeRunState, EquityView, ExitMode, FilterRunState, FilterStage,
+    IbMode, MetricDirection, MetricPolarity, OffsetMode, ParamPillTone, QuantChartSnapshot,
+    ReportSort, RunMode, RunState, SidecarLoadState, StrategiesHomeState, StudyMatch,
+    TradeDirection, ADX_SMA_PERIODS, ATR_WINDOWS, GOLD_BOX_RULE_PILLS, GOLD_BOX_TICKER,
     IB_BARS_OPTIONS, MAX_BARS_OPTIONS, OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
 };
 use theme::*;
@@ -66,6 +67,7 @@ pub enum BacktestReturnTarget {
     VolatilityBreakoutSweep,
     FilterLab,
     InitialBalance,
+    GoldBox,
 }
 
 /// Isolated state for the read-only Backtest / Report Chart Viewer.
@@ -160,7 +162,8 @@ fn close_backtest_viewer_state(
         match target {
             BacktestReturnTarget::FilterLab => {}
             BacktestReturnTarget::VolatilityBreakoutSweep
-            | BacktestReturnTarget::InitialBalance => {
+            | BacktestReturnTarget::InitialBalance
+            | BacktestReturnTarget::GoldBox => {
                 strategies_home.picked_lab = None;
             }
         }
@@ -2328,6 +2331,8 @@ impl BajangApp {
             .items_center()
             .gap_1();
 
+        let is_gold_box_snapshot =
+            classify_strategy_study(&snapshot.strategy_id) == StudyMatch::GoldBox;
         for p in format_param_pills(&snapshot.strategy_id, snapshot.params.as_ref()) {
             // Active days are shown explicitly below as `Days: ...`.
             if p.tone == ParamPillTone::Warning && p.value.starts_with("Excl:") {
@@ -2336,20 +2341,22 @@ impl BajangApp {
             param_row = param_row.child(pill(p.key, p.value, ROW_ALT, TEXT));
         }
 
-        let (stage_fg, stage_bg) = if snapshot.filter_stage == "Filtered" {
-            (WARN_FG, WARN_BG)
-        } else {
-            (NEUTRAL_FG, NEUTRAL_BG)
-        };
-        param_row = param_row.child(pill(None, snapshot.filter_stage.clone(), stage_bg, stage_fg));
-        param_row = param_row.child(pill(
-            Some("Days:"),
-            snapshot.active_days_label.clone(),
-            ROW_ALT,
-            TEXT,
-        ));
-        if let Some(adx) = snapshot.adx_filter_label.as_ref() {
-            param_row = param_row.child(pill(Some("ADX:"), adx.clone(), ROW_ALT, TEXT));
+        if !is_gold_box_snapshot {
+            let (stage_fg, stage_bg) = if snapshot.filter_stage == "Filtered" {
+                (WARN_FG, WARN_BG)
+            } else {
+                (NEUTRAL_FG, NEUTRAL_BG)
+            };
+            param_row = param_row.child(pill(None, snapshot.filter_stage.clone(), stage_bg, stage_fg));
+            param_row = param_row.child(pill(
+                Some("Days:"),
+                snapshot.active_days_label.clone(),
+                ROW_ALT,
+                TEXT,
+            ));
+            if let Some(adx) = snapshot.adx_filter_label.as_ref() {
+                param_row = param_row.child(pill(Some("ADX:"), adx.clone(), ROW_ALT, TEXT));
+            }
         }
         if let Some(cost) = snapshot.cost_label.as_ref() {
             param_row = param_row.child(pill(Some("Cost:"), cost.clone(), ROW_ALT, TEXT));
@@ -2498,6 +2505,7 @@ impl BajangApp {
         let show_runner = should_show_runner(&self.strategies_home);
         let show_vb = show_vb_workspace(&self.strategies_home);
         let show_ib = show_ib_workspace(&self.strategies_home);
+        let show_gold_box = show_gold_box_workspace(&self.strategies_home);
 
         if !show_runner {
             let heading = div()
@@ -2583,12 +2591,19 @@ impl BajangApp {
                     .text_sm()
                     .text_color(MUTED)
                     .child("No strategies returned by sidecar."),
-                SidecarLoadState::Ready(list) => list.iter().cloned().fold(
+                SidecarLoadState::Ready(list) => launch_screen_strategies(list).into_iter().fold(
                     div().flex().flex_row().flex_wrap().gap_3(),
                     |row, desc| {
                         let id_for_click = desc.id.clone();
+                        let is_gold_box =
+                            classify_strategy_study(&desc.id) == StudyMatch::GoldBox;
                         let name = normalize_ib_terminology(&desc.name);
                         let description = normalize_ib_terminology(&desc.description);
+                        let (badge_bg, badge_fg) = if is_gold_box {
+                            (WARN_BG, WARN_FG)
+                        } else {
+                            (NEUTRAL_BG, NEUTRAL_FG)
+                        };
                         let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
                             this.strategies_home.focus_strategy(&id_for_click);
                             cx.notify();
@@ -2646,10 +2661,10 @@ impl BajangApp {
                                             .px_2()
                                             .py_0p5()
                                             .rounded_sm()
-                                            .bg(NEUTRAL_BG)
+                                            .bg(badge_bg)
                                             .text_xs()
                                             .font_weight(FontWeight::MEDIUM)
-                                            .text_color(NEUTRAL_FG)
+                                            .text_color(badge_fg)
                                             .child(format_strategy_category_label(&desc.category)),
                                     ),
                                 )
@@ -3940,6 +3955,10 @@ impl BajangApp {
                         .child(baseline_card)
                         .child(filtered_card),
                 );
+        }
+
+        if show_gold_box {
+            return self.render_gold_box_workspace(cx);
         }
 
         let back_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
@@ -5318,6 +5337,434 @@ impl BajangApp {
         }
 
         section.child(reports_block)
+    }
+
+    fn render_gold_box_workspace(&mut self, cx: &mut Context<Self>) -> Div {
+        let back_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+            this.strategies_home.back_to_strategies();
+            cx.notify();
+        });
+        let heading = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .id("gold-box-back")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT)
+                    .hover(|s| s.border_color(ACCENT))
+                    .child("← Back to Strategies")
+                    .on_click(back_listener),
+            )
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(TEXT)
+                    .child("Gold Box"),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .py_0p5()
+                    .rounded_sm()
+                    .bg(WARN_BG)
+                    .border_1()
+                    .border_color(WARN_FG)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(WARN_FG)
+                    .whitespace_nowrap()
+                    .child("XAUUSD Only"),
+            );
+
+        let locked_ticker_badge = div()
+            .id("gold-box-locked-ticker")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .bg(WARN_BG)
+            .border_1()
+            .border_color(WARN_FG)
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .text_color(WARN_FG)
+            .whitespace_nowrap()
+            .child(GOLD_BOX_TICKER);
+
+        let rule_pills = GOLD_BOX_RULE_PILLS.iter().copied().fold(
+            div().flex().flex_row().flex_wrap().items_center().gap_1p5(),
+            |row, (key, val)| {
+                let mut pill = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .text_xs()
+                    .whitespace_nowrap();
+                if !key.is_empty() {
+                    pill = pill.child(
+                        div()
+                            .text_color(MUTED)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(key),
+                    );
+                }
+                row.child(
+                    pill.child(
+                        div()
+                            .text_color(TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(val),
+                    ),
+                )
+            },
+        );
+
+        let cost_badge = div()
+            .id("gold-box-cost-badge")
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(BORDER)
+            .text_xs()
+            .whitespace_nowrap()
+            .child(div().text_color(MUTED).child("Cost:"))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT)
+                    .child("Gross 0pt"),
+            );
+
+        let can_run = self.strategies_home.can_run_report();
+        let is_running = matches!(self.strategies_home.run_state, RunState::Running);
+        let run_label = run_button_label(&self.strategies_home, is_running);
+        let run_button = div()
+            .id("gold-box-run-backtest")
+            .px_3()
+            .py_1p5()
+            .rounded_md()
+            .whitespace_nowrap()
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .bg(if can_run { ACCENT } else { NEUTRAL_BG })
+            .text_color(if can_run { ACCENT_DARK } else { MUTED })
+            .when(can_run, |el| {
+                let listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.strategies_home.close_dropdowns();
+                    this.run_strategies_report(cx);
+                });
+                el.cursor_pointer().on_click(listener)
+            })
+            .child(run_label);
+
+        let controls_bar = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .p_3()
+            .rounded_lg()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(locked_ticker_badge)
+                    .child(rule_pills),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(cost_badge)
+                    .child(run_button),
+            );
+
+        let cur_equity_view = self.strategies_home.equity_view;
+        let result_block = match &self.strategies_home.run_state {
+            RunState::Idle => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_4()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child("Ready to run Gold Box on XAUUSD"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(MUTED)
+                        .child("Fixed 03:05–06:05 NY+7 pre-London box with OCO breakout, 1 trade/day, fixed 1% stop, and 18:55 server exit. Click Run Backtest to evaluate."),
+                ),
+            RunState::Running => div()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .text_xs()
+                .text_color(MUTED)
+                .child("Running Gold Box backtest on XAUUSD via quant sidecar…"),
+            RunState::Error(err) => status_banner(
+                DOWN_BG,
+                DOWN_FG,
+                format!("Gold Box backtest failed: {err}"),
+            ),
+            RunState::Done(results) if results.is_empty() => div()
+                .p_3()
+                .rounded_lg()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .text_xs()
+                .text_color(MUTED)
+                .child("Gold Box run completed with no results."),
+            RunState::Done(results) => {
+                let assumptions_strip = backtest_assumptions_strip(results);
+                let result = &results[0];
+                let metrics = extract_report_metrics(&result.summary);
+                let robustness = extract_robustness_stats(&result.robustness);
+                let pnl_color = match metrics.pnl_value {
+                    Some(v) if v >= 0.0 => UP_FG,
+                    Some(_) => DOWN_FG,
+                    None => TEXT,
+                };
+                let equity_toggle = EquityView::ALL.iter().copied().fold(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .p_0p5()
+                        .rounded_md()
+                        .bg(ROW_ALT)
+                        .border_1()
+                        .border_color(BORDER),
+                    |seg, view| {
+                        let selected = cur_equity_view == view;
+                        let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                            this.strategies_home.set_equity_view(view);
+                            cx.notify();
+                        });
+                        seg.child(
+                            div()
+                                .id(format!("gold-box-equity-{}", view.label()))
+                                .px_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
+                                .when(!selected, |el| {
+                                    el.text_color(MUTED).hover(|s| s.text_color(TEXT))
+                                })
+                                .child(view.label())
+                                .on_click(listener),
+                        )
+                    },
+                );
+                let view_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                    let symbols: Vec<&str> = FORTRESS_ASSETS.iter().map(|a| a.symbol).collect();
+                    let handoff = match &this.strategies_home.run_state {
+                        RunState::Done(results) => results.first().map(|res| {
+                            build_chart_handoff_with_cost(
+                                res,
+                                &symbols,
+                                Some(CostMode::Gross0Pt),
+                            )
+                        }),
+                        _ => None,
+                    };
+                    if let Some(handoff) = handoff {
+                        this.open_backtest_viewer(handoff, BacktestReturnTarget::GoldBox, cx);
+                    }
+                });
+                let metric_cell = |label: &'static str, value: String, color: Rgba| {
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .min_w(px(76.))
+                        .child(div().text_xs().text_color(MUTED).child(label))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color)
+                                .child(value),
+                        )
+                };
+
+                let card = div()
+                    .id("gold-box-result-card")
+                    .w_full()
+                    .max_w(px(640.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(CARD)
+                    .border_1()
+                    .border_color(BORDER)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(TEXT)
+                                            .child("XAUUSD · Gold Box"),
+                                    )
+                                    .child(verdict_badge(&result.verdict)),
+                            )
+                            .child(equity_toggle),
+                    )
+                    .child(param_chips_row(&result.strategy_id, result.params.as_ref()))
+                    .child(equity_sparkline_with_meta(
+                        &result.equity,
+                        metrics.pnl_value,
+                        cur_equity_view,
+                        result.is_split_index,
+                        result.run_meta.as_ref(),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(metric_cell("Net PnL", metrics.pnl, pnl_color))
+                            .child(metric_cell("Win Rate", metrics.win_rate, TEXT))
+                            .child(metric_cell("NP/DD", metrics.np_dd, TEXT))
+                            .child(metric_cell("Max DD", metrics.max_dd, DOWN_FG))
+                            .child(metric_cell("Trades", metrics.trades, TEXT)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(metric_cell(
+                                "K-Ratio",
+                                robustness.k_ratio.unwrap_or_else(|| "—".to_string()),
+                                TEXT,
+                            ))
+                            .child(metric_cell(
+                                "SQN",
+                                robustness.sqn.unwrap_or_else(|| "—".to_string()),
+                                TEXT,
+                            ))
+                            .child(metric_cell(
+                                "DSR",
+                                robustness.dsr.unwrap_or_else(|| "—".to_string()),
+                                TEXT,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .id("gold-box-view-on-chart")
+                                    .px_3()
+                                    .py_1p5()
+                                    .rounded_md()
+                                    .cursor_pointer()
+                                    .bg(ROW_ALT)
+                                    .border_1()
+                                    .border_color(BORDER)
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ACCENT)
+                                    .hover(|s| s.border_color(ACCENT))
+                                    .whitespace_nowrap()
+                                    .child("View on Chart")
+                                    .on_click(view_listener),
+                            ),
+                    );
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(assumptions_strip)
+                    .child(card)
+            }
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(heading)
+            .child(controls_bar)
+            .child(result_block)
     }
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> Div {
