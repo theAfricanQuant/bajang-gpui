@@ -2,6 +2,7 @@
 mod chart;
 mod drawings;
 mod extra_studies;
+mod ib_report;
 mod indicator_ui;
 mod nav_rail;
 mod overlays;
@@ -492,6 +493,7 @@ struct BajangApp {
     drawing_drag: Option<(usize, drawings::DragHandle, drawings::DrawingPoint)>,
     focus_handle: FocusHandle,
     stats_state: stats_view::StatsState,
+    ib_report: ib_report::IbReportState,
     scanner_loading: Vec<(usize, StatsWindow)>,
     quant_sidecar: QuantSidecar,
     strategies_home: StrategiesHomeState,
@@ -638,6 +640,7 @@ impl BajangApp {
             drawing_drag: None,
             focus_handle: cx.focus_handle(),
             stats_state,
+            ib_report: ib_report::IbReportState::default(),
             scanner_loading: Vec::new(),
             quant_sidecar,
             strategies_home,
@@ -732,6 +735,124 @@ impl BajangApp {
             });
         })
         .detach();
+    }
+
+    fn run_ib_report(&mut self, cx: &mut Context<Self>) {
+        let asset_idx = self.ib_report.asset_idx.min(FORTRESS_ASSETS.len() - 1);
+        let window = self.ib_report.window;
+        let ib_bars = self.strategies_home.ib_params.ib_bars as usize;
+        if self.ib_report.loaded_key == Some((asset_idx, window)) && self.ib_report.bars.is_some() {
+            self.ib_report.recompute_if_loaded(ib_bars);
+            cx.notify();
+            return;
+        }
+        self.ib_report.fetch_gen = self.ib_report.fetch_gen.wrapping_add(1);
+        let gen = self.ib_report.fetch_gen;
+        self.ib_report.loading = true;
+        self.ib_report.error = None;
+        let symbol = FORTRESS_ASSETS[asset_idx].symbol;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    load_fortress_bars(symbol, window, None)
+                        .map(|bars| {
+                            bars.into_iter()
+                                .map(|b| bajang_core::indicators::OhlcvBar {
+                                    timestamp: b.timestamp,
+                                    open: b.open,
+                                    high: b.high,
+                                    low: b.low,
+                                    close: b.close,
+                                    volume: b.volume,
+                                })
+                                .collect()
+                        })
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.ib_report.fetch_gen != gen {
+                    return;
+                }
+                let ib_bars = app.strategies_home.ib_params.ib_bars as usize;
+                app.ib_report
+                    .apply_loaded_bars(asset_idx, window, ib_bars, result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_ib_report_section(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let ib_bars = self.strategies_home.ib_params.ib_bars as usize;
+        self.ib_report.recompute_if_loaded(ib_bars);
+        let entity = cx.entity();
+        let handlers = ib_report::IbReportHandlers {
+            on_toggle_ticker: Box::new(cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                this.ib_report.ticker_menu_open = !this.ib_report.ticker_menu_open;
+                cx.notify();
+            })),
+            on_pick_asset: {
+                let entity = entity.clone();
+                Box::new(move |idx: usize| {
+                    let entity = entity.clone();
+                    Box::new(move |_: &ClickEvent, _, cx: &mut App| {
+                        entity.update(cx, |this, cx| {
+                            this.ib_report.asset_idx = idx;
+                            this.ib_report.ticker_menu_open = false;
+                            this.run_ib_report(cx);
+                        });
+                    })
+                })
+            },
+            on_pick_session: {
+                let entity = entity.clone();
+                Box::new(move |session: IbSession| {
+                    let entity = entity.clone();
+                    Box::new(move |_: &ClickEvent, _, cx: &mut App| {
+                        entity.update(cx, |this, cx| {
+                            this.ib_report.session = session;
+                            let ib_bars = this.strategies_home.ib_params.ib_bars as usize;
+                            this.ib_report.recompute_if_loaded(ib_bars);
+                            cx.notify();
+                        });
+                    })
+                })
+            },
+            on_pick_window: {
+                let entity = entity.clone();
+                Box::new(move |window: StatsWindow| {
+                    let entity = entity.clone();
+                    Box::new(move |_: &ClickEvent, _, cx: &mut App| {
+                        entity.update(cx, |this, cx| {
+                            this.ib_report.window = window;
+                            this.run_ib_report(cx);
+                        });
+                    })
+                })
+            },
+            on_pick_rule: {
+                let entity = entity.clone();
+                Box::new(move |rule: bajang_core::ib_stats::BreakRule| {
+                    let entity = entity.clone();
+                    Box::new(move |_: &ClickEvent, _, cx: &mut App| {
+                        entity.update(cx, |this, cx| {
+                            this.ib_report.break_rule = rule;
+                            let ib_bars = this.strategies_home.ib_params.ib_bars as usize;
+                            this.ib_report.recompute_if_loaded(ib_bars);
+                            cx.notify();
+                        });
+                    })
+                })
+            },
+            on_run_report: Box::new(cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                this.ib_report.ticker_menu_open = false;
+                this.run_ib_report(cx);
+            })),
+        };
+        ib_report::render_ib_report_panel(&self.ib_report, ib_bars, handlers)
     }
 
     fn ensure_strategies_loaded(&mut self, cx: &mut Context<Self>) {
@@ -5334,6 +5455,10 @@ impl BajangApp {
             }
 
             section = section.child(customize_panel);
+        }
+
+        if show_ib {
+            section = section.child(self.render_ib_report_section(cx));
         }
 
         section.child(reports_block)
