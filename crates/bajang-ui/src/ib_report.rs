@@ -11,7 +11,7 @@ use bajang_core::ib_stats::{
 };
 use bajang_core::indicators::OhlcvBar;
 use bajang_data::fortress::{StatsWindow, FORTRESS_ASSETS};
-use gpui::{div, prelude::*, px, ClickEvent, Div, FontWeight, Rgba};
+use gpui::{deferred, div, prelude::*, px, ClickEvent, Div, FontWeight, MouseButton, Rgba};
 
 use crate::theme::{
     ACCENT, ACCENT_DARK, BG, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, NEUTRAL_FG,
@@ -464,18 +464,24 @@ fn render_controls_row(state: &IbReportState, handlers: IbReportHandlers) -> Div
     if state.ticker_menu_open {
         let mut menu = div()
             .id("ib-report-ticker-menu")
+            .occlude()
             .absolute()
-            .top(px(30.0))
+            .top_full()
             .left_0()
-            .w(px(176.0))
+            .mt_1()
+            .w(px(188.0))
+            .max_h(px(360.0))
+            .overflow_y_scroll()
             .p_1()
             .rounded_md()
             .bg(CARD)
             .border_1()
             .border_color(BORDER)
+            .shadow_lg()
             .flex()
             .flex_col()
-            .gap_0p5();
+            .gap_0p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
         for (idx, asset) in FORTRESS_ASSETS.iter().enumerate() {
             let selected = idx == state.asset_idx;
@@ -507,7 +513,7 @@ fn render_controls_row(state: &IbReportState, handlers: IbReportHandlers) -> Div
                     .on_click((handlers.on_pick_asset)(idx)),
             );
         }
-        ticker_wrap = ticker_wrap.child(menu);
+        ticker_wrap = ticker_wrap.child(deferred(menu).with_priority(1));
     }
 
     let session_pills = REPORT_SESSIONS.iter().copied().fold(
