@@ -466,12 +466,12 @@ mod tests {
         );
         let nr7 = evaluate_breakout_filters(&d, BreakoutFilter::Nr7);
         assert!(nr7[..7].iter().all(|v| !v));
-        assert_eq!(nr7[7], false);
+        assert!(!nr7[7]);
         let nr7_strict = evaluate_breakout_filters(
             &sample_days(&[8., 7., 6., 5., 4., 3., 2., 1., 0.5]),
             BreakoutFilter::Nr7,
         );
-        assert_eq!(nr7_strict[8], true);
+        assert!(nr7_strict[8]);
         let mut tied = sample_days(&[5., 4., 3., 2., 2.]);
         tied[4].high = 100.0; // current session cannot affect its own eligibility
         assert!(evaluate_breakout_filters(&tied, BreakoutFilter::Nr4)[4]);

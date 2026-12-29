@@ -480,7 +480,7 @@ fn compute_ib_stats_inner(
                         .any(|b| b.high >= hi + k * range || b.low <= lo - k * range)
                 };
                 if let Some(day_weekday) = wd(d) {
-                    if weekday.map_or(true, |w| w == day_weekday) {
+                    if weekday.is_none_or(|w| w == day_weekday) {
                         days.push(IbDayRow {
                             date_key: d,
                             weekday: day_weekday,

@@ -91,8 +91,8 @@ pub fn parse_yahoo_chart_json(raw: &str) -> Result<Vec<Bar>, DataError> {
 
     // Last-wins dedupe via ordered map keeps timestamps ascending.
     let mut by_ts = std::collections::BTreeMap::new();
-    for i in 0..n {
-        let ts = match timestamps[i].as_i64() {
+    for (i, ts_value) in timestamps.iter().enumerate() {
+        let ts = match ts_value.as_i64() {
             Some(ts) => ts,
             None => continue, // null/missing timestamp: incomplete bar, skip
         };

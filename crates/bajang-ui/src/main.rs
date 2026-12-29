@@ -7561,6 +7561,31 @@ fn format_scanner_range(value: f64) -> String {
     }
 }
 
+
+fn main() {
+    application().run(|cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(1280.0), px(760.0)), cx);
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(720.0), px(500.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from("Bàjāng")),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                focus: true,
+                show: true,
+                app_id: Some("bajang".to_string()),
+                ..Default::default()
+            },
+            |_window, cx| cx.new(BajangApp::new),
+        )
+        .detach();
+        cx.activate(true);
+    });
+}
+
 #[cfg(test)]
 mod scanner_tests {
     use super::{
@@ -7837,28 +7862,4 @@ mod scanner_tests {
         assert!(studies_open);
         assert!(!journal_open);
     }
-}
-
-fn main() {
-    application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.0), px(760.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(720.0), px(500.0))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("Bàjāng")),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
-                focus: true,
-                show: true,
-                app_id: Some("bajang".to_string()),
-                ..Default::default()
-            },
-            |_window, cx| cx.new(|cx| BajangApp::new(cx)),
-        )
-        .detach();
-        cx.activate(true);
-    });
 }

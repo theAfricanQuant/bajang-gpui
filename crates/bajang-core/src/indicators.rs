@@ -40,8 +40,8 @@ pub fn sma(values: &[f64], period: usize) -> Vec<Option<f64>> {
     if period > values.len() {
         return out;
     }
-    for i in (period - 1)..values.len() {
-        out[i] = finite_window(values, i + 1 - period, i + 1).map(|sum| sum / period as f64);
+    for (i, slot) in out.iter_mut().enumerate().skip(period - 1) {
+        *slot = finite_window(values, i + 1 - period, i + 1).map(|sum| sum / period as f64);
     }
     out
 }
@@ -327,7 +327,7 @@ pub fn rsi(closes: &[f64], period: usize) -> Vec<Option<f64>> {
         losses[i] = (-d).max(0.0);
     }
     let seed_avg = |g: &dyn Fn(usize) -> f64| -> f64 {
-        (0..period).map(|i| g(i)).sum::<f64>() / period as f64
+        (0..period).map(g).sum::<f64>() / period as f64
     };
     let mut avg_gain = seed_avg(&|i| gains[i]);
     let mut avg_loss = seed_avg(&|i| losses[i]);
@@ -505,7 +505,7 @@ mod tests {
             bar(3600, 11.0, 13.0, 10.0, 12.0, 200.0), // tp = 35/3
         ];
         let r = vwap(&bars);
-        let expected0 = (32.0 / 3.0);
+        let expected0 = 32.0 / 3.0;
         let expected1 = ((32.0 / 3.0) * 100.0 + (35.0 / 3.0) * 200.0) / 300.0;
         assert!((r[0].unwrap() - expected0).abs() < 1e-12);
         assert!((r[1].unwrap() - expected1).abs() < 1e-12);

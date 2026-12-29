@@ -272,8 +272,8 @@ fn is_us_dst(year: i64, ts_utc: i64) -> bool {
 /// Returns true if `ts_utc` falls inside UK DST (BST, UTC+1):
 /// last Sunday in March 01:00 UTC through last Sunday in October 01:00 UTC.
 fn is_uk_dst(year: i64, ts_utc: i64) -> bool {
-    let start = last_sunday_day(year, 3) * 86_400 + 1 * 3_600;
-    let end = last_sunday_day(year, 10) * 86_400 + 1 * 3_600;
+    let start = last_sunday_day(year, 3) * 86_400 + 3_600;
+    let end = last_sunday_day(year, 10) * 86_400 + 3_600;
     ts_utc >= start && ts_utc < end
 }
 
@@ -862,8 +862,8 @@ pub fn compute_overlays(
         };
         // Locate the first bar at the study's DST-aware UTC session start minute.
         let mut session_start = None;
-        for idx in run_start..run_end {
-            let secs = bars[idx].timestamp.rem_euclid(86_400);
+        for (idx, bar) in bars.iter().enumerate().take(run_end).skip(run_start) {
+            let secs = bar.timestamp.rem_euclid(86_400);
             let min_of_day = secs / 60;
             if min_of_day == start_min {
                 session_start = Some(idx);
@@ -1093,6 +1093,9 @@ pub fn selected_overlay_prices(ov: &IbOverlay, levels: OverlayLevels) -> Vec<f64
 }
 
 /// Paints a horizontal dashed line inside `[x_start, x_end]`.
+// Dash geometry scalars are distinct paint inputs; a params struct would not
+// simplify the call sites.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_dashed_hline(
     window: &mut Window,
     x_start: f32,
@@ -1115,6 +1118,9 @@ pub fn paint_dashed_hline(
 }
 
 /// Paints the subtle Session Box rectangles BEHIND candlesticks.
+// Plot-geometry scalars are distinct paint inputs; a params struct would not
+// simplify the call sites.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_session_boxes(
     window: &mut Window,
     overlays: &[IbOverlay],

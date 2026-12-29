@@ -758,6 +758,9 @@ fn bar_row(label: &str, count: usize, total: usize, color: Rgba) -> impl IntoEle
 fn date_key(d: i64) -> String {
     date(d * 86400)
 }
+// Renders the full stats body; each report is an optional distinct section
+// input, so a params struct would not simplify the call sites.
+#[allow(clippy::too_many_arguments)]
 pub fn render_body(
     report: Option<&IbStatsReport>,
     all_report: Option<&IbStatsReport>,

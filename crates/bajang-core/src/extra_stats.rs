@@ -135,7 +135,7 @@ pub fn compute_gap_fill_stats(bars: &[OhlcvBar]) -> GapFillStatsReport {
             .iter()
             .filter(|b| b.timestamp.div_euclid(DAY) == prior_day)
             .map(|b| b.close)
-            .last()
+            .next_back()
             .unwrap_or(f64::NAN);
         let open = day_bars.first().map(|b| b.open).unwrap_or(f64::NAN);
         if !(open.is_finite() && prior_close.is_finite()) {
