@@ -4,6 +4,8 @@
 //! Terminology note: IB state bands use `"Bullish IB"` / `"Bearish IB"`
 //! (roles `"bullish_ib"` / `"bearish_ib"`), never color-based names.
 
+use std::collections::HashMap;
+
 use bajang_core::quant_contract::{ChartBand, ChartMarker, ChartPayload, ChartSegment, ChartSeries};
 use gpui::*;
 
@@ -377,6 +379,146 @@ fn project_series(
     })
 }
 
+/// Axis-aligned bounding box used for lightweight vertical label collision nudging.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LabelRect {
+    pub x0: f32,
+    pub y0: f32,
+    pub x1: f32,
+    pub y1: f32,
+}
+
+impl LabelRect {
+    pub fn from_xywh(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self {
+            x0: x,
+            y0: y,
+            x1: x + w,
+            y1: y + h,
+        }
+    }
+
+    /// Returns `true` when two rectangles overlap with positive area.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.x0 < other.x1 && self.x1 > other.x0 && self.y0 < other.y1 && self.y1 > other.y0
+    }
+}
+
+/// Nudges a label box vertically (alternating up/down by `h + 2.0`) until it does
+/// not overlap any previously placed label in `placed`, clamped inside
+/// `[plot_top, plot_bottom - h]`. Records the chosen rect and returns its `y0`.
+pub fn place_label_non_overlapping(
+    placed: &mut Vec<LabelRect>,
+    x: f32,
+    desired_y: f32,
+    w: f32,
+    h: f32,
+    plot_top: f32,
+    plot_bottom: f32,
+) -> f32 {
+    let max_y = (plot_bottom - h).max(plot_top);
+    let base_y = desired_y.clamp(plot_top, max_y);
+    let step = h + 2.0;
+
+    let candidate = LabelRect::from_xywh(x, base_y, w, h);
+    if !placed.iter().any(|r| r.overlaps(&candidate)) {
+        placed.push(candidate);
+        return base_y;
+    }
+
+    // Alternate up/down around base_y within a bounded number of steps.
+    for ring in 1..=16_i32 {
+        let delta = ring as f32 * step;
+        for signed_delta in [-delta, delta] {
+            let y = (base_y + signed_delta).clamp(plot_top, max_y);
+            let cand = LabelRect::from_xywh(x, y, w, h);
+            if !placed.iter().any(|r| r.overlaps(&cand)) {
+                placed.push(cand);
+                return y;
+            }
+        }
+    }
+
+    // Fallback when plot area is completely saturated: keep strictly clamped.
+    placed.push(candidate);
+    base_y
+}
+
+fn is_reversal_exit(marker: &DrawMarker) -> bool {
+    marker.side == MarkerSide::Exit && marker.label.to_ascii_lowercase().contains("reversal")
+}
+
+fn is_flip_entry_side(side: MarkerSide) -> bool {
+    matches!(side, MarkerSide::Long | MarkerSide::Short)
+}
+
+/// Returns the bar slot key for coalescing markers that land on the same bar or timestamp.
+fn marker_bar_key(ts: i64, bar_timestamps: &[i64]) -> i64 {
+    match bar_timestamps.binary_search(&ts) {
+        Ok(idx) => idx as i64,
+        Err(_) => ts,
+    }
+}
+
+/// Coalesces same-bar `Exit (Reversal)` + `Entry (long)`/`Entry (short)` pairs
+/// (at matching or nearby price) into a single `Flip S→L` or `Flip L→S` marker.
+fn coalesce_reversal_markers(projected: Vec<(i64, DrawMarker)>) -> Vec<DrawMarker> {
+    if projected.len() < 2 {
+        return projected.into_iter().map(|(_, m)| m).collect();
+    }
+
+    let mut buckets: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (idx, (bar_key, _)) in projected.iter().enumerate() {
+        buckets.entry(*bar_key).or_default().push(idx);
+    }
+
+    let max_y_gap = MARKER_EXTENT * 2.0;
+    let mut consumed = vec![false; projected.len()];
+    let mut flipped: HashMap<usize, (&'static str, MarkerSide, Rgba)> = HashMap::new();
+
+    for indices in buckets.values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        for &exit_idx in indices {
+            if consumed[exit_idx] || !is_reversal_exit(&projected[exit_idx].1) {
+                continue;
+            }
+            let exit_y = projected[exit_idx].1.y;
+            let maybe_entry = indices.iter().copied().find(|&entry_idx| {
+                !consumed[entry_idx]
+                    && entry_idx != exit_idx
+                    && is_flip_entry_side(projected[entry_idx].1.side)
+                    && (projected[entry_idx].1.y - exit_y).abs() <= max_y_gap
+            });
+            if let Some(entry_idx) = maybe_entry {
+                consumed[exit_idx] = true;
+                let entry_side = projected[entry_idx].1.side;
+                let (label, color) = match entry_side {
+                    MarkerSide::Long => ("Flip S→L", UP_FG),
+                    MarkerSide::Short => ("Flip L→S", DOWN_FG),
+                    _ => unreachable!(),
+                };
+                flipped.insert(entry_idx, (label, entry_side, color));
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(projected.len());
+    for (idx, (_, mut marker)) in projected.into_iter().enumerate() {
+        if consumed[idx] {
+            continue;
+        }
+        if let Some((label, side, color)) = flipped.remove(&idx) {
+            marker.label = label.to_string();
+            marker.side = side;
+            marker.color = color;
+        }
+        out.push(marker);
+    }
+    out
+}
+
 /// Projects an optional `ChartPayload` into a screen-space draw list.
 /// Returns an empty draw list when `enabled` is `false`, `payload` is `None`,
 /// there are no visible bars, or `bounds` are invalid.
@@ -413,11 +555,16 @@ pub fn build_draw_list(
             project_segment(s, vis_start, vis_end, bar_timestamps, bounds, &price_to_y)
         })
         .collect();
-    let markers = payload
+    let raw_markers: Vec<(i64, DrawMarker)> = payload
         .markers
         .iter()
-        .filter_map(|m| project_marker(m, vis_start, vis_end, bar_timestamps, bounds, &price_to_y))
+        .filter_map(|m| {
+            let draw = project_marker(m, vis_start, vis_end, bar_timestamps, bounds, &price_to_y)?;
+            let key = marker_bar_key(m.ts_utc.timestamp(), bar_timestamps);
+            Some((key, draw))
+        })
         .collect();
+    let markers = coalesce_reversal_markers(raw_markers);
     let series = payload
         .series
         .iter()
@@ -604,6 +751,10 @@ pub fn paint_quant_foreground(
         }
     }
 
+    // Track placed label bounding boxes across segments and markers in this paint pass.
+    let mut placed_labels: Vec<LabelRect> =
+        Vec::with_capacity(draw_list.segments.len() + draw_list.markers.len());
+
     // 2. Horizontal segments
     for seg in &draw_list.segments {
         let thickness = if seg.dashed { 1.25 } else { 1.6 };
@@ -618,6 +769,20 @@ pub fn paint_quant_foreground(
         }
 
         if !seg.label.is_empty() && seg.x1 - seg.x0 >= 20.0 {
+            let label_h = 12.0;
+            let est_w = (seg.label.chars().count() as f32 * 5.8 + 4.0).clamp(16.0, 140.0);
+            let lx = (seg.x0 + 3.0)
+                .clamp(plot_left + 1.0, (plot_right - est_w - 1.0).max(plot_left + 1.0));
+            let desired_ly = seg.y - label_h;
+            let ly = place_label_non_overlapping(
+                &mut placed_labels,
+                lx,
+                desired_ly,
+                est_w,
+                label_h,
+                plot_top,
+                plot_bottom,
+            );
             let label = SharedString::from(seg.label.clone());
             let run = TextRun {
                 len: label.len(),
@@ -630,8 +795,6 @@ pub fn paint_quant_foreground(
             let line = window
                 .text_system()
                 .shape_line(label, px(9.5), &[run], None);
-            let lx = seg.x0 + 3.0;
-            let ly = (seg.y - 12.0).clamp(plot_top, (plot_bottom - 12.0).max(plot_top));
             let _ = line.paint(
                 point(px(lx), px(ly)),
                 px(11.0),
@@ -693,15 +856,25 @@ pub fn paint_quant_foreground(
 
         if !marker.label.is_empty() {
             let text_str = marker.label.clone();
-            let est_w = (text_str.len() as f32 * 5.8 + 8.0).clamp(24.0, 120.0);
+            let pill_h = 13.0;
+            let est_w = (text_str.chars().count() as f32 * 5.8 + 8.0).clamp(24.0, 120.0);
             let pill_x = (mx - est_w * 0.5).clamp(plot_left + 1.0, (plot_right - est_w - 1.0).max(plot_left + 1.0));
-            let pill_y = match marker.side {
-                MarkerSide::Long => (my + r + 3.0).min((plot_bottom - 14.0).max(plot_top)),
-                MarkerSide::Short => (my - r - 17.0).max(plot_top),
-                MarkerSide::Exit | MarkerSide::Neutral => (my - r - 16.0).max(plot_top),
+            let desired_pill_y = match marker.side {
+                MarkerSide::Long => my + r + 3.0,
+                MarkerSide::Short => my - r - 17.0,
+                MarkerSide::Exit | MarkerSide::Neutral => my - r - 16.0,
             };
+            let pill_y = place_label_non_overlapping(
+                &mut placed_labels,
+                pill_x,
+                desired_pill_y,
+                est_w,
+                pill_h,
+                plot_top,
+                plot_bottom,
+            );
             window.paint_quad(fill(
-                Bounds::new(point(px(pill_x), px(pill_y)), size(px(est_w), px(13.0))),
+                Bounds::new(point(px(pill_x), px(pill_y)), size(px(est_w), px(pill_h))),
                 with_alpha(CARD, 0.90),
             ));
             window.paint_quad(fill(
@@ -735,8 +908,9 @@ pub fn paint_quant_foreground(
 #[cfg(test)]
 mod tests {
     use super::{
-        build_draw_list, clip_time_range, segment_style, timestamp_to_x, visible_payload_prices,
-        MarkerSide, QuantOverlayBounds, MARKER_EXTENT,
+        build_draw_list, clip_time_range, place_label_non_overlapping, segment_style,
+        timestamp_to_x, visible_payload_prices, LabelRect, MarkerSide, QuantOverlayBounds,
+        MARKER_EXTENT,
     };
     use crate::theme::{ACCENT, DOWN_FG, NEUTRAL_FG, UP_FG, WARN_FG};
     use bajang_core::quant_contract::ChartPayload;
@@ -1096,5 +1270,120 @@ mod tests {
         assert!(tiny.y_bottom <= b.plot_bottom());
         assert!(tiny.y_bottom > tiny.y_top);
         assert!((tiny.y_bottom - tiny.y_top - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn coalesces_same_bar_reversal_pairs_and_keeps_standalone_markers() {
+        let payload: ChartPayload = serde_json::from_value(json!({
+            "segments": [],
+            "bands": [],
+            "series": [],
+            "markers": [
+                // Same-bar Exit (Reversal) + Entry (long) -> Flip S→L
+                {
+                    "ts_utc": "1970-01-01T00:01:40Z",
+                    "price": 150.0,
+                    "side": "exit",
+                    "label": "Exit (Reversal)"
+                },
+                {
+                    "ts_utc": "1970-01-01T00:01:40Z",
+                    "price": 150.0,
+                    "side": "long",
+                    "label": "Entry (long)"
+                },
+                // Same-bar Entry (short) + Exit (Reversal) (reversed order) -> Flip L→S
+                {
+                    "ts_utc": "1970-01-01T00:02:30Z",
+                    "price": 160.0,
+                    "side": "short",
+                    "label": "Entry (short)"
+                },
+                {
+                    "ts_utc": "1970-01-01T00:02:30Z",
+                    "price": 160.5,
+                    "side": "exit",
+                    "label": "Exit (Reversal)"
+                },
+                // Standalone Exit (Reversal) stays unchanged
+                {
+                    "ts_utc": "1970-01-01T00:02:55Z",
+                    "price": 155.0,
+                    "side": "exit",
+                    "label": "Exit (Reversal)"
+                },
+                // Standalone Entry (long) stays unchanged
+                {
+                    "ts_utc": "1970-01-01T00:03:20Z",
+                    "price": 145.0,
+                    "side": "long",
+                    "label": "Entry (long)"
+                }
+            ]
+        }))
+        .expect("deserialize reversal payload");
+
+        let b = bounds();
+        let ts = [100, 125, 150, 175, 200];
+        let dl = build_draw_list(Some(&payload), true, &ts, b, linear_price_to_y);
+
+        assert_eq!(dl.markers.len(), 4);
+
+        assert_eq!(dl.markers[0].label, "Flip S→L");
+        assert_eq!(dl.markers[0].side, MarkerSide::Long);
+        assert_eq!(dl.markers[0].color, UP_FG);
+
+        assert_eq!(dl.markers[1].label, "Flip L→S");
+        assert_eq!(dl.markers[1].side, MarkerSide::Short);
+        assert_eq!(dl.markers[1].color, DOWN_FG);
+
+        assert_eq!(dl.markers[2].label, "Exit (Reversal)");
+        assert_eq!(dl.markers[2].side, MarkerSide::Exit);
+
+        assert_eq!(dl.markers[3].label, "Entry (long)");
+        assert_eq!(dl.markers[3].side, MarkerSide::Long);
+
+        for m in &dl.markers {
+            assert!(m.x - MARKER_EXTENT >= b.plot_left);
+            assert!(m.x + MARKER_EXTENT <= b.plot_right());
+            assert!(m.y - MARKER_EXTENT >= b.plot_top);
+            assert!(m.y + MARKER_EXTENT <= b.plot_bottom());
+        }
+    }
+
+    #[test]
+    fn label_collision_nudging_separates_and_clamps() {
+        let mut placed: Vec<LabelRect> = Vec::new();
+        let plot_top = 10.0;
+        let plot_bottom = 60.0;
+        let h = 12.0;
+
+        // First label lands directly at desired_y.
+        let y1 = place_label_non_overlapping(&mut placed, 20.0, 30.0, 40.0, h, plot_top, plot_bottom);
+        assert_eq!(y1, 30.0);
+
+        // Second overlapping label nudges upward by h + 2.0 = 14.0 -> 16.0.
+        let y2 = place_label_non_overlapping(&mut placed, 25.0, 30.0, 40.0, h, plot_top, plot_bottom);
+        assert_eq!(y2, 16.0);
+        assert!(!placed[0].overlaps(&placed[1]));
+
+        // Third overlapping label at the same spot cannot go further up past plot_top, so nudges down.
+        let y3 = place_label_non_overlapping(&mut placed, 22.0, 30.0, 40.0, h, plot_top, plot_bottom);
+        assert_eq!(y3, 44.0);
+        assert!(!placed[0].overlaps(&placed[2]));
+        assert!(!placed[1].overlaps(&placed[2]));
+
+        // Near-top label clamps cleanly inside [plot_top, plot_bottom - h].
+        let y4 = place_label_non_overlapping(&mut placed, 100.0, 2.0, 40.0, h, plot_top, plot_bottom);
+        assert_eq!(y4, plot_top);
+
+        // Near-bottom label clamps cleanly inside [plot_top, plot_bottom - h].
+        let y5 = place_label_non_overlapping(&mut placed, 100.0, 58.0, 40.0, h, plot_top, plot_bottom);
+        assert_eq!(y5, plot_bottom - h);
+
+        for rect in &placed {
+            assert!(rect.y0 >= plot_top);
+            assert!(rect.y1 <= plot_bottom);
+        }
     }
 }
