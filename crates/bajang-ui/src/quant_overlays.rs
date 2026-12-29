@@ -91,7 +91,40 @@ pub struct LegendItem {
 /// Returns compact Legend entries matching the rendered symbols and line styles
 /// for the given strategy snapshot.
 pub fn legend_items_for_strategy(strategy_id: &str) -> Vec<LegendItem> {
-    if strategy_id == "initial_balance" {
+    if strategy_id == "gold_box" {
+        vec![
+            LegendItem {
+                symbol: "▲",
+                label: "Long",
+                color: UP_FG,
+            },
+            LegendItem {
+                symbol: "▼",
+                label: "Short",
+                color: DOWN_FG,
+            },
+            LegendItem {
+                symbol: "◆",
+                label: "Exit",
+                color: WARN_FG,
+            },
+            LegendItem {
+                symbol: "▮",
+                label: "Gold Box",
+                color: WARN_FG,
+            },
+            LegendItem {
+                symbol: "┄",
+                label: "Box High",
+                color: WARN_FG,
+            },
+            LegendItem {
+                symbol: "┄",
+                label: "Box Low",
+                color: WARN_FG,
+            },
+        ]
+    } else if strategy_id == "initial_balance" {
         vec![
             LegendItem {
                 symbol: "▲",
@@ -274,7 +307,9 @@ pub fn timestamp_to_x(ts: i64, bar_timestamps: &[i64], plot_left: f32, plot_widt
 /// Returns the `(fill, border, label_color)` theme colors for a `ChartBand` role.
 fn band_style(role: &str) -> (Rgba, Rgba, Rgba) {
     let r = role.to_ascii_lowercase();
-    let base = if r == "bullish_ib" || r.contains("bullish") {
+    let base = if r == "gold_box" {
+        WARN_FG
+    } else if r == "bullish_ib" || r.contains("bullish") {
         UP_FG
     } else if r == "bearish_ib" || r.contains("bearish") {
         DOWN_FG
@@ -285,8 +320,14 @@ fn band_style(role: &str) -> (Rgba, Rgba, Rgba) {
     } else {
         WARN_FG
     };
-    let alpha = if r == "no_trade" { 0.10 } else { 0.13 };
-    (with_alpha(base, alpha), with_alpha(base, 0.45), base)
+    let (fill_alpha, border_alpha) = if r == "gold_box" {
+        (0.14, 0.55)
+    } else if r == "no_trade" {
+        (0.10, 0.45)
+    } else {
+        (0.13, 0.45)
+    };
+    (with_alpha(base, fill_alpha), with_alpha(base, border_alpha), base)
 }
 
 /// Returns `(color, dashed)` using `theme.rs` colors for a `ChartSegment` role.
@@ -294,6 +335,7 @@ fn segment_style(role: &str, label: &str) -> (Rgba, bool) {
     let r = role.to_ascii_lowercase();
     let l = label.to_ascii_lowercase();
     match r.as_str() {
+        "box_high" | "box_low" | "gold_box_high" | "gold_box_low" => (WARN_FG, true),
         "ibh" => (UP_FG, false),
         "ibl" => (DOWN_FG, false),
         "ib_q25" | "ib_q50" | "ib_q75" => (NEUTRAL_FG, true),
@@ -1354,5 +1396,69 @@ mod tests {
             .any(|i| i.label == "IB Formation" && i.color == ACCENT));
         assert!(ib.iter().any(|i| i.label == "Flip" && i.color == SCREENED_FG));
         assert!(!ib.iter().any(|i| i.label == "Base Price"));
+
+        let gb = legend_items_for_strategy("gold_box");
+        let gb_pairs: Vec<(&str, &str)> = gb.iter().map(|i| (i.symbol, i.label)).collect();
+        assert_eq!(
+            gb_pairs,
+            vec![
+                ("▲", "Long"),
+                ("▼", "Short"),
+                ("◆", "Exit"),
+                ("▮", "Gold Box"),
+                ("┄", "Box High"),
+                ("┄", "Box Low"),
+            ]
+        );
+        assert_eq!(gb[0].color, UP_FG);
+        assert_eq!(gb[1].color, DOWN_FG);
+        assert_eq!(gb[2].color, WARN_FG);
+        assert_eq!(gb[3].color, WARN_FG);
+        assert_eq!(gb[4].color, WARN_FG);
+        assert_eq!(gb[5].color, WARN_FG);
+    }
+
+    #[test]
+    fn gold_box_band_and_segments_use_warm_amber_style() {
+        let payload: ChartPayload = serde_json::from_value(json!({
+            "segments": [
+                {
+                    "t0": "1970-01-01T00:01:40Z",
+                    "t1": "1970-01-01T00:03:20Z",
+                    "price": 170.0,
+                    "label": "Box High",
+                    "role": "box_high"
+                },
+                {
+                    "t0": "1970-01-01T00:01:40Z",
+                    "t1": "1970-01-01T00:03:20Z",
+                    "price": 150.0,
+                    "label": "Box Low",
+                    "role": "box_low"
+                }
+            ],
+            "bands": [
+                {
+                    "t0": "1970-01-01T00:01:40Z",
+                    "t1": "1970-01-01T00:02:20Z",
+                    "y_low": 150.0,
+                    "y_high": 170.0,
+                    "label": "Gold Box",
+                    "role": "gold_box"
+                }
+            ],
+            "markers": [],
+            "series": []
+        }))
+        .expect("deserialize gold_box payload");
+
+        let ts = [100, 125, 150, 175, 200];
+        let dl = build_draw_list(Some(&payload), true, &ts, bounds(), linear_price_to_y);
+        assert_eq!(dl.bands.len(), 1);
+        assert_eq!(dl.bands[0].role, "gold_box");
+        assert_eq!(dl.bands[0].label_color, WARN_FG);
+        assert_eq!(dl.segments.len(), 2);
+        assert!(dl.segments[0].dashed && dl.segments[0].color == WARN_FG);
+        assert!(dl.segments[1].dashed && dl.segments[1].color == WARN_FG);
     }
 }
