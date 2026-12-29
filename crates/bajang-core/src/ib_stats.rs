@@ -577,6 +577,17 @@ pub fn compute_ib_stats_with_rule(
     compute_ib_stats_inner(bars, session, ib_bars, weekday, None, break_rule)
 }
 
+/// Returns the 0-based index (`0 = Mon .. 4 = Fri`) for a trading [`Weekday`].
+pub fn weekday_index(weekday: Weekday) -> usize {
+    match weekday {
+        Weekday::Mon => 0,
+        Weekday::Tue => 1,
+        Weekday::Wed => 2,
+        Weekday::Thu => 3,
+        Weekday::Fri => 4,
+    }
+}
+
 /// Computes IB Report #1 (formation order → outcome breakdown) directly over UTC bars.
 pub fn compute_ib_formation_report(
     bars: &[OhlcvBar],
@@ -585,6 +596,21 @@ pub fn compute_ib_formation_report(
     break_rule: BreakRule,
 ) -> FormationOrderOutcomeStats {
     let report = compute_ib_stats_with_rule(bars, session, ib_bars, None, break_rule);
+    compute_formation_order_stats(&report, break_rule)
+}
+
+/// Computes IB Report #1 (formation order → outcome breakdown) filtered by an
+/// active `[Mon, Tue, Wed, Thu, Fri]` weekday mask.
+pub fn compute_ib_formation_report_for_weekdays(
+    bars: &[OhlcvBar],
+    session: IbSession,
+    ib_bars: usize,
+    break_rule: BreakRule,
+    weekdays: &[bool; 5],
+) -> FormationOrderOutcomeStats {
+    let mut report = compute_ib_stats_with_rule(bars, session, ib_bars, None, break_rule);
+    report.days.retain(|d| weekdays[weekday_index(d.weekday)]);
+    report.total_days = report.days.len();
     compute_formation_order_stats(&report, break_rule)
 }
 
@@ -1236,5 +1262,72 @@ mod tests {
         assert_eq!(by_close.same_bar_tie.double_break, 0);
         assert_eq!(by_wick.same_bar_tie.no_break, 0);
         assert_eq!(by_wick.same_bar_tie.double_break, 1);
+    }
+
+    #[test]
+    fn formation_order_weekday_mask_filters_sessions_and_updates_stats() {
+        // 2026-01-05 Mon (LowFirst, SingleUp)
+        // 2026-01-06 Tue (LowFirst, SingleDown)
+        // 2026-01-07 Wed (HighFirst, DoubleBreak)
+        let mut bars = Vec::new();
+        bars.extend([
+            b(ts(2026, 1, 5, 14, 30), 10.5, 9.0, 10.0),
+            b(ts(2026, 1, 5, 14, 35), 11.0, 9.5, 10.5),
+            b(ts(2026, 1, 5, 14, 40), 12.0, 9.5, 11.5),
+        ]);
+        bars.extend([
+            b(ts(2026, 1, 6, 14, 30), 10.5, 9.0, 10.0),
+            b(ts(2026, 1, 6, 14, 35), 11.0, 9.5, 10.5),
+            b(ts(2026, 1, 6, 14, 40), 10.5, 8.0, 8.5),
+        ]);
+        bars.extend([
+            b(ts(2026, 1, 7, 14, 30), 11.5, 9.5, 10.0),
+            b(ts(2026, 1, 7, 14, 35), 10.5, 8.5, 9.0),
+            b(ts(2026, 1, 7, 14, 40), 12.0, 9.5, 11.8),
+            b(ts(2026, 1, 7, 14, 45), 10.5, 8.0, 8.2),
+        ]);
+
+        let all = compute_ib_formation_report_for_weekdays(
+            &bars,
+            IbSession::NewYork,
+            2,
+            BreakRule::ByClose,
+            &[true; 5],
+        );
+        assert_eq!(all.overall_total, 3);
+        assert_eq!(all.latest.map(|l| l.date_key), Some(days_from_civil(2026, 1, 7)));
+
+        // Monday only
+        let mon_only = compute_ib_formation_report_for_weekdays(
+            &bars,
+            IbSession::NewYork,
+            2,
+            BreakRule::ByClose,
+            &[true, false, false, false, false],
+        );
+        assert_eq!(mon_only.overall_total, 1);
+        assert_eq!(mon_only.low_first.total, 1);
+        assert_eq!(mon_only.low_first.single_up, 1);
+        assert_eq!(mon_only.low_first.single_up_pct(), 100.0);
+        assert_eq!(mon_only.high_first.total, 0);
+        assert_eq!(mon_only.high_first.single_down_pct(), 0.0);
+        assert!(!mon_only.high_first.single_down_pct().is_nan());
+        assert_eq!(
+            mon_only.latest.map(|l| (l.date_key, l.outcome)),
+            Some((days_from_civil(2026, 1, 5), IbOutcome::SingleUp))
+        );
+
+        // No matching weekday (Friday)
+        let fri_only = compute_ib_formation_report_for_weekdays(
+            &bars,
+            IbSession::NewYork,
+            2,
+            BreakRule::ByClose,
+            &[false, false, false, false, true],
+        );
+        assert_eq!(fri_only.overall_total, 0);
+        assert_eq!(fri_only.low_first.single_up_pct(), 0.0);
+        assert!(!fri_only.low_first.single_up_pct().is_nan());
+        assert!(fri_only.latest.is_none());
     }
 }

@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use bajang_core::ib_stats::{
-    compute_ib_formation_report, format_date_key, BreakRule, FormationOrderBucket,
+    compute_ib_formation_report_for_weekdays, format_date_key, BreakRule, FormationOrderBucket,
     FormationOrderOutcomeStats, IbFormationOrder, IbOutcome, IbSession,
 };
 use bajang_core::indicators::OhlcvBar;
@@ -35,6 +35,26 @@ pub const REPORT_WINDOWS: &[StatsWindow] = &[
 /// Fixed session options shown in the compact report control row.
 pub const REPORT_SESSIONS: &[IbSession] =
     &[IbSession::Asian, IbSession::London, IbSession::NewYork];
+
+/// Fixed weekday labels (`Mon`–`Fri`) matching the `[bool; 5]` filter mask order.
+pub const REPORT_WEEKDAY_LABELS: [&str; 5] = ["Mon", "Tue", "Wed", "Thu", "Fri"];
+
+/// Formats the active weekday mask for the `Settings` footer.
+pub fn format_active_days(weekdays: &[bool; 5]) -> String {
+    if weekdays.iter().all(|&on| on) {
+        return "All (Mon–Fri)".to_string();
+    }
+    let active: Vec<&str> = REPORT_WEEKDAY_LABELS
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &label)| weekdays[i].then_some(label))
+        .collect();
+    if active.is_empty() {
+        "None".to_string()
+    } else {
+        active.join(", ")
+    }
+}
 
 /// Single outcome segment within a 100%-stacked formation-order vertical bar.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,12 +185,14 @@ pub fn format_settings_footer(
     ib_bars: usize,
     session: IbSession,
     break_rule: BreakRule,
+    weekdays: &[bool; 5],
     stats: &FormationOrderOutcomeStats,
 ) -> String {
     let ib_mins = ib_bars.clamp(1, 25) * 5;
     let range = format_date_range(stats.first_date_key, stats.last_date_key);
+    let days = format_active_days(weekdays);
     format!(
-        "IB {ib_mins}m ({ib_bars} bars) · {} · {} · {range} · {} sessions",
+        "IB {ib_mins}m ({ib_bars} bars) · {} · {} · Days: {days} · {range} · {} sessions",
         session.label(),
         break_rule.label(),
         stats.overall_total
@@ -179,22 +201,24 @@ pub fn format_settings_footer(
 
 /// Self-contained UI state for Initial Balance Report #1.
 ///
-/// Loaded bars are held behind `Arc` so flipping `By Close | By Wick` or
-/// `Session` recomputes without cloning bar vectors on render.
+/// Loaded bars are held behind `Arc` so flipping `By Close | By Wick`,
+/// `Session`, or weekday pills recomputes without cloning bar vectors on render.
 pub struct IbReportState {
     pub asset_idx: usize,
     pub session: IbSession,
     pub window: StatsWindow,
     pub break_rule: BreakRule,
+    /// Active trading weekdays `[Mon, Tue, Wed, Thu, Fri]`. Defaults to all ON.
+    pub weekdays: [bool; 5],
     pub ticker_menu_open: bool,
     pub loading: bool,
     pub error: Option<String>,
     /// Last loaded `(asset_idx, window)` pair for the currently stored `bars`.
     pub loaded_key: Option<(usize, StatsWindow)>,
     pub bars: Option<Arc<Vec<OhlcvBar>>>,
-    /// Cached report matching `(loaded_key, session, ib_bars, break_rule)`.
+    /// Cached report matching `(loaded_key, session, ib_bars, break_rule, weekdays)`.
     pub report: Option<FormationOrderOutcomeStats>,
-    pub report_key: Option<(usize, StatsWindow, IbSession, usize, BreakRule)>,
+    pub report_key: Option<(usize, StatsWindow, IbSession, usize, BreakRule, [bool; 5])>,
     pub fetch_gen: u64,
 }
 
@@ -203,8 +227,9 @@ impl Default for IbReportState {
         Self {
             asset_idx: 0,
             session: IbSession::NewYork,
-            window: StatsWindow::OneYear,
+            window: StatsWindow::SixMonths,
             break_rule: BreakRule::ByClose,
+            weekdays: [true; 5],
             ticker_menu_open: false,
             loading: false,
             error: None,
@@ -222,7 +247,20 @@ impl IbReportState {
         FORTRESS_ASSETS[self.asset_idx.min(FORTRESS_ASSETS.len() - 1)].symbol
     }
 
-    /// Ensures `self.report` reflects the current `(session, ib_bars, break_rule)`
+    /// Toggles a single weekday pill (`0 = Mon .. 4 = Fri`) while keeping at
+    /// least one weekday active.
+    pub fn toggle_weekday(&mut self, idx: usize) {
+        if idx >= 5 {
+            return;
+        }
+        let active_count = self.weekdays.iter().filter(|&&on| on).count();
+        if self.weekdays[idx] && active_count <= 1 {
+            return;
+        }
+        self.weekdays[idx] = !self.weekdays[idx];
+    }
+
+    /// Ensures `self.report` reflects the current `(session, ib_bars, break_rule, weekdays)`
     /// whenever bars are already loaded in memory.
     pub fn recompute_if_loaded(&mut self, ib_bars: usize) {
         let clamped_bars = ib_bars.clamp(1, 25);
@@ -238,16 +276,18 @@ impl IbReportState {
             self.session,
             clamped_bars,
             self.break_rule,
+            self.weekdays,
         );
         if self.report_key == Some(target_key) && self.report.is_some() {
             return;
         }
         if let Some(bars) = self.bars.as_deref() {
-            self.report = Some(compute_ib_formation_report(
+            self.report = Some(compute_ib_formation_report_for_weekdays(
                 bars,
                 self.session,
                 clamped_bars,
                 self.break_rule,
+                &self.weekdays,
             ));
             self.report_key = Some(target_key);
         }
@@ -291,6 +331,7 @@ pub struct IbReportHandlers {
     pub on_pick_session: Box<dyn Fn(IbSession) -> ClickCb>,
     pub on_pick_window: Box<dyn Fn(StatsWindow) -> ClickCb>,
     pub on_pick_rule: Box<dyn Fn(BreakRule) -> ClickCb>,
+    pub on_toggle_weekday: Box<dyn Fn(usize) -> ClickCb>,
     pub on_run_report: ClickCb,
 }
 
@@ -425,7 +466,7 @@ pub fn render_ib_report_panel(
         root = root.child(render_latest_session_strip(latest));
     }
 
-    let charts_panel = render_charts_panel(clamped_bars, state.session, stats);
+    let charts_panel = render_charts_panel(clamped_bars, state.session, &state.weekdays, stats);
     let insights_panel = render_insights_panel(stats);
 
     root.child(
@@ -589,6 +630,30 @@ fn render_controls_row(state: &IbReportState, handlers: IbReportHandlers) -> Div
         },
     );
 
+    let day_pills = REPORT_WEEKDAY_LABELS.iter().copied().enumerate().fold(
+        div().flex().flex_row().items_center().gap_1(),
+        |row, (idx, label)| {
+            let selected = state.weekdays[idx];
+            row.child(
+                div()
+                    .id(format!("ib-report-day-{label}"))
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .bg(if selected { ACCENT } else { ROW_ALT })
+                    .border_1()
+                    .border_color(if selected { ACCENT } else { BORDER })
+                    .text_color(if selected { ACCENT_DARK } else { MUTED })
+                    .child(label)
+                    .on_click((handlers.on_toggle_weekday)(idx)),
+            )
+        },
+    );
+
     let run_btn = div()
         .id("ib-report-run-btn")
         .px_3()
@@ -625,7 +690,8 @@ fn render_controls_row(state: &IbReportState, handlers: IbReportHandlers) -> Div
                 .child(ticker_wrap)
                 .child(control_group("Session", session_pills))
                 .child(control_group("Window", window_pills))
-                .child(control_group("Break Rule", rule_pills)),
+                .child(control_group("Break Rule", rule_pills))
+                .child(control_group("Days", day_pills)),
         )
         .child(run_btn)
 }
@@ -751,6 +817,7 @@ fn pill_badge(label: String, bg: Rgba, fg: Rgba) -> Div {
 fn render_charts_panel(
     ib_bars: usize,
     session: IbSession,
+    weekdays: &[bool; 5],
     stats: &FormationOrderOutcomeStats,
 ) -> gpui::Stateful<Div> {
     let bullish_col = render_stacked_bar_column(
@@ -844,6 +911,7 @@ fn render_charts_panel(
                 ib_bars,
                 session,
                 stats.break_rule,
+                weekdays,
                 stats,
             )),
     )
@@ -1162,11 +1230,93 @@ mod tests {
             last_date_key: Some(20454),
             ..Default::default()
         };
-        let footer = format_settings_footer(12, IbSession::NewYork, BreakRule::ByClose, &stats);
-        assert!(footer.contains("IB 60m (12 bars)"));
-        assert!(footer.contains("New York"));
-        assert!(footer.contains("By Close"));
-        assert!(footer.contains("100 sessions"));
+        let footer_all = format_settings_footer(
+            12,
+            IbSession::NewYork,
+            BreakRule::ByClose,
+            &[true; 5],
+            &stats,
+        );
+        assert!(footer_all.contains("IB 60m (12 bars)"));
+        assert!(footer_all.contains("New York"));
+        assert!(footer_all.contains("By Close"));
+        assert!(footer_all.contains("Days: All (Mon–Fri)"));
+        assert!(footer_all.contains("100 sessions"));
+
+        let footer_subset = format_settings_footer(
+            12,
+            IbSession::NewYork,
+            BreakRule::ByClose,
+            &[true, false, false, true, false],
+            &stats,
+        );
+        assert!(footer_subset.contains("Days: Mon, Thu"));
+    }
+
+    #[test]
+    fn default_state_uses_6m_window_and_all_weekdays() {
+        let mut state = IbReportState::default();
+        assert_eq!(state.window, StatsWindow::SixMonths);
+        assert_eq!(state.weekdays, [true; 5]);
+        assert_eq!(format_active_days(&state.weekdays), "All (Mon–Fri)");
+
+        // Can toggle individual days off, keeping at least one active.
+        state.toggle_weekday(1); // Tue off
+        state.toggle_weekday(2); // Wed off
+        state.toggle_weekday(4); // Fri off
+        assert_eq!(format_active_days(&state.weekdays), "Mon, Thu");
+
+        state.toggle_weekday(3); // Thu off -> only Mon left
+        assert_eq!(format_active_days(&state.weekdays), "Mon");
+
+        // Trying to uncheck the last active day keeps it enabled.
+        state.toggle_weekday(0);
+        assert_eq!(state.weekdays, [true, false, false, false, false]);
+    }
+
+    #[test]
+    fn recompute_filters_by_selected_weekday_with_safe_empty_buckets() {
+        let day_ts = |y: i64, m: i64, d: i64, h: i64, mi: i64| -> i64 {
+            let y = if m <= 2 { y - 1 } else { y };
+            let era = (if y >= 0 { y } else { y - 399 }) / 400;
+            let yoe = y - era * 400;
+            let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            (era * 146097 + doe - 719468) * 86_400 + h * 3600 + mi * 60
+        };
+        let bar = |t: i64, h: f64, l: f64, c: f64| OhlcvBar {
+            timestamp: t,
+            open: c,
+            high: h,
+            low: l,
+            close: c,
+            volume: 0.0,
+        };
+        let bars = vec![
+            // 2026-01-05 Mon: LowFirst, SingleUp
+            bar(day_ts(2026, 1, 5, 14, 30), 10.5, 9.0, 10.0),
+            bar(day_ts(2026, 1, 5, 14, 35), 11.0, 9.5, 10.5),
+            bar(day_ts(2026, 1, 5, 14, 40), 12.0, 9.5, 11.5),
+            // 2026-01-06 Tue: HighFirst, SingleDown
+            bar(day_ts(2026, 1, 6, 14, 30), 11.5, 9.5, 10.0),
+            bar(day_ts(2026, 1, 6, 14, 35), 10.5, 8.5, 9.0),
+            bar(day_ts(2026, 1, 6, 14, 40), 10.0, 7.5, 8.0),
+        ];
+
+        let mut state = IbReportState::default();
+        state.apply_loaded_bars(0, StatsWindow::SixMonths, 2, Ok(bars));
+        assert_eq!(state.report.as_ref().map(|r| r.overall_total), Some(2));
+
+        // Monday only: excludes Tuesday.
+        state.weekdays = [true, false, false, false, false];
+        state.recompute_if_loaded(2);
+        let mon = state.report.as_ref().expect("report should exist");
+        assert_eq!(mon.overall_total, 1);
+        assert_eq!(mon.low_first.single_up, 1);
+        assert_eq!(mon.low_first.single_up_pct(), 100.0);
+        assert_eq!(mon.high_first.total, 0);
+        assert_eq!(mon.high_first.single_down_pct(), 0.0);
+        assert!(!mon.high_first.single_down_pct().is_nan());
     }
 
     #[test]
