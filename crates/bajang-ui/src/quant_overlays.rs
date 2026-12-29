@@ -406,7 +406,8 @@ impl LabelRect {
 
 /// Nudges a label box vertically (alternating up/down by `h + 2.0`) until it does
 /// not overlap any previously placed label in `placed`, clamped inside
-/// `[plot_top, plot_bottom - h]`. Records the chosen rect and returns its `y0`.
+/// `[plot_top, plot_bottom - h]`. Returns `None` without recording a rect when
+/// the plot height is smaller than `h`.
 pub fn place_label_non_overlapping(
     placed: &mut Vec<LabelRect>,
     x: f32,
@@ -415,15 +416,23 @@ pub fn place_label_non_overlapping(
     h: f32,
     plot_top: f32,
     plot_bottom: f32,
-) -> f32 {
-    let max_y = (plot_bottom - h).max(plot_top);
+) -> Option<f32> {
+    if !plot_top.is_finite()
+        || !plot_bottom.is_finite()
+        || !h.is_finite()
+        || h <= 0.0
+        || plot_bottom - plot_top < h
+    {
+        return None;
+    }
+    let max_y = plot_bottom - h;
     let base_y = desired_y.clamp(plot_top, max_y);
     let step = h + 2.0;
 
     let candidate = LabelRect::from_xywh(x, base_y, w, h);
     if !placed.iter().any(|r| r.overlaps(&candidate)) {
         placed.push(candidate);
-        return base_y;
+        return Some(base_y);
     }
 
     // Alternate up/down around base_y within a bounded number of steps.
@@ -434,14 +443,14 @@ pub fn place_label_non_overlapping(
             let cand = LabelRect::from_xywh(x, y, w, h);
             if !placed.iter().any(|r| r.overlaps(&cand)) {
                 placed.push(cand);
-                return y;
+                return Some(y);
             }
         }
     }
 
     // Fallback when plot area is completely saturated: keep strictly clamped.
     placed.push(candidate);
-    base_y
+    Some(base_y)
 }
 
 fn is_reversal_exit(marker: &DrawMarker) -> bool {
@@ -774,7 +783,7 @@ pub fn paint_quant_foreground(
             let lx = (seg.x0 + 3.0)
                 .clamp(plot_left + 1.0, (plot_right - est_w - 1.0).max(plot_left + 1.0));
             let desired_ly = seg.y - label_h;
-            let ly = place_label_non_overlapping(
+            if let Some(ly) = place_label_non_overlapping(
                 &mut placed_labels,
                 lx,
                 desired_ly,
@@ -782,27 +791,28 @@ pub fn paint_quant_foreground(
                 label_h,
                 plot_top,
                 plot_bottom,
-            );
-            let label = SharedString::from(seg.label.clone());
-            let run = TextRun {
-                len: label.len(),
-                font: font("sans-serif"),
-                color: seg.color.into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line = window
-                .text_system()
-                .shape_line(label, px(9.5), &[run], None);
-            let _ = line.paint(
-                point(px(lx), px(ly)),
-                px(11.0),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            ) {
+                let label = SharedString::from(seg.label.clone());
+                let run = TextRun {
+                    len: label.len(),
+                    font: font("sans-serif"),
+                    color: seg.color.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window
+                    .text_system()
+                    .shape_line(label, px(9.5), &[run], None);
+                let _ = line.paint(
+                    point(px(lx), px(ly)),
+                    px(11.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
         }
     }
 
@@ -864,7 +874,7 @@ pub fn paint_quant_foreground(
                 MarkerSide::Short => my - r - 17.0,
                 MarkerSide::Exit | MarkerSide::Neutral => my - r - 16.0,
             };
-            let pill_y = place_label_non_overlapping(
+            if let Some(pill_y) = place_label_non_overlapping(
                 &mut placed_labels,
                 pill_x,
                 desired_pill_y,
@@ -872,35 +882,36 @@ pub fn paint_quant_foreground(
                 pill_h,
                 plot_top,
                 plot_bottom,
-            );
-            window.paint_quad(fill(
-                Bounds::new(point(px(pill_x), px(pill_y)), size(px(est_w), px(pill_h))),
-                with_alpha(CARD, 0.90),
-            ));
-            window.paint_quad(fill(
-                Bounds::new(point(px(pill_x), px(pill_y)), size(px(est_w), px(1.0))),
-                with_alpha(marker.color, 0.65),
-            ));
-            let label = SharedString::from(text_str);
-            let run = TextRun {
-                len: label.len(),
-                font: font("sans-serif"),
-                color: TEXT.into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line = window
-                .text_system()
-                .shape_line(label, px(9.0), &[run], None);
-            let _ = line.paint(
-                point(px(pill_x + 4.0), px(pill_y + 1.0)),
-                px(11.0),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            ) {
+                window.paint_quad(fill(
+                    Bounds::new(point(px(pill_x), px(pill_y)), size(px(est_w), px(pill_h))),
+                    with_alpha(CARD, 0.90),
+                ));
+                window.paint_quad(fill(
+                    Bounds::new(point(px(pill_x), px(pill_y)), size(px(est_w), px(1.0))),
+                    with_alpha(marker.color, 0.65),
+                ));
+                let label = SharedString::from(text_str);
+                let run = TextRun {
+                    len: label.len(),
+                    font: font("sans-serif"),
+                    color: TEXT.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window
+                    .text_system()
+                    .shape_line(label, px(9.0), &[run], None);
+                let _ = line.paint(
+                    point(px(pill_x + 4.0), px(pill_y + 1.0)),
+                    px(11.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
         }
     }
 }
@@ -1360,30 +1371,38 @@ mod tests {
 
         // First label lands directly at desired_y.
         let y1 = place_label_non_overlapping(&mut placed, 20.0, 30.0, 40.0, h, plot_top, plot_bottom);
-        assert_eq!(y1, 30.0);
+        assert_eq!(y1, Some(30.0));
 
         // Second overlapping label nudges upward by h + 2.0 = 14.0 -> 16.0.
         let y2 = place_label_non_overlapping(&mut placed, 25.0, 30.0, 40.0, h, plot_top, plot_bottom);
-        assert_eq!(y2, 16.0);
+        assert_eq!(y2, Some(16.0));
         assert!(!placed[0].overlaps(&placed[1]));
 
         // Third overlapping label at the same spot cannot go further up past plot_top, so nudges down.
         let y3 = place_label_non_overlapping(&mut placed, 22.0, 30.0, 40.0, h, plot_top, plot_bottom);
-        assert_eq!(y3, 44.0);
+        assert_eq!(y3, Some(44.0));
         assert!(!placed[0].overlaps(&placed[2]));
         assert!(!placed[1].overlaps(&placed[2]));
 
         // Near-top label clamps cleanly inside [plot_top, plot_bottom - h].
         let y4 = place_label_non_overlapping(&mut placed, 100.0, 2.0, 40.0, h, plot_top, plot_bottom);
-        assert_eq!(y4, plot_top);
+        assert_eq!(y4, Some(plot_top));
 
         // Near-bottom label clamps cleanly inside [plot_top, plot_bottom - h].
         let y5 = place_label_non_overlapping(&mut placed, 100.0, 58.0, 40.0, h, plot_top, plot_bottom);
-        assert_eq!(y5, plot_bottom - h);
+        assert_eq!(y5, Some(plot_bottom - h));
 
         for rect in &placed {
             assert!(rect.y0 >= plot_top);
             assert!(rect.y1 <= plot_bottom);
         }
+
+        // Tiny plot shorter than label height skips placement without recording a rect.
+        let mut tiny_placed: Vec<LabelRect> = Vec::new();
+        assert_eq!(
+            place_label_non_overlapping(&mut tiny_placed, 10.0, 10.0, 40.0, h, 10.0, 18.0),
+            None
+        );
+        assert!(tiny_placed.is_empty());
     }
 }
