@@ -135,6 +135,11 @@ pub fn legend_items_for_strategy(strategy_id: &str) -> Vec<LegendItem> {
             },
             LegendItem {
                 symbol: "▮",
+                label: "IB Formation",
+                color: ACCENT,
+            },
+            LegendItem {
+                symbol: "▮",
                 label: "Bullish IB",
                 color: UP_FG,
             },
@@ -1344,6 +1349,9 @@ mod tests {
             .iter()
             .any(|i| i.label == "Q25/50/75" && i.color == NEUTRAL_FG));
         assert!(ib.iter().any(|i| i.label == "Ext" && i.color == ACCENT));
+        assert!(ib
+            .iter()
+            .any(|i| i.label == "IB Formation" && i.color == ACCENT));
         assert!(ib.iter().any(|i| i.label == "Flip" && i.color == SCREENED_FG));
         assert!(!ib.iter().any(|i| i.label == "Base Price"));
     }
