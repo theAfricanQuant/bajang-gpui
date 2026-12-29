@@ -31,6 +31,192 @@ pub enum IbOutcome {
     SingleDown,
     DoubleBreak,
 }
+impl IbOutcome {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NoBreak => "No Break",
+            Self::SingleUp => "Up Break",
+            Self::SingleDown => "Down Break",
+            Self::DoubleBreak => "Double Break",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BreakRule {
+    #[default]
+    ByClose,
+    ByWick,
+}
+impl BreakRule {
+    pub const ALL: &'static [Self] = &[Self::ByClose, Self::ByWick];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ByClose => "By Close",
+            Self::ByWick => "By Wick",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IbFormationOrder {
+    /// IB low bar index < IB high bar index (low formed first, high last).
+    LowFirst,
+    /// IB high bar index < IB low bar index (high formed first, low last).
+    HighFirst,
+    /// IB high and IB low both occurred on the same bar.
+    SameBarTie,
+}
+impl IbFormationOrder {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LowFirst => "Bullish IB",
+            Self::HighFirst => "Bearish IB",
+            Self::SameBarTie => "Same-Bar Tie",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::LowFirst => "Low First",
+            Self::HighFirst => "High First",
+            Self::SameBarTie => "Tie",
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FormationOrderBucket {
+    pub total: usize,
+    pub single_up: usize,
+    pub single_down: usize,
+    pub double_break: usize,
+    pub no_break: usize,
+}
+impl FormationOrderBucket {
+    fn pct(count: usize, total: usize) -> f64 {
+        if total == 0 {
+            0.0
+        } else {
+            count as f64 * 100.0 / total as f64
+        }
+    }
+
+    pub fn single_up_pct(self) -> f64 {
+        Self::pct(self.single_up, self.total)
+    }
+
+    pub fn single_down_pct(self) -> f64 {
+        Self::pct(self.single_down, self.total)
+    }
+
+    pub fn double_break_pct(self) -> f64 {
+        Self::pct(self.double_break, self.total)
+    }
+
+    pub fn no_break_pct(self) -> f64 {
+        Self::pct(self.no_break, self.total)
+    }
+
+    fn record(&mut self, outcome: IbOutcome) {
+        self.total += 1;
+        match outcome {
+            IbOutcome::SingleUp => self.single_up += 1,
+            IbOutcome::SingleDown => self.single_down += 1,
+            IbOutcome::DoubleBreak => self.double_break += 1,
+            IbOutcome::NoBreak => self.no_break += 1,
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IbLatestSession {
+    pub date_key: i64,
+    pub formation_order: IbFormationOrder,
+    pub ib_high: f64,
+    pub ib_low: f64,
+    pub ib_range: f64,
+    pub outcome: IbOutcome,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct FormationOrderOutcomeStats {
+    pub low_first: FormationOrderBucket,
+    pub high_first: FormationOrderBucket,
+    pub same_bar_tie: FormationOrderBucket,
+    pub overall_total: usize,
+    pub break_rule: BreakRule,
+    pub first_date_key: Option<i64>,
+    pub last_date_key: Option<i64>,
+    pub latest: Option<IbLatestSession>,
+}
+impl Default for FormationOrderOutcomeStats {
+    fn default() -> Self {
+        Self {
+            low_first: FormationOrderBucket::default(),
+            high_first: FormationOrderBucket::default(),
+            same_bar_tie: FormationOrderBucket::default(),
+            overall_total: 0,
+            break_rule: BreakRule::ByClose,
+            first_date_key: None,
+            last_date_key: None,
+            latest: None,
+        }
+    }
+}
+/// Computes `IbFormationOrder` using the first occurrence of the IB high and IB low.
+pub fn classify_formation_order(ib: &[OhlcvBar]) -> IbFormationOrder {
+    let mut hi = f64::NEG_INFINITY;
+    let mut lo = f64::INFINITY;
+    let mut hi_idx = 0usize;
+    let mut lo_idx = 0usize;
+    for (idx, bar) in ib.iter().enumerate() {
+        if bar.high > hi {
+            hi = bar.high;
+            hi_idx = idx;
+        }
+        if bar.low < lo {
+            lo = bar.low;
+            lo_idx = idx;
+        }
+    }
+    if lo_idx < hi_idx {
+        IbFormationOrder::LowFirst
+    } else if hi_idx < lo_idx {
+        IbFormationOrder::HighFirst
+    } else {
+        IbFormationOrder::SameBarTie
+    }
+}
+pub fn format_date_key(date_key: i64) -> String {
+    let (y, m, d) = civil_from_days(date_key);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+pub fn compute_formation_order_stats(
+    report: &IbStatsReport,
+    break_rule: BreakRule,
+) -> FormationOrderOutcomeStats {
+    let mut out = FormationOrderOutcomeStats {
+        break_rule,
+        overall_total: report.days.len(),
+        last_date_key: report.days.first().map(|d| d.date_key),
+        first_date_key: report.days.last().map(|d| d.date_key),
+        latest: report.days.first().map(|d| IbLatestSession {
+            date_key: d.date_key,
+            formation_order: d.formation_order,
+            ib_high: d.ib_high,
+            ib_low: d.ib_low,
+            ib_range: d.ib_range,
+            outcome: d.outcome,
+        }),
+        ..Default::default()
+    };
+    for day in &report.days {
+        let bucket = match day.formation_order {
+            IbFormationOrder::LowFirst => &mut out.low_first,
+            IbFormationOrder::HighFirst => &mut out.high_first,
+            IbFormationOrder::SameBarTie => &mut out.same_bar_tie,
+        };
+        bucket.record(day.outcome);
+    }
+    out
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IbColor {
     Green,
@@ -92,6 +278,7 @@ pub struct IbDayRow {
     pub ib_range: f64,
     pub outcome: IbOutcome,
     pub color: IbColor,
+    pub formation_order: IbFormationOrder,
     pub first_break: Option<BreakSide>,
     pub ext_05x: bool,
     pub ext_10x: bool,
@@ -376,7 +563,29 @@ pub fn compute_ib_stats(
     ib_bars: usize,
     weekday: Option<Weekday>,
 ) -> IbStatsReport {
-    compute_ib_stats_inner(bars, session, ib_bars, weekday, None)
+    compute_ib_stats_inner(bars, session, ib_bars, weekday, None, BreakRule::ByClose)
+}
+
+/// Computes IB statistics using the selected [`BreakRule`] (`ByClose` or `ByWick`).
+pub fn compute_ib_stats_with_rule(
+    bars: &[OhlcvBar],
+    session: IbSession,
+    ib_bars: usize,
+    weekday: Option<Weekday>,
+    break_rule: BreakRule,
+) -> IbStatsReport {
+    compute_ib_stats_inner(bars, session, ib_bars, weekday, None, break_rule)
+}
+
+/// Computes IB Report #1 (formation order → outcome breakdown) directly over UTC bars.
+pub fn compute_ib_formation_report(
+    bars: &[OhlcvBar],
+    session: IbSession,
+    ib_bars: usize,
+    break_rule: BreakRule,
+) -> FormationOrderOutcomeStats {
+    let report = compute_ib_stats_with_rule(bars, session, ib_bars, None, break_rule);
+    compute_formation_order_stats(&report, break_rule)
 }
 
 /// Computes IB outcomes against optional NY-day keyed symmetric stretch values.
@@ -388,7 +597,14 @@ pub fn compute_ib_stats_with_stretch(
     weekday: Option<Weekday>,
     stretches: &[(i64, f64)],
 ) -> IbStatsReport {
-    compute_ib_stats_inner(bars, session, ib_bars, weekday, Some(stretches))
+    compute_ib_stats_inner(
+        bars,
+        session,
+        ib_bars,
+        weekday,
+        Some(stretches),
+        BreakRule::ByClose,
+    )
 }
 
 fn compute_ib_stats_inner(
@@ -397,6 +613,7 @@ fn compute_ib_stats_inner(
     ib_bars: usize,
     weekday: Option<Weekday>,
     stretches: Option<&[(i64, f64)]>,
+    break_rule: BreakRule,
 ) -> IbStatsReport {
     let mut rows = bars
         .iter()
@@ -458,23 +675,43 @@ fn compute_ib_stats_inner(
                         t > local_day(ib[n - 1].timestamp, session).1 && t < end
                     })
                     .collect::<Vec<_>>();
-                let up = post.iter().any(|b| b.close > trigger_high);
-                let down = post.iter().any(|b| b.close < trigger_low);
+                let (up, down, first_break) = match break_rule {
+                    BreakRule::ByClose => {
+                        let up = post.iter().any(|b| b.close > trigger_high);
+                        let down = post.iter().any(|b| b.close < trigger_low);
+                        let first = post.iter().find_map(|b| {
+                            if b.close > trigger_high {
+                                Some(BreakSide::Up)
+                            } else if b.close < trigger_low {
+                                Some(BreakSide::Down)
+                            } else {
+                                None
+                            }
+                        });
+                        (up, down, first)
+                    }
+                    BreakRule::ByWick => {
+                        let up = post.iter().any(|b| b.high > trigger_high);
+                        let down = post.iter().any(|b| b.low < trigger_low);
+                        let first = post.iter().find_map(|b| {
+                            if b.high > trigger_high {
+                                Some(BreakSide::Up)
+                            } else if b.low < trigger_low {
+                                Some(BreakSide::Down)
+                            } else {
+                                None
+                            }
+                        });
+                        (up, down, first)
+                    }
+                };
                 let outcome = match (up, down) {
                     (false, false) => IbOutcome::NoBreak,
                     (true, false) => IbOutcome::SingleUp,
                     (false, true) => IbOutcome::SingleDown,
                     _ => IbOutcome::DoubleBreak,
                 };
-                let first_break = post.iter().find_map(|b| {
-                    if b.close > trigger_high {
-                        Some(BreakSide::Up)
-                    } else if b.close < trigger_low {
-                        Some(BreakSide::Down)
-                    } else {
-                        None
-                    }
-                });
+                let formation_order = classify_formation_order(&ib);
                 let ext = |k: f64| {
                     post.iter()
                         .any(|b| b.high >= hi + k * range || b.low <= lo - k * range)
@@ -495,6 +732,7 @@ fn compute_ib_stats_inner(
                             } else {
                                 IbColor::Doji
                             },
+                            formation_order,
                             first_break,
                             ext_05x: ext(0.5),
                             ext_10x: ext(1.),
@@ -725,6 +963,7 @@ mod tests {
             ib_range: range,
             outcome,
             color: IbColor::Green,
+            formation_order: IbFormationOrder::SameBarTie,
             first_break,
             ext_05x: false,
             ext_10x,
@@ -887,5 +1126,115 @@ mod tests {
             );
             assert_eq!(r.total_days, 1, "{session:?} {month}");
         }
+    }
+
+    #[test]
+    fn formation_order_classifies_low_first_high_first_and_same_bar_tie() {
+        // Low formed on bar 0, high formed on bar 1 -> LowFirst (Bullish IB)
+        let low_first = [
+            b(ts(2026, 1, 5, 14, 30), 10.5, 9.0, 10.0),
+            b(ts(2026, 1, 5, 14, 35), 11.5, 9.5, 11.0),
+        ];
+        assert_eq!(
+            classify_formation_order(&low_first),
+            IbFormationOrder::LowFirst
+        );
+        assert_eq!(IbFormationOrder::LowFirst.label(), "Bullish IB");
+
+        // High formed on bar 0, low formed on bar 1 -> HighFirst (Bearish IB)
+        let high_first = [
+            b(ts(2026, 1, 5, 14, 30), 11.5, 9.5, 10.0),
+            b(ts(2026, 1, 5, 14, 35), 10.5, 8.5, 9.0),
+        ];
+        assert_eq!(
+            classify_formation_order(&high_first),
+            IbFormationOrder::HighFirst
+        );
+        assert_eq!(IbFormationOrder::HighFirst.label(), "Bearish IB");
+
+        // Both extremes on bar 0 (even when repeated later) -> SameBarTie (first occurrence)
+        let same_bar = [
+            b(ts(2026, 1, 5, 14, 30), 12.0, 8.0, 10.0),
+            b(ts(2026, 1, 5, 14, 35), 12.0, 8.0, 10.5),
+        ];
+        assert_eq!(
+            classify_formation_order(&same_bar),
+            IbFormationOrder::SameBarTie
+        );
+
+        // Low ties on bar 0 and bar 1 (first occurrence = 0), high on bar 2 -> LowFirst
+        let tie_low_earlier = [
+            b(ts(2026, 1, 5, 14, 30), 10.5, 8.0, 10.0),
+            b(ts(2026, 1, 5, 14, 35), 10.8, 8.0, 10.2),
+            b(ts(2026, 1, 5, 14, 40), 12.0, 9.0, 11.0),
+        ];
+        assert_eq!(
+            classify_formation_order(&tie_low_earlier),
+            IbFormationOrder::LowFirst
+        );
+    }
+
+    #[test]
+    fn formation_order_percentages_sum_to_100_and_empty_buckets_are_zero() {
+        let empty = compute_ib_formation_report(&[], IbSession::NewYork, 2, BreakRule::ByClose);
+        assert_eq!(empty.overall_total, 0);
+        assert_eq!(empty.low_first.single_up_pct(), 0.0);
+        assert_eq!(empty.high_first.single_down_pct(), 0.0);
+        assert_eq!(empty.same_bar_tie.no_break_pct(), 0.0);
+        assert!(empty.latest.is_none());
+
+        // 4 LowFirst sessions covering all 4 outcomes (Mon..Thu 2026-01-05..08)
+        let mut bars = Vec::new();
+        let make_day = |d: i64, post: &[(i64, f64, f64, f64)]| {
+            let mut v = vec![
+                b(ts(2026, 1, d, 14, 30), 10.5, 9.0, 10.0),
+                b(ts(2026, 1, d, 14, 35), 11.0, 9.5, 10.5),
+            ];
+            for &(m, h, l, c) in post {
+                v.push(b(ts(2026, 1, d, 14, m), h, l, c));
+            }
+            v
+        };
+        bars.extend(make_day(5, &[(40, 12.0, 9.5, 11.5)])); // SingleUp
+        bars.extend(make_day(6, &[(40, 10.5, 8.0, 8.5)])); // SingleDown
+        bars.extend(make_day(
+            7,
+            &[(40, 12.0, 9.5, 11.5), (45, 10.5, 8.0, 8.5)],
+        )); // DoubleBreak
+        bars.extend(make_day(8, &[(40, 10.8, 9.2, 10.0)])); // NoBreak
+
+        let stats = compute_ib_formation_report(&bars, IbSession::NewYork, 2, BreakRule::ByClose);
+        assert_eq!(stats.overall_total, 4);
+        assert_eq!(stats.low_first.total, 4);
+        assert_eq!(stats.high_first.total, 0);
+        assert_eq!(stats.same_bar_tie.total, 0);
+
+        let sum = stats.low_first.single_up_pct()
+            + stats.low_first.single_down_pct()
+            + stats.low_first.double_break_pct()
+            + stats.low_first.no_break_pct();
+        assert!((sum - 100.0).abs() < 1e-9);
+        assert_eq!(stats.high_first.single_up_pct(), 0.0);
+        assert!(!stats.high_first.single_up_pct().is_nan());
+        assert_eq!(stats.first_date_key, Some(days_from_civil(2026, 1, 5)));
+        assert_eq!(stats.last_date_key, Some(days_from_civil(2026, 1, 8)));
+        assert_eq!(
+            stats.latest.map(|l| (l.formation_order, l.outcome)),
+            Some((IbFormationOrder::LowFirst, IbOutcome::NoBreak))
+        );
+    }
+
+    #[test]
+    fn formation_order_by_close_vs_by_wick_differs_on_wick_breakout() {
+        // Post bar wicks above IB high (11.5 > 11.0) and below IB low (8.5 < 9.0),
+        // but closes inside the IB range (10.0).
+        let bars = day(&[(40, 11.5, 8.5, 10.0)]);
+        let by_close =
+            compute_ib_formation_report(&bars, IbSession::NewYork, 2, BreakRule::ByClose);
+        let by_wick = compute_ib_formation_report(&bars, IbSession::NewYork, 2, BreakRule::ByWick);
+        assert_eq!(by_close.same_bar_tie.no_break, 1);
+        assert_eq!(by_close.same_bar_tie.double_break, 0);
+        assert_eq!(by_wick.same_bar_tie.no_break, 0);
+        assert_eq!(by_wick.same_bar_tie.double_break, 1);
     }
 }
