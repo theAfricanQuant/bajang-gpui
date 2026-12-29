@@ -2101,6 +2101,13 @@ impl BajangApp {
         let Some(viewer) = self.backtest_viewer.as_ref() else {
             return div();
         };
+        let show_legend = viewer.chart_payload.is_some() && viewer.show_quant_overlays;
+        let strategy_id = viewer.snapshot.strategy_id.as_str();
+        let legend = if show_legend {
+            Some(self.render_backtest_viewer_legend(strategy_id))
+        } else {
+            None
+        };
         let header = self.render_backtest_viewer_header(&viewer.snapshot, cx);
         let chart_view = render_readonly_backtest_chart(
             ReadOnlyBacktestChartProps {
@@ -2232,6 +2239,51 @@ impl BajangApp {
             .overflow_hidden()
             .child(header)
             .child(chart_view)
+            .when_some(legend, |el, strip| el.child(strip))
+    }
+
+    fn render_backtest_viewer_legend(&self, strategy_id: &str) -> Div {
+        let items = quant_overlays::legend_items_for_strategy(strategy_id);
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .text_size(px(11.))
+            .whitespace_nowrap()
+            .child(
+                div()
+                    .text_color(MUTED)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Legend"),
+            );
+        for (idx, item) in items.into_iter().enumerate() {
+            if idx > 0 {
+                row = row.child(div().text_color(MUTED).child("·"));
+            }
+            row = row.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_color(item.color)
+                            .font_weight(FontWeight::BOLD)
+                            .child(item.symbol),
+                    )
+                    .child(div().text_color(TEXT).child(item.label)),
+            );
+        }
+        row
     }
 
     fn render_backtest_viewer_header(
