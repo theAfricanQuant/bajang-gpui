@@ -39,13 +39,13 @@ use crate::overlays::{
     StudyOverlayStyle, DEFAULT_IB_BARS,
 };
 
-fn latest_overlays_by_session<'a>(
-    overlays: &'a [crate::overlays::IbOverlay],
+fn latest_overlays_by_session(
+    overlays: &[crate::overlays::IbOverlay],
     london_enabled: bool,
     new_york_enabled: bool,
 ) -> (
-    Option<&'a crate::overlays::IbOverlay>,
-    Option<&'a crate::overlays::IbOverlay>,
+    Option<&crate::overlays::IbOverlay>,
+    Option<&crate::overlays::IbOverlay>,
 ) {
     let latest_for = |session: &str, enabled: bool| {
         enabled
@@ -220,6 +220,9 @@ pub enum IndicatorAction {
 
 /// Paints a smooth line series on the canvas using `PathBuilder::stroke`,
 /// skipping `None` / non-finite gaps without panicking.
+// Plot-geometry scalars (plot bounds, slot width, color) are all distinct
+// paint inputs; a params struct would not simplify the call sites.
+#[allow(clippy::too_many_arguments)]
 fn paint_series_line(
     window: &mut Window,
     values: &[Option<f64>],
@@ -740,15 +743,18 @@ pub struct ChartState {
     stashed_live: Option<(Vec<Bar>, DataSource, Option<String>, bool)>,
 }
 
+/// Per-study render cache entry: computed data keyed by study key.
+type RenderCacheMap<T> = HashMap<String, Rc<T>>;
+
 #[derive(Default)]
 struct ChartRenderCache {
     bars: Option<(u64, Rc<Vec<Bar>>)>,
     raw_m5: Option<(u64, Rc<Vec<Bar>>)>,
-    overlays: HashMap<String, Rc<OverlayComputation>>,
-    extra: HashMap<String, Rc<ExtraStudyData>>,
-    indicators: HashMap<String, Rc<IndicatorRenderData>>,
-    stretches: HashMap<String, Rc<Vec<(i64, Option<f64>)>>>,
-    breakouts: HashMap<String, Rc<Vec<crate::overlays::BreakoutSegment>>>,
+    overlays: RenderCacheMap<OverlayComputation>,
+    extra: RenderCacheMap<ExtraStudyData>,
+    indicators: RenderCacheMap<IndicatorRenderData>,
+    stretches: RenderCacheMap<Vec<(i64, Option<f64>)>>,
+    breakouts: RenderCacheMap<Vec<crate::overlays::BreakoutSegment>>,
 }
 
 const MAX_RENDER_CACHE_ENTRIES: usize = 64;
@@ -1282,9 +1288,8 @@ fn drawing_rail_icon(tool: DrawingTool) -> impl IntoElement {
             ) {
                 for (dx, dy) in if tool == DrawingTool::Trendline {
                     vec![(3., 16.), (17., 4.)]
-                } else if tool == DrawingTool::VLine {
-                    vec![(10., 10.)]
                 } else {
+                    // VLine and HLine both render as a single centered handle.
                     vec![(10., 10.)]
                 } {
                     window.paint_quad(fill(

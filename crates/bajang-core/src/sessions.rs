@@ -359,7 +359,7 @@ mod tests {
     fn london_windows_follow_dst() {
         for (d, start, end) in [(15, 7 * 60, 15 * 60 + 29), (15, 8 * 60, 16 * 60 + 29)] {
             let month = if start == 420 { 7 } else { 12 };
-            let day = if month == 7 { d } else { d };
+            let day = d;
             assert!(has_at(
                 days_from_civil(2026, month, day),
                 MarketSession::London,

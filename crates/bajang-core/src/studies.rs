@@ -74,7 +74,9 @@ pub struct IbMeasurement {
 pub enum ResolvedStudy {
     Available {
         study_key: String,
-        study: Study,
+        // Boxed to keep the variant size close to `Unavailable` (see
+        // clippy::large_enum_variant); `Study` is large and only read here.
+        study: Box<Study>,
         summary: StudySummary,
     },
     Unavailable {
@@ -190,7 +192,7 @@ pub fn resolve_study(market_id: &str, setup_id: &str, session_id: &str, window_i
     let summary = compute_study_summary(&study);
     ResolvedStudy::Available {
         study_key: key,
-        study,
+        study: Box::new(study),
         summary,
     }
 }
@@ -351,19 +353,6 @@ pub fn august_new_york_study() -> Study {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn row(date: &str, ib_high: f64, ib_low: f64, post_high: f64, post_low: f64, outcome: Outcome, half: bool) -> SessionRow {
-        SessionRow {
-            date: date.into(),
-            ib_high: Some(ib_high),
-            ib_low: Some(ib_low),
-            post_high: Some(post_high),
-            post_low: Some(post_low),
-            outcome,
-            reached_half_ib_ext: Some(half),
-            excluded_reason: None,
-        }
-    }
 
     #[test]
     fn june_fixture_summary_matches_js() {
