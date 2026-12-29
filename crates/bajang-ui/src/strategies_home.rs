@@ -1465,6 +1465,7 @@ pub fn show_gold_box_workspace(state: &StrategiesHomeState) -> bool {
 
 /// Returns `true` when the `Fortress M5 Terminal` 11-market IB scanner should render.
 /// Only visible inside the focused `Initial Balance` workspace.
+#[cfg(test)]
 pub fn show_fortress_terminal(state: &StrategiesHomeState) -> bool {
     show_ib_workspace(state)
 }

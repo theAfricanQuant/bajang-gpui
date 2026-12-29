@@ -12,7 +12,7 @@ mod stats_view;
 mod strategies_home;
 mod theme;
 
-use bajang_core::ib_stats::{compute_ib_by_color, compute_ib_stats, IbSession, Weekday};
+use bajang_core::ib_stats::{IbSession, Weekday};
 use bajang_core::quant_contract::ChartPayload;
 use bajang_core::quant_sidecar::QuantSidecar;
 use bajang_core::storage::{
@@ -52,7 +52,7 @@ use strategies_home::{
     format_adx_slice_label, format_compact_count_label, format_k_pill, format_param_pills,
     format_strategy_category_label, launch_screen_strategies,
     metric_direction_arrow, normalize_ib_terminology, offline_card, param_chips_row,
-    run_button_label, should_show_runner, show_fortress_terminal, show_gold_box_workspace,
+    run_button_label, should_show_runner, show_gold_box_workspace,
     show_ib_workspace, show_vb_workspace, verdict_badge, verdict_badge_muted, AdxSmaFilterMode,
     BasePrice, CostMode, DecomposeRunState, EquityView, ExitMode, FilterRunState, FilterStage,
     MetricDirection, MetricPolarity, OffsetMode, ParamPillTone, QuantChartSnapshot,
@@ -426,21 +426,6 @@ enum Status {
 }
 
 const R_PRESETS: [f64; 6] = [-1.0, -0.5, 0.5, 1.0, 1.5, 2.0];
-const SCANNER_MARKET_WIDTH: f32 = 138.0;
-const SCANNER_SAMPLE_WIDTH: f32 = 72.0;
-const SCANNER_AVG_IB_WIDTH: f32 = 78.0;
-const SCANNER_OUTCOME_WIDTH: f32 = 142.0;
-const SCANNER_DOUBLE_BREAK_WIDTH: f32 = 88.0;
-const SCANNER_COLOR_WIDTH: f32 = 136.0;
-const SCANNER_ACTIONS_WIDTH: f32 = 116.0;
-const SCANNER_TABLE_WIDTH: f32 = SCANNER_MARKET_WIDTH
-    + SCANNER_SAMPLE_WIDTH
-    + SCANNER_AVG_IB_WIDTH
-    + SCANNER_OUTCOME_WIDTH
-    + SCANNER_DOUBLE_BREAK_WIDTH
-    + SCANNER_COLOR_WIDTH
-    + SCANNER_ACTIONS_WIDTH
-    + 26.0;
 
 struct SimpleTooltip(&'static str);
 
@@ -5780,348 +5765,6 @@ impl BajangApp {
 
     fn render_home(&mut self, cx: &mut Context<Self>) -> Div {
         let strategies_section = self.render_strategies_section(cx);
-        if !show_fortress_terminal(&self.strategies_home) {
-            return div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .min_h_0()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .id("home-scanner-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .gap_4()
-                        .overflow_y_scroll()
-                        .child(strategies_section),
-                );
-        }
-        let session = self.stats_state.session;
-        let window = self.stats_state.window;
-        let sessions = [IbSession::Asian, IbSession::London, IbSession::NewYork]
-            .into_iter()
-            .fold(div().flex().flex_row().gap_1(), |row, choice| {
-                let selected = session == choice;
-                let listener = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.stats_state.session = choice;
-                    cx.notify();
-                });
-                row.child(
-                    div()
-                        .id(format!("scanner-session-{}", choice.label()))
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .whitespace_nowrap()
-                        .cursor_pointer()
-                        .text_xs()
-                        .bg(if selected { ACCENT } else { ROW_ALT })
-                        .text_color(if selected { ACCENT_DARK } else { TEXT })
-                        .child(choice.label())
-                        .on_click(listener),
-                )
-            });
-        let windows = [
-            ("6m", StatsWindow::SixMonths),
-            ("1y", StatsWindow::OneYear),
-            ("3y", StatsWindow::ThreeYears),
-        ]
-        .into_iter()
-        .fold(div().flex().flex_row().gap_1(), |row, (label, choice)| {
-            let selected = window == choice;
-            let listener = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.stats_state.window = choice;
-                cx.notify();
-            });
-            row.child(
-                div()
-                    .id(format!("scanner-window-{label}"))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .text_xs()
-                    .bg(if selected { ACCENT } else { ROW_ALT })
-                    .text_color(if selected { ACCENT_DARK } else { TEXT })
-                    .child(label)
-                    .on_click(listener),
-            )
-        });
-        let scan_all = cx.listener(|this, _: &ClickEvent, _, cx| {
-            let window = this.stats_state.window;
-            for idx in 0..FORTRESS_ASSETS.len() {
-                this.scan_market(idx, window, cx);
-            }
-        });
-        let header = [
-            ("Market", SCANNER_MARKET_WIDTH),
-            ("Sample", SCANNER_SAMPLE_WIDTH),
-            ("Avg IB", SCANNER_AVG_IB_WIDTH),
-            ("Most Likely Outcome", SCANNER_OUTCOME_WIDTH),
-            ("Double Break", SCANNER_DOUBLE_BREAK_WIDTH),
-            ("Bullish / Bearish IB", SCANNER_COLOR_WIDTH),
-            ("Actions", SCANNER_ACTIONS_WIDTH),
-        ]
-        .into_iter()
-        .fold(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .px_3()
-                .py_2()
-                .bg(ROW_ALT)
-                .rounded_md(),
-            |row, (label, width)| {
-                row.child(
-                    div()
-                        .w(px(width))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(MUTED)
-                        .child(label),
-                )
-            },
-        );
-        let rows = FORTRESS_ASSETS.iter().enumerate().fold(
-            div().flex().flex_col().gap_1(),
-            |list, (idx, asset)| {
-                let cell_data = self.stats_state.cached_bars(idx, window).map(|bars| {
-                    if bars.is_empty() {
-                        None
-                    } else {
-                        let report = compute_ib_stats(bars, session, self.chart.ib_bars, None);
-                        let color = compute_ib_by_color(&report);
-                        Some((report, color))
-                    }
-                });
-                let loading = self.scanner_loading.contains(&(idx, window));
-                let needs_load = cell_data.is_none()
-                    && !loading
-                    && !self.stats_state.has_cached_result(idx, window);
-                let mut row = div()
-                    .id(format!("scanner-row-{}", asset.symbol))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .bg(CARD)
-                    .border_1()
-                    .border_color(BORDER);
-                row = row.child(
-                    div()
-                        .w(px(SCANNER_MARKET_WIDTH))
-                        .flex_shrink_0()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(TEXT)
-                                .child(asset.symbol),
-                        )
-                        .child(div().text_xs().text_color(MUTED).child(asset.label)),
-                );
-                let (sample, avg, outcome, double, split) = match cell_data {
-                    Some(Some((report, color))) => {
-                        let likely = scanner_likely_outcome(&report);
-                        let likely_color = match likely {
-                            "Single Up" => UP_FG,
-                            "Single Down" => DOWN_FG,
-                            "Double Break" => WARN_FG,
-                            _ => NEUTRAL_FG,
-                        };
-                        (
-                            format!("{} days", report.total_days),
-                            format_scanner_range(report.avg_ib_range),
-                            (likely.to_string(), likely_color),
-                            stats_view::pct_str(report.double_break, report.total_days),
-                            format!("{} / {}", color.green.total, color.red.total),
-                        )
-                    }
-                    Some(None) => (
-                        "0".into(),
-                        "—".into(),
-                        ("No data".into(), MUTED),
-                        "—".into(),
-                        "—".into(),
-                    ),
-                    None if loading => (
-                        "Loading".into(),
-                        "—".into(),
-                        ("—".into(), MUTED),
-                        "—".into(),
-                        "—".into(),
-                    ),
-                    None if self.stats_state.has_cached_result(idx, window) => (
-                        "—".into(),
-                        "—".into(),
-                        ("Unavailable".into(), WARN_FG),
-                        "—".into(),
-                        "—".into(),
-                    ),
-                    None => (
-                        "—".into(),
-                        "—".into(),
-                        ("Load".into(), MUTED),
-                        "—".into(),
-                        "—".into(),
-                    ),
-                };
-                row = row.child(
-                    div()
-                        .w(px(SCANNER_SAMPLE_WIDTH))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(TEXT)
-                        .child(sample),
-                );
-                row = row.child(
-                    div()
-                        .w(px(SCANNER_AVG_IB_WIDTH))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(TEXT)
-                        .child(avg),
-                );
-                row = row.child(
-                    div().w(px(SCANNER_OUTCOME_WIDTH)).flex_shrink_0().child(
-                        div()
-                            .id(format!("scanner-load-{}", asset.symbol))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .bg(ROW_ALT)
-                            .text_color(outcome.1)
-                            .child(outcome.0)
-                            .when(needs_load, |el| {
-                                let listener = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    this.scan_market(idx, window, cx);
-                                });
-                                el.cursor_pointer().on_click(listener)
-                            }),
-                    ),
-                );
-                row = row.child(
-                    div()
-                        .w(px(SCANNER_DOUBLE_BREAK_WIDTH))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(TEXT)
-                        .child(double),
-                );
-                row = row.child(
-                    div()
-                        .w(px(SCANNER_COLOR_WIDTH))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(TEXT)
-                        .child(split),
-                );
-                let chart_listener = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    if nav_rail::safe_asset(idx).is_none() {
-                        return;
-                    }
-                    if this.chart.symbol_index != idx || this.stats_state.asset_idx != idx {
-                        this.apply_asset_session(idx);
-                    }
-                    this.chart.symbol_index = idx;
-                    this.stats_state.asset_idx = idx;
-                    this.stats_state.window = window;
-                    this.chart.clear_raw_m5();
-                    this.chart.viewport.reset();
-                    this.center_view = AppView::Chart;
-                    (this.studies_open, this.journal_open) =
-                        default_sidebars_for_view(this.center_view);
-                    this.trigger_chart_fetch(false, cx);
-                    cx.notify();
-                });
-                let stats_listener = cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    if nav_rail::safe_asset(idx).is_none() {
-                        return;
-                    }
-                    if this.chart.symbol_index != idx || this.stats_state.asset_idx != idx {
-                        this.apply_asset_session(idx);
-                    }
-                    this.chart.symbol_index = idx;
-                    this.stats_state.asset_idx = idx;
-                    this.stats_state.window = window;
-                    this.chart.clear_raw_m5();
-                    this.chart.viewport.reset();
-                    this.center_view = AppView::Stats;
-                    (this.studies_open, this.journal_open) =
-                        default_sidebars_for_view(this.center_view);
-                    this.scan_market(idx, window, cx);
-                    this.trigger_chart_fetch(false, cx);
-                    cx.notify();
-                });
-                let actions = div()
-                    .w(px(SCANNER_ACTIONS_WIDTH))
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_row()
-                    .gap_1()
-                    .child(
-                        div()
-                            .id(format!("scanner-chart-{}", asset.symbol))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(ROW_ALT)
-                            .text_xs()
-                            .text_color(TEXT)
-                            .child("Chart")
-                            .on_click(chart_listener),
-                    )
-                    .child(
-                        div()
-                            .id(format!("scanner-stats-{}", asset.symbol))
-                            .px_2()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .bg(ROW_ALT)
-                            .text_xs()
-                            .text_color(TEXT)
-                            .child("Stats")
-                            .on_click(stats_listener),
-                    );
-                row = row.child(actions);
-                list.child(row)
-            },
-        );
-        let heading = div()
-            .text_xl()
-            .font_weight(FontWeight::BOLD)
-            .child("Bàjāng · Fortress M5 Terminal")
-            .child(div().mt_1().text_sm().text_color(MUTED).child(format!(
-                "{} Fortress markets · local Parquet · rule: by close",
-                nav_rail::market_count()
-            )));
-        let scan_button = div()
-            .id("scanner-scan-all")
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .cursor_pointer()
-            .bg(ACCENT)
-            .text_xs()
-            .font_weight(FontWeight::BOLD)
-            .text_color(ACCENT_DARK)
-            .child("Scan all")
-            .on_click(scan_all);
         div()
             .flex_1()
             .flex()
@@ -6137,26 +5780,7 @@ impl BajangApp {
                     .flex_col()
                     .gap_4()
                     .overflow_y_scroll()
-                    .child(strategies_section)
-                    .child(heading)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_3()
-                            .child(div().text_xs().text_color(MUTED).child("Session"))
-                            .child(sessions)
-                            .child(div().ml_2().text_xs().text_color(MUTED).child("Window"))
-                            .child(windows)
-                            .child(scan_button),
-                    )
-                    .child(
-                        div()
-                            .id("scanner-horizontal-scroll")
-                            .w_full()
-                            .overflow_x_scroll()
-                            .child(div().w(px(SCANNER_TABLE_WIDTH)).child(header).child(rows)),
-                    ),
+                    .child(strategies_section),
             )
     }
 
@@ -7993,6 +7617,7 @@ impl Render for BajangApp {
     }
 }
 
+#[cfg(test)]
 fn scanner_likely_outcome(report: &bajang_core::ib_stats::IbStatsReport) -> &'static str {
     if report.total_days == 0 {
         return "No data";
@@ -8011,6 +7636,7 @@ fn scanner_likely_outcome(report: &bajang_core::ib_stats::IbStatsReport) -> &'st
         .unwrap_or("No data")
 }
 
+#[cfg(test)]
 fn format_scanner_range(value: f64) -> String {
     if value.is_finite() {
         format!("{value:.2}")

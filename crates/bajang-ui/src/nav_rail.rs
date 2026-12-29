@@ -9,6 +9,7 @@ pub enum AppView {
     Stats,
 }
 
+#[cfg(test)]
 pub fn market_count() -> usize {
     FORTRESS_ASSETS.len()
 }

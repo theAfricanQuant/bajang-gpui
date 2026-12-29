@@ -450,17 +450,6 @@ impl Default for StatsState {
     }
 }
 impl StatsState {
-    pub fn cached_bars(&self, asset_idx: usize, window: StatsWindow) -> Option<&[OhlcvBar]> {
-        let key = CacheKey {
-            asset_idx: asset_idx.min(FORTRESS_ASSETS.len() - 1),
-            window: window.into(),
-        };
-        self.cache
-            .get(&key)
-            .and_then(|r| r.as_ref().ok())
-            .map(Vec::as_slice)
-    }
-
     pub fn has_cached_result(&self, asset_idx: usize, window: StatsWindow) -> bool {
         let key = CacheKey {
             asset_idx: asset_idx.min(FORTRESS_ASSETS.len() - 1),
