@@ -50,15 +50,15 @@ use strategies_home::{
     extract_report_metrics, extract_robustness_stats, filter_and_sort_reports,
     filter_comparison_badge, filter_comparison_verdict, filter_lab_cta_label, filter_stage_badge,
     format_adx_slice_label, format_compact_count_label, format_k_pill, format_param_pills,
-    format_stop_r_pill, format_strategy_category_label, launch_screen_strategies,
+    format_strategy_category_label, launch_screen_strategies,
     metric_direction_arrow, normalize_ib_terminology, offline_card, param_chips_row,
     run_button_label, should_show_runner, show_fortress_terminal, show_gold_box_workspace,
     show_ib_workspace, show_vb_workspace, verdict_badge, verdict_badge_muted, AdxSmaFilterMode,
     BasePrice, CostMode, DecomposeRunState, EquityView, ExitMode, FilterRunState, FilterStage,
-    IbMode, MetricDirection, MetricPolarity, OffsetMode, ParamPillTone, QuantChartSnapshot,
+    MetricDirection, MetricPolarity, OffsetMode, ParamPillTone, QuantChartSnapshot,
     ReportSort, RunMode, RunState, SidecarLoadState, StrategiesHomeState, StudyMatch,
     TradeDirection, ADX_SMA_PERIODS, ATR_WINDOWS, GOLD_BOX_RULE_PILLS, GOLD_BOX_TICKER,
-    IB_BARS_OPTIONS, MAX_BARS_OPTIONS, OFFSET_K_VALUES, STOP_R_OPTIONS, WEEKDAYS,
+    MAX_BARS_OPTIONS, OFFSET_K_VALUES, WEEKDAYS,
 };
 use theme::*;
 
@@ -4082,6 +4082,10 @@ impl BajangApp {
             return self.render_gold_box_workspace(cx);
         }
 
+        if show_ib {
+            return self.render_ib_workspace(cx);
+        }
+
         let back_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
             this.strategies_home.back_to_strategies();
             cx.notify();
@@ -5225,172 +5229,10 @@ impl BajangApp {
             );
         }
 
-        if show_ib {
-            let cur_mode = self.strategies_home.ib_params.ib_mode;
-            let cur_bars = self.strategies_home.ib_params.ib_bars;
-            let cur_stop = self.strategies_home.ib_params.stop_r;
-            let mode_pills = IbMode::ALL.iter().copied().fold(
-                div().flex().flex_row().flex_wrap().items_center().gap_1(),
-                |row, mode| {
-                    let selected = cur_mode == mode;
-                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                        this.strategies_home.set_ib_mode(mode);
-                        cx.notify();
-                    });
-                    row.child(
-                        div()
-                            .id(format!("param-ib-mode-{}", mode.as_str()))
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if selected { ACCENT } else { ROW_ALT })
-                            .border_1()
-                            .border_color(if selected { ACCENT } else { BORDER })
-                            .text_color(if selected { ACCENT_DARK } else { MUTED })
-                            .child(mode.label())
-                            .on_click(listener),
-                    )
-                },
-            );
-            let bars_pills = IB_BARS_OPTIONS.iter().copied().fold(
-                div().flex().flex_row().flex_wrap().items_center().gap_1(),
-                |row, bars| {
-                    let selected = cur_bars == bars;
-                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                        this.strategies_home.set_ib_bars(bars);
-                        cx.notify();
-                    });
-                    row.child(
-                        div()
-                            .id(format!("param-ib-bars-{bars}"))
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if selected { ACCENT } else { ROW_ALT })
-                            .border_1()
-                            .border_color(if selected { ACCENT } else { BORDER })
-                            .text_color(if selected { ACCENT_DARK } else { MUTED })
-                            .child(bars.to_string())
-                            .on_click(listener),
-                    )
-                },
-            );
-            let stop_pills = STOP_R_OPTIONS.iter().copied().fold(
-                div().flex().flex_row().flex_wrap().items_center().gap_1(),
-                |row, stop_r| {
-                    let selected = (cur_stop - stop_r).abs() < f64::EPSILON;
-                    let label = format_stop_r_pill(stop_r);
-                    let id = format!("param-ib-stop-{}", label.replace('.', "_"));
-                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                        this.strategies_home.set_stop_r(stop_r);
-                        cx.notify();
-                    });
-                    row.child(
-                        div()
-                            .id(id)
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if selected { ACCENT } else { ROW_ALT })
-                            .border_1()
-                            .border_color(if selected { ACCENT } else { BORDER })
-                            .text_color(if selected { ACCENT_DARK } else { MUTED })
-                            .child(label)
-                            .on_click(listener),
-                    )
-                },
-            );
-            param_cards.push(
-                div()
-                    .id("params-panel-ib")
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_2p5()
-                    .rounded_lg()
-                    .bg(CARD)
-                    .border_1()
-                    .border_color(BORDER)
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(TEXT)
-                            .child("Initial Balance · Bullish IB / Bearish IB"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(MUTED)
-                                            .whitespace_nowrap()
-                                            .child("IB Mode"),
-                                    )
-                                    .child(mode_pills),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(MUTED)
-                                            .whitespace_nowrap()
-                                            .child("IB Bars"),
-                                    )
-                                    .child(bars_pills),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(MUTED)
-                                            .whitespace_nowrap()
-                                            .child("Stop (×R)"),
-                                    )
-                                    .child(stop_pills),
-                            ),
-                    ),
-            );
-        }
-
         let mut section = div()
             .flex()
             .flex_col()
             .gap_3()
-            .when(show_ib, |el| el.pb_4().border_b_1().border_color(BORDER))
             .child(heading);
 
         section = section.child(
@@ -5457,11 +5299,55 @@ impl BajangApp {
             section = section.child(customize_panel);
         }
 
-        if show_ib {
-            section = section.child(self.render_ib_report_section(cx));
-        }
-
         section.child(reports_block)
+    }
+
+    fn render_ib_workspace(&mut self, cx: &mut Context<Self>) -> Div {
+        let back_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+            this.strategies_home.back_to_strategies();
+            cx.notify();
+        });
+        let active_title = active_strategy_title(&self.strategies_home);
+        let heading = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_3()
+            .child(
+                div()
+                    .id("strategies-back")
+                    .px_2p5()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .whitespace_nowrap()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER)
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(TEXT)
+                    .hover(|s| s.border_color(ACCENT))
+                    .child("← Back to Strategies")
+                    .on_click(back_listener),
+            )
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(TEXT)
+                    .child(active_title),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pb_4()
+            .border_b_1()
+            .border_color(BORDER)
+            .child(heading)
+            .child(self.render_ib_report_section(cx))
     }
 
     fn render_gold_box_workspace(&mut self, cx: &mut Context<Self>) -> Div {
