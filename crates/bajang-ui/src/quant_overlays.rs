@@ -10,7 +10,7 @@ use bajang_core::quant_contract::{ChartBand, ChartMarker, ChartPayload, ChartSeg
 use gpui::*;
 
 use crate::overlays::{paint_dashed_hline, with_alpha};
-use crate::theme::{ACCENT, ACCENT_DARK, CARD, DOWN_FG, NEUTRAL_FG, TEXT, UP_FG, WARN_FG};
+use crate::theme::{ACCENT, ACCENT_DARK, DOWN_FG, NEUTRAL_FG, SCREENED_FG, UP_FG, WARN_FG};
 
 /// Base half-size (in pixels) of rendered entry/exit markers.
 pub const MARKER_RADIUS: f32 = 4.5;
@@ -76,7 +76,118 @@ pub enum MarkerSide {
     Long,
     Short,
     Exit,
+    Flip,
     Neutral,
+}
+
+/// A single symbol + label entry displayed in the read-only chart Legend strip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LegendItem {
+    pub symbol: &'static str,
+    pub label: &'static str,
+    pub color: Rgba,
+}
+
+/// Returns compact Legend entries matching the rendered symbols and line styles
+/// for the given strategy snapshot.
+pub fn legend_items_for_strategy(strategy_id: &str) -> Vec<LegendItem> {
+    if strategy_id == "initial_balance" {
+        vec![
+            LegendItem {
+                symbol: "▲",
+                label: "Long",
+                color: UP_FG,
+            },
+            LegendItem {
+                symbol: "▼",
+                label: "Short",
+                color: DOWN_FG,
+            },
+            LegendItem {
+                symbol: "◆",
+                label: "Exit",
+                color: WARN_FG,
+            },
+            LegendItem {
+                symbol: "◆",
+                label: "Flip",
+                color: SCREENED_FG,
+            },
+            LegendItem {
+                symbol: "━",
+                label: "IBH",
+                color: UP_FG,
+            },
+            LegendItem {
+                symbol: "━",
+                label: "IBL",
+                color: DOWN_FG,
+            },
+            LegendItem {
+                symbol: "┄",
+                label: "Q25/50/75",
+                color: NEUTRAL_FG,
+            },
+            LegendItem {
+                symbol: "┄",
+                label: "Ext",
+                color: ACCENT,
+            },
+            LegendItem {
+                symbol: "▮",
+                label: "IB Formation",
+                color: ACCENT,
+            },
+            LegendItem {
+                symbol: "▮",
+                label: "Bullish IB",
+                color: UP_FG,
+            },
+            LegendItem {
+                symbol: "▮",
+                label: "Bearish IB",
+                color: DOWN_FG,
+            },
+        ]
+    } else {
+        vec![
+            LegendItem {
+                symbol: "▲",
+                label: "Long",
+                color: UP_FG,
+            },
+            LegendItem {
+                symbol: "▼",
+                label: "Short",
+                color: DOWN_FG,
+            },
+            LegendItem {
+                symbol: "◆",
+                label: "Exit",
+                color: WARN_FG,
+            },
+            LegendItem {
+                symbol: "◆",
+                label: "Flip",
+                color: SCREENED_FG,
+            },
+            LegendItem {
+                symbol: "━",
+                label: "Base Price",
+                color: WARN_FG,
+            },
+            LegendItem {
+                symbol: "┄",
+                label: "Upper",
+                color: UP_FG,
+            },
+            LegendItem {
+                symbol: "┄",
+                label: "Lower",
+                color: DOWN_FG,
+            },
+        ]
+    }
 }
 
 /// Projected point marker ready for painting.
@@ -379,80 +490,6 @@ fn project_series(
     })
 }
 
-/// Axis-aligned bounding box used for lightweight vertical label collision nudging.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LabelRect {
-    pub x0: f32,
-    pub y0: f32,
-    pub x1: f32,
-    pub y1: f32,
-}
-
-impl LabelRect {
-    pub fn from_xywh(x: f32, y: f32, w: f32, h: f32) -> Self {
-        Self {
-            x0: x,
-            y0: y,
-            x1: x + w,
-            y1: y + h,
-        }
-    }
-
-    /// Returns `true` when two rectangles overlap with positive area.
-    pub fn overlaps(&self, other: &Self) -> bool {
-        self.x0 < other.x1 && self.x1 > other.x0 && self.y0 < other.y1 && self.y1 > other.y0
-    }
-}
-
-/// Nudges a label box vertically (alternating up/down by `h + 2.0`) until it does
-/// not overlap any previously placed label in `placed`, clamped inside
-/// `[plot_top, plot_bottom - h]`. Returns `None` without recording a rect when
-/// the plot height is smaller than `h`.
-pub fn place_label_non_overlapping(
-    placed: &mut Vec<LabelRect>,
-    x: f32,
-    desired_y: f32,
-    w: f32,
-    h: f32,
-    plot_top: f32,
-    plot_bottom: f32,
-) -> Option<f32> {
-    if !plot_top.is_finite()
-        || !plot_bottom.is_finite()
-        || !h.is_finite()
-        || h <= 0.0
-        || plot_bottom - plot_top < h
-    {
-        return None;
-    }
-    let max_y = plot_bottom - h;
-    let base_y = desired_y.clamp(plot_top, max_y);
-    let step = h + 2.0;
-
-    let candidate = LabelRect::from_xywh(x, base_y, w, h);
-    if !placed.iter().any(|r| r.overlaps(&candidate)) {
-        placed.push(candidate);
-        return Some(base_y);
-    }
-
-    // Alternate up/down around base_y within a bounded number of steps.
-    for ring in 1..=16_i32 {
-        let delta = ring as f32 * step;
-        for signed_delta in [-delta, delta] {
-            let y = (base_y + signed_delta).clamp(plot_top, max_y);
-            let cand = LabelRect::from_xywh(x, y, w, h);
-            if !placed.iter().any(|r| r.overlaps(&cand)) {
-                placed.push(cand);
-                return Some(y);
-            }
-        }
-    }
-
-    // Fallback when plot area is completely saturated: keep strictly clamped.
-    placed.push(candidate);
-    Some(base_y)
-}
-
 fn is_reversal_exit(marker: &DrawMarker) -> bool {
     marker.side == MarkerSide::Exit && marker.label.to_ascii_lowercase().contains("reversal")
 }
@@ -503,12 +540,12 @@ fn coalesce_reversal_markers(projected: Vec<(i64, DrawMarker)>) -> Vec<DrawMarke
             if let Some(entry_idx) = maybe_entry {
                 consumed[exit_idx] = true;
                 let entry_side = projected[entry_idx].1.side;
-                let (label, color) = match entry_side {
-                    MarkerSide::Long => ("Flip S→L", UP_FG),
-                    MarkerSide::Short => ("Flip L→S", DOWN_FG),
+                let label = match entry_side {
+                    MarkerSide::Long => "Flip S→L",
+                    MarkerSide::Short => "Flip L→S",
                     _ => unreachable!(),
                 };
-                flipped.insert(entry_idx, (label, entry_side, color));
+                flipped.insert(entry_idx, (label, MarkerSide::Flip, SCREENED_FG));
             }
         }
     }
@@ -659,7 +696,7 @@ pub fn visible_payload_prices(
 /// Paints translucent bands behind candlesticks.
 pub fn paint_quant_bands(
     window: &mut Window,
-    cx: &mut App,
+    _cx: &mut App,
     draw_list: &QuantOverlayDrawList,
     plot_top: f32,
     plot_height: f32,
@@ -701,38 +738,14 @@ pub fn paint_quant_bands(
             ),
             band.border,
         ));
-
-        if !band.label.is_empty() && w >= 36.0 && h >= 14.0 {
-            let label = SharedString::from(band.label.clone());
-            let run = TextRun {
-                len: label.len(),
-                font: font("sans-serif"),
-                color: with_alpha(band.label_color, 0.92).into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let line = window
-                .text_system()
-                .shape_line(label, px(9.5), &[run], None);
-            let ty = (y_top + 2.0).clamp(plot_top, (plot_bottom - 12.0).max(plot_top));
-            let _ = line.paint(
-                point(px(band.x0 + 4.0), px(ty)),
-                px(11.0),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        }
     }
 }
 
-/// Paints continuous line series, horizontal segments, and entry/exit markers
-/// above candlesticks.
+/// Paints continuous line series, horizontal segments, and pure geometric
+/// entry/exit/flip markers above candlesticks (no floating text labels).
 pub fn paint_quant_foreground(
     window: &mut Window,
-    cx: &mut App,
+    _cx: &mut App,
     draw_list: &QuantOverlayDrawList,
     plot_left: f32,
     plot_width: f32,
@@ -760,11 +773,7 @@ pub fn paint_quant_foreground(
         }
     }
 
-    // Track placed label bounding boxes across segments and markers in this paint pass.
-    let mut placed_labels: Vec<LabelRect> =
-        Vec::with_capacity(draw_list.segments.len() + draw_list.markers.len());
-
-    // 2. Horizontal segments
+    // 2. Horizontal segments (lines only; labels live in the Legend strip)
     for seg in &draw_list.segments {
         let thickness = if seg.dashed { 1.25 } else { 1.6 };
         if seg.dashed {
@@ -776,83 +785,81 @@ pub fn paint_quant_foreground(
                 seg.color,
             ));
         }
-
-        if !seg.label.is_empty() && seg.x1 - seg.x0 >= 20.0 {
-            let label_h = 12.0;
-            let est_w = (seg.label.chars().count() as f32 * 5.8 + 4.0).clamp(16.0, 140.0);
-            let lx = (seg.x0 + 3.0)
-                .clamp(plot_left + 1.0, (plot_right - est_w - 1.0).max(plot_left + 1.0));
-            let desired_ly = seg.y - label_h;
-            if let Some(ly) = place_label_non_overlapping(
-                &mut placed_labels,
-                lx,
-                desired_ly,
-                est_w,
-                label_h,
-                plot_top,
-                plot_bottom,
-            ) {
-                let label = SharedString::from(seg.label.clone());
-                let run = TextRun {
-                    len: label.len(),
-                    font: font("sans-serif"),
-                    color: seg.color.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window
-                    .text_system()
-                    .shape_line(label, px(9.5), &[run], None);
-                let _ = line.paint(
-                    point(px(lx), px(ly)),
-                    px(11.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-        }
     }
 
-    // 3. Entry/exit markers
+    // 3. Entry/exit/flip markers (pure geometric symbols; labels live in the Legend strip)
     let clamp_x = |vx: f32| vx.clamp(plot_left, plot_right);
     let clamp_y = |vy: f32| vy.clamp(plot_top, plot_bottom);
     for marker in &draw_list.markers {
         let r = MARKER_RADIUS;
-        let mx = marker.x.clamp(plot_left + MARKER_EXTENT, (plot_right - MARKER_EXTENT).max(plot_left));
-        let my = marker.y.clamp(plot_top + MARKER_EXTENT, (plot_bottom - MARKER_EXTENT).max(plot_top));
+        let mx = marker
+            .x
+            .clamp(plot_left + MARKER_EXTENT, (plot_right - MARKER_EXTENT).max(plot_left));
+        let my = marker
+            .y
+            .clamp(plot_top + MARKER_EXTENT, (plot_bottom - MARKER_EXTENT).max(plot_top));
         if plot_width < MARKER_EXTENT * 2.0 || plot_height < MARKER_EXTENT * 2.0 {
             continue;
         }
-        let mut path = PathBuilder::fill();
         match marker.side {
             MarkerSide::Long => {
                 // Upward triangle
+                let mut path = PathBuilder::fill();
                 path.move_to(point(px(clamp_x(mx)), px(clamp_y(my - r - 1.0))));
                 path.line_to(point(px(clamp_x(mx - r)), px(clamp_y(my + r))));
                 path.line_to(point(px(clamp_x(mx + r)), px(clamp_y(my + r))));
                 path.close();
+                if let Ok(built) = path.build() {
+                    window.paint_path(built, marker.color);
+                }
             }
             MarkerSide::Short => {
                 // Downward triangle
+                let mut path = PathBuilder::fill();
                 path.move_to(point(px(clamp_x(mx)), px(clamp_y(my + r + 1.0))));
                 path.line_to(point(px(clamp_x(mx - r)), px(clamp_y(my - r))));
                 path.line_to(point(px(clamp_x(mx + r)), px(clamp_y(my - r))));
                 path.close();
+                if let Ok(built) = path.build() {
+                    window.paint_path(built, marker.color);
+                }
             }
             MarkerSide::Exit | MarkerSide::Neutral => {
                 // Diamond
+                let mut path = PathBuilder::fill();
                 path.move_to(point(px(clamp_x(mx)), px(clamp_y(my - r))));
                 path.line_to(point(px(clamp_x(mx + r)), px(clamp_y(my))));
                 path.line_to(point(px(clamp_x(mx)), px(clamp_y(my + r))));
                 path.line_to(point(px(clamp_x(mx - r)), px(clamp_y(my))));
                 path.close();
+                if let Ok(built) = path.build() {
+                    window.paint_path(built, marker.color);
+                }
             }
-        }
-        if let Ok(built) = path.build() {
-            window.paint_path(built, marker.color);
+            MarkerSide::Flip => {
+                // Outer stroked diamond ring + inner filled diamond for same-bar reversals
+                let outer_r = r + 1.0;
+                let mut ring = PathBuilder::stroke(px(1.25));
+                ring.move_to(point(px(clamp_x(mx)), px(clamp_y(my - outer_r))));
+                ring.line_to(point(px(clamp_x(mx + outer_r)), px(clamp_y(my))));
+                ring.line_to(point(px(clamp_x(mx)), px(clamp_y(my + outer_r))));
+                ring.line_to(point(px(clamp_x(mx - outer_r)), px(clamp_y(my))));
+                ring.close();
+                if let Ok(built) = ring.build() {
+                    window.paint_path(built, marker.color);
+                }
+
+                let inner_r = (r - 1.5).max(2.0);
+                let mut core = PathBuilder::fill();
+                core.move_to(point(px(clamp_x(mx)), px(clamp_y(my - inner_r))));
+                core.line_to(point(px(clamp_x(mx + inner_r)), px(clamp_y(my))));
+                core.line_to(point(px(clamp_x(mx)), px(clamp_y(my + inner_r))));
+                core.line_to(point(px(clamp_x(mx - inner_r)), px(clamp_y(my))));
+                core.close();
+                if let Ok(built) = core.build() {
+                    window.paint_path(built, marker.color);
+                }
+            }
         }
 
         // Crisp dark outline center dot for readability
@@ -863,67 +870,16 @@ pub fn paint_quant_foreground(
             ),
             ACCENT_DARK,
         ));
-
-        if !marker.label.is_empty() {
-            let text_str = marker.label.clone();
-            let pill_h = 13.0;
-            let est_w = (text_str.chars().count() as f32 * 5.8 + 8.0).clamp(24.0, 120.0);
-            let pill_x = (mx - est_w * 0.5).clamp(plot_left + 1.0, (plot_right - est_w - 1.0).max(plot_left + 1.0));
-            let desired_pill_y = match marker.side {
-                MarkerSide::Long => my + r + 3.0,
-                MarkerSide::Short => my - r - 17.0,
-                MarkerSide::Exit | MarkerSide::Neutral => my - r - 16.0,
-            };
-            if let Some(pill_y) = place_label_non_overlapping(
-                &mut placed_labels,
-                pill_x,
-                desired_pill_y,
-                est_w,
-                pill_h,
-                plot_top,
-                plot_bottom,
-            ) {
-                window.paint_quad(fill(
-                    Bounds::new(point(px(pill_x), px(pill_y)), size(px(est_w), px(pill_h))),
-                    with_alpha(CARD, 0.90),
-                ));
-                window.paint_quad(fill(
-                    Bounds::new(point(px(pill_x), px(pill_y)), size(px(est_w), px(1.0))),
-                    with_alpha(marker.color, 0.65),
-                ));
-                let label = SharedString::from(text_str);
-                let run = TextRun {
-                    len: label.len(),
-                    font: font("sans-serif"),
-                    color: TEXT.into(),
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let line = window
-                    .text_system()
-                    .shape_line(label, px(9.0), &[run], None);
-                let _ = line.paint(
-                    point(px(pill_x + 4.0), px(pill_y + 1.0)),
-                    px(11.0),
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        build_draw_list, clip_time_range, place_label_non_overlapping, segment_style,
-        timestamp_to_x, visible_payload_prices, LabelRect, MarkerSide, QuantOverlayBounds,
-        MARKER_EXTENT,
+        build_draw_list, clip_time_range, legend_items_for_strategy, segment_style,
+        timestamp_to_x, visible_payload_prices, MarkerSide, QuantOverlayBounds, MARKER_EXTENT,
     };
-    use crate::theme::{ACCENT, DOWN_FG, NEUTRAL_FG, UP_FG, WARN_FG};
+    use crate::theme::{ACCENT, DOWN_FG, NEUTRAL_FG, SCREENED_FG, UP_FG, WARN_FG};
     use bajang_core::quant_contract::ChartPayload;
     use serde_json::json;
 
@@ -1341,12 +1297,12 @@ mod tests {
         assert_eq!(dl.markers.len(), 4);
 
         assert_eq!(dl.markers[0].label, "Flip S→L");
-        assert_eq!(dl.markers[0].side, MarkerSide::Long);
-        assert_eq!(dl.markers[0].color, UP_FG);
+        assert_eq!(dl.markers[0].side, MarkerSide::Flip);
+        assert_eq!(dl.markers[0].color, SCREENED_FG);
 
         assert_eq!(dl.markers[1].label, "Flip L→S");
-        assert_eq!(dl.markers[1].side, MarkerSide::Short);
-        assert_eq!(dl.markers[1].color, DOWN_FG);
+        assert_eq!(dl.markers[1].side, MarkerSide::Flip);
+        assert_eq!(dl.markers[1].color, SCREENED_FG);
 
         assert_eq!(dl.markers[2].label, "Exit (Reversal)");
         assert_eq!(dl.markers[2].side, MarkerSide::Exit);
@@ -1363,46 +1319,40 @@ mod tests {
     }
 
     #[test]
-    fn label_collision_nudging_separates_and_clamps() {
-        let mut placed: Vec<LabelRect> = Vec::new();
-        let plot_top = 10.0;
-        let plot_bottom = 60.0;
-        let h = 12.0;
-
-        // First label lands directly at desired_y.
-        let y1 = place_label_non_overlapping(&mut placed, 20.0, 30.0, 40.0, h, plot_top, plot_bottom);
-        assert_eq!(y1, Some(30.0));
-
-        // Second overlapping label nudges upward by h + 2.0 = 14.0 -> 16.0.
-        let y2 = place_label_non_overlapping(&mut placed, 25.0, 30.0, 40.0, h, plot_top, plot_bottom);
-        assert_eq!(y2, Some(16.0));
-        assert!(!placed[0].overlaps(&placed[1]));
-
-        // Third overlapping label at the same spot cannot go further up past plot_top, so nudges down.
-        let y3 = place_label_non_overlapping(&mut placed, 22.0, 30.0, 40.0, h, plot_top, plot_bottom);
-        assert_eq!(y3, Some(44.0));
-        assert!(!placed[0].overlaps(&placed[2]));
-        assert!(!placed[1].overlaps(&placed[2]));
-
-        // Near-top label clamps cleanly inside [plot_top, plot_bottom - h].
-        let y4 = place_label_non_overlapping(&mut placed, 100.0, 2.0, 40.0, h, plot_top, plot_bottom);
-        assert_eq!(y4, Some(plot_top));
-
-        // Near-bottom label clamps cleanly inside [plot_top, plot_bottom - h].
-        let y5 = place_label_non_overlapping(&mut placed, 100.0, 58.0, 40.0, h, plot_top, plot_bottom);
-        assert_eq!(y5, Some(plot_bottom - h));
-
-        for rect in &placed {
-            assert!(rect.y0 >= plot_top);
-            assert!(rect.y1 <= plot_bottom);
-        }
-
-        // Tiny plot shorter than label height skips placement without recording a rect.
-        let mut tiny_placed: Vec<LabelRect> = Vec::new();
+    fn legend_items_match_strategy_overlays_and_marker_colors() {
+        let vb = legend_items_for_strategy("volatility_breakout");
+        let vb_pairs: Vec<(&str, &str)> = vb.iter().map(|i| (i.symbol, i.label)).collect();
         assert_eq!(
-            place_label_non_overlapping(&mut tiny_placed, 10.0, 10.0, 40.0, h, 10.0, 18.0),
-            None
+            vb_pairs,
+            vec![
+                ("▲", "Long"),
+                ("▼", "Short"),
+                ("◆", "Exit"),
+                ("◆", "Flip"),
+                ("━", "Base Price"),
+                ("┄", "Upper"),
+                ("┄", "Lower"),
+            ]
         );
-        assert!(tiny_placed.is_empty());
+        assert_eq!(vb[0].color, UP_FG);
+        assert_eq!(vb[1].color, DOWN_FG);
+        assert_eq!(vb[2].color, WARN_FG);
+        assert_eq!(vb[3].color, SCREENED_FG);
+        assert_eq!(vb[4].color, WARN_FG);
+        assert_eq!(vb[5].color, UP_FG);
+        assert_eq!(vb[6].color, DOWN_FG);
+
+        let ib = legend_items_for_strategy("initial_balance");
+        assert!(ib.iter().any(|i| i.label == "IBH" && i.color == UP_FG));
+        assert!(ib.iter().any(|i| i.label == "IBL" && i.color == DOWN_FG));
+        assert!(ib
+            .iter()
+            .any(|i| i.label == "Q25/50/75" && i.color == NEUTRAL_FG));
+        assert!(ib.iter().any(|i| i.label == "Ext" && i.color == ACCENT));
+        assert!(ib
+            .iter()
+            .any(|i| i.label == "IB Formation" && i.color == ACCENT));
+        assert!(ib.iter().any(|i| i.label == "Flip" && i.color == SCREENED_FG));
+        assert!(!ib.iter().any(|i| i.label == "Base Price"));
     }
 }
