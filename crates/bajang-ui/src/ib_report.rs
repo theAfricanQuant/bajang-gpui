@@ -78,6 +78,43 @@ pub fn build_stacked_segments(bucket: FormationOrderBucket) -> [SegmentSpec; 4] 
     ]
 }
 
+/// Minimum rendered height in pixels for any non-zero segment.
+const MIN_SEG_HEIGHT_PX: f32 = 2.0;
+
+/// Computes exact pixel heights for the 4 stacked segments so that non-zero
+/// segments stay visible (at least `MIN_SEG_HEIGHT_PX`) while the total height
+/// always equals `total_height` (reclaiming any extra pixels from the largest
+/// segment). Returns all zeros when every segment is empty.
+pub fn compute_segment_heights(segments: &[SegmentSpec; 4], total_height: f32) -> [f32; 4] {
+    let mut heights = [0.0f32; 4];
+    let mut largest_idx: Option<usize> = None;
+    for (i, seg) in segments.iter().enumerate() {
+        if seg.count == 0 || seg.pct <= 0.0 || !seg.pct.is_finite() {
+            continue;
+        }
+        heights[i] = total_height * (seg.pct as f32 / 100.0);
+        if largest_idx.is_none_or(|best| heights[i] > heights[best]) {
+            largest_idx = Some(i);
+        }
+    }
+    let Some(largest) = largest_idx else {
+        return heights;
+    };
+    for (i, h) in heights.iter_mut().enumerate() {
+        if i != largest && *h > 0.0 && *h < MIN_SEG_HEIGHT_PX {
+            *h = MIN_SEG_HEIGHT_PX;
+        }
+    }
+    let others: f32 = heights
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != largest)
+        .map(|(_, h)| *h)
+        .sum();
+    heights[largest] = (total_height - others).max(0.0);
+    heights
+}
+
 /// Returns `true` when a segment is tall enough to show an inline percentage label.
 pub fn should_show_inline_pct(pct: f64) -> bool {
     pct.is_finite() && pct >= INLINE_PCT_THRESHOLD
@@ -830,11 +867,12 @@ fn render_stacked_bar_column(
                 .child("No sessions"),
         );
     } else {
-        for seg in build_stacked_segments(bucket) {
-            if seg.count == 0 || seg.pct <= 0.0 {
+        let segments = build_stacked_segments(bucket);
+        let heights = compute_segment_heights(&segments, BAR_HEIGHT_PX);
+        for (seg, h) in segments.into_iter().zip(heights) {
+            if seg.count == 0 || h <= 0.0 {
                 continue;
             }
-            let h = (BAR_HEIGHT_PX * (seg.pct as f32 / 100.0)).max(2.0);
             let mut seg_div = div()
                 .w_full()
                 .h(px(h))
@@ -1123,5 +1161,31 @@ mod tests {
         assert!(footer.contains("New York"));
         assert!(footer.contains("By Close"));
         assert!(footer.contains("100 sessions"));
+    }
+
+    #[test]
+    fn segment_heights_sum_to_exact_bar_height_with_tiny_segments() {
+        let empty = build_stacked_segments(FormationOrderBucket::default());
+        assert_eq!(compute_segment_heights(&empty, BAR_HEIGHT_PX), [0.0; 4]);
+
+        // 1 session each in three buckets out of 10,000 (~0.01% each -> < 0.03px proportional).
+        let skewed = FormationOrderBucket {
+            total: 10_000,
+            single_up: 9_997,
+            single_down: 1,
+            double_break: 1,
+            no_break: 1,
+        };
+        let segs = build_stacked_segments(skewed);
+        let heights = compute_segment_heights(&segs, BAR_HEIGHT_PX);
+        let sum: f32 = heights.iter().sum();
+        assert!(
+            (sum - BAR_HEIGHT_PX).abs() < 1e-4,
+            "expected sum {BAR_HEIGHT_PX}, got {sum} ({heights:?})"
+        );
+        assert!(heights[1] >= MIN_SEG_HEIGHT_PX);
+        assert!(heights[2] >= MIN_SEG_HEIGHT_PX);
+        assert!(heights[3] >= MIN_SEG_HEIGHT_PX);
+        assert_eq!(heights[0], BAR_HEIGHT_PX - (heights[1] + heights[2] + heights[3]));
     }
 }
