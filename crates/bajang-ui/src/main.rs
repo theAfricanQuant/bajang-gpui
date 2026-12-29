@@ -832,6 +832,20 @@ impl BajangApp {
                     })
                 })
             },
+            on_toggle_weekday: {
+                let entity = entity.clone();
+                Box::new(move |idx: usize| {
+                    let entity = entity.clone();
+                    Box::new(move |_: &ClickEvent, _, cx: &mut App| {
+                        entity.update(cx, |this, cx| {
+                            this.ib_report.toggle_weekday(idx);
+                            let ib_bars = this.strategies_home.ib_params.ib_bars as usize;
+                            this.ib_report.recompute_if_loaded(ib_bars);
+                            cx.notify();
+                        });
+                    })
+                })
+            },
             on_run_report: Box::new(cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
                 this.ib_report.ticker_menu_open = false;
                 this.run_ib_report(cx);
