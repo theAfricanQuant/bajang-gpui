@@ -28,7 +28,7 @@ use bajang_data::fortress::{load_fortress_bars, StatsWindow, FORTRESS_ASSETS};
 use bajang_data::Timeframe;
 use chart::{
     fetch_bars_task, index_from_x, render_chart_panel, render_readonly_backtest_chart,
-    timeframe_label, ChartState, ChartViewport, FetchOutcome, IndicatorAction, PlotGeometry,
+    ChartState, ChartViewport, FetchOutcome, IndicatorAction, PlotGeometry,
     ReadOnlyBacktestChartProps, TemplateAction,
 };
 use drawings::DrawingTool;
@@ -6067,7 +6067,6 @@ impl BajangApp {
                             if this.chart.symbol_index != idx {
                                 let old_key = drawings::DrawingStore::key(
                                     this.chart.active_symbol(),
-                                    timeframe_label(this.chart.timeframe),
                                 );
                                 if let Some(state) = this.chart.drawings.by_key.get_mut(&old_key) {
                                     state.selected = None;
@@ -6850,15 +6849,13 @@ impl BajangApp {
                 this.chart.demarkers_open = false;
                 if this.chart.symbol_index != idx {
                     this.apply_asset_session(idx);
-                    let old_key = drawings::DrawingStore::key(
-                        this.chart.active_symbol(),
-                        timeframe_label(this.chart.timeframe),
-                    );
+                    let old_key = drawings::DrawingStore::key(this.chart.active_symbol());
                     if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) {
                         drawings.pending = None;
                         drawings.measured = None;
                         drawings.selected = None;
                     }
+                    this.drawing_drag = None;
                     this.chart.symbol_index = idx;
                     this.chart.clear_raw_m5();
                     this.stats_state.asset_idx = idx;
@@ -6878,19 +6875,8 @@ impl BajangApp {
                 this.chart.indicators_open = false;
                 this.chart.demarkers_open = false;
                 if this.chart.timeframe != tf {
-                    let old_key = drawings::DrawingStore::key(
-                        this.chart.active_symbol(),
-                        timeframe_label(this.chart.timeframe),
-                    );
-                    if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) {
-                        drawings.pending = None;
-                        drawings.measured = None;
-                        drawings.selected = None;
-                    }
-                    this.chart.timeframe = tf;
-                    this.chart.viewport.reset();
-                    this.chart.hovered_bar_idx = None;
-                    if this.chart.resample_cached(tf) {
+                    this.drawing_drag = None;
+                    if this.chart.switch_timeframe(tf) {
                         cx.notify();
                     } else {
                         this.trigger_chart_fetch(false, cx);
@@ -6957,10 +6943,7 @@ impl BajangApp {
                                 timestamp: bar.timestamp,
                                 price: scale.y_to_price(px_y),
                             };
-                            let key = drawings::DrawingStore::key(
-                                this.chart.active_symbol(),
-                                timeframe_label(this.chart.timeframe),
-                            );
+                            let key = drawings::DrawingStore::key(this.chart.active_symbol());
                             if let Some(item) = this
                                 .chart
                                 .drawings
@@ -7024,10 +7007,7 @@ impl BajangApp {
                 this.stretch_dropdown_open = false;
                 this.filter_dropdown_open = false;
                 this.symbol_dropdown_open = false;
-                let key = drawings::DrawingStore::key(
-                    this.chart.active_symbol(),
-                    timeframe_label(this.chart.timeframe),
-                );
+                let key = drawings::DrawingStore::key(this.chart.active_symbol());
                 let tool = this
                     .chart
                     .drawings
@@ -7090,10 +7070,7 @@ impl BajangApp {
                             drawings::timestamp_x(p.timestamp, &anchors, geo.origin_x, geo.width)?;
                         Some((x, scale.price_to_y(p.price)))
                     };
-                    let key = drawings::DrawingStore::key(
-                        this.chart.active_symbol(),
-                        timeframe_label(this.chart.timeframe),
-                    );
+                    let key = drawings::DrawingStore::key(this.chart.active_symbol());
                     let hit = this.chart.drawings.by_key.get(&key).and_then(|s| {
                         drawings::hit_test(
                             &s.items,
@@ -7227,10 +7204,7 @@ impl BajangApp {
                 cx.notify();
             },
             |this, tool, cx| {
-                let key = drawings::DrawingStore::key(
-                    this.chart.active_symbol(),
-                    timeframe_label(this.chart.timeframe),
-                );
+                let key = drawings::DrawingStore::key(this.chart.active_symbol());
                 let state = this.chart.drawings.by_key.entry(key).or_default();
                 state.tool = tool;
                 state.pending = None;
@@ -7242,10 +7216,7 @@ impl BajangApp {
                 cx.notify();
             },
             |this, clear, cx| {
-                let key = drawings::DrawingStore::key(
-                    this.chart.active_symbol(),
-                    timeframe_label(this.chart.timeframe),
-                );
+                let key = drawings::DrawingStore::key(this.chart.active_symbol());
                 let state = this.chart.drawings.by_key.entry(key).or_default();
                 if clear {
                     state.clear_active();
@@ -7257,10 +7228,7 @@ impl BajangApp {
                 cx.notify();
             },
             |this, cx| {
-                let key = drawings::DrawingStore::key(
-                    this.chart.active_symbol(),
-                    timeframe_label(this.chart.timeframe),
-                );
+                let key = drawings::DrawingStore::key(this.chart.active_symbol());
                 if let Some(state) = this.chart.drawings.by_key.get_mut(&key) {
                     state.delete_selected();
                 }
@@ -7643,10 +7611,7 @@ impl Render for BajangApp {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let key = event.keystroke.key.to_ascii_lowercase();
                 if key == "delete" || key == "backspace" {
-                    let k = drawings::DrawingStore::key(
-                        this.chart.active_symbol(),
-                        timeframe_label(this.chart.timeframe),
-                    );
+                    let k = drawings::DrawingStore::key(this.chart.active_symbol());
                     if let Some(state) = this.chart.drawings.by_key.get_mut(&k) {
                         if state.selected.is_some() {
                             state.delete_selected();

@@ -76,6 +76,7 @@ pub fn load(path: &Path) -> Result<ChartPersistState, PersistError> {
     };
     let mut state: ChartPersistState = serde_json::from_slice(&bytes)
         .map_err(|e| PersistError(format!("invalid chart state JSON: {e}")))?;
+    state.drawings.migrate_legacy_keys();
     for drawing_state in state.drawings.by_key.values_mut() {
         drawing_state.pending = None;
     }
@@ -234,7 +235,7 @@ mod tests {
     fn round_trip_and_next_id() {
         let p = dir().join("chart_state.json");
         let mut state = ChartPersistState::default();
-        let d = state.drawings.active_mut("GC=F", "5m");
+        let d = state.drawings.active_mut("GC=F");
         d.start_or_commit_click(
             DrawingTool::VLine,
             DrawingPoint {
@@ -251,8 +252,8 @@ mod tests {
         save(&p, &state).unwrap();
         let loaded = load(&p).unwrap();
         assert_eq!(
-            loaded.drawings.by_key["GC=F|5m"].items,
-            state.drawings.by_key["GC=F|5m"].items
+            loaded.drawings.by_key["GC=F"].items,
+            state.drawings.by_key["GC=F"].items
         );
         assert_eq!(loaded.indicators.items, state.indicators.items);
         let id = loaded.indicators.items.iter().map(|x| x.id).max().unwrap();
@@ -272,7 +273,7 @@ mod tests {
     fn load_clears_ephemeral_fields() {
         let p = dir().join("chart_state.json");
         let mut s = ChartPersistState::default();
-        let d = s.drawings.active_mut("A", "1m");
+        let d = s.drawings.active_mut("A");
         d.pending = Some(DrawingPoint {
             timestamp: 1,
             price: 1.,
@@ -281,7 +282,7 @@ mod tests {
         s.indicators.toggle_editing(0);
         save(&p, &s).unwrap();
         let l = load(&p).unwrap();
-        assert!(l.drawings.by_key["A|1m"].pending.is_none());
+        assert!(l.drawings.by_key["A"].pending.is_none());
         assert!(l.indicators.editing_id.is_none());
     }
     #[test]
@@ -289,5 +290,18 @@ mod tests {
         let p = dir().join("chart_state.json");
         save(&p, &ChartPersistState::default()).unwrap();
         assert_eq!(fs::read_dir(p.parent().unwrap()).unwrap().count(), 1);
+    }
+    #[test]
+    fn legacy_timeframe_keyed_drawings_migrate_on_load() {
+        let p = dir().join("chart_state.json");
+        fs::write(
+            &p,
+            br#"{"drawings":{"by_key":{"XAUUSD|5m":{"items":[{"HLine":{"price":2500.0}}]},"XAUUSD|1h":{"items":[{"VLine":{"timestamp":3600}}]},"US500|5m":{"items":[{"HLine":{"price":5800.0}}]}}},"indicators":{"items":[]}}"#,
+        )
+        .unwrap();
+        let loaded = load(&p).unwrap();
+        assert_eq!(loaded.drawings.active("XAUUSD").items.len(), 2);
+        assert_eq!(loaded.drawings.active("US500").items.len(), 1);
+        assert!(!loaded.drawings.by_key.contains_key("XAUUSD|5m"));
     }
 }

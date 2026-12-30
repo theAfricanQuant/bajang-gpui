@@ -240,19 +240,77 @@ pub struct DrawingStore {
     pub by_key: HashMap<String, DrawingState>,
 }
 impl DrawingStore {
-    pub fn key(symbol: &str, timeframe: &str) -> String {
-        format!("{symbol}|{timeframe}")
+    /// Drawings are keyed per symbol so they persist across timeframe switches.
+    pub fn key(symbol: &str) -> String {
+        symbol.to_string()
     }
-    pub fn active(&self, symbol: &str, timeframe: &str) -> DrawingState {
+    pub fn active(&self, symbol: &str) -> DrawingState {
         self.by_key
-            .get(&Self::key(symbol, timeframe))
+            .get(&Self::key(symbol))
             .cloned()
             .unwrap_or_default()
     }
     #[allow(dead_code)]
-    pub fn active_mut(&mut self, symbol: &str, timeframe: &str) -> &mut DrawingState {
-        self.by_key.entry(Self::key(symbol, timeframe)).or_default()
+    pub fn active_mut(&mut self, symbol: &str) -> &mut DrawingState {
+        self.by_key.entry(Self::key(symbol)).or_default()
     }
+    /// Migrate legacy `"symbol|timeframe"` keys to `"symbol"`, merging items
+    /// deterministically and clearing ephemeral state.
+    pub fn migrate_legacy_keys(&mut self) {
+        if !self.by_key.keys().any(|k| k.contains('|')) {
+            return;
+        }
+        let mut entries: Vec<(String, DrawingState)> = self.by_key.drain().collect();
+        // Sort so plain symbol keys are processed first, then legacy keys deterministically.
+        entries.sort_by(|(a, _), (b, _)| (a.contains('|'), a).cmp(&(b.contains('|'), b)));
+        for (raw_key, mut state) in entries {
+            state.pending = None;
+            state.measured = None;
+            state.selected = None;
+            let symbol = raw_key.split('|').next().unwrap_or(&raw_key).to_string();
+            let dest = self.by_key.entry(symbol).or_default();
+            for item in state.items {
+                if !dest.items.contains(&item) {
+                    dest.items.push(item);
+                }
+            }
+        }
+    }
+}
+
+/// Binary-search for the bar index whose timestamp is nearest to `timestamp`.
+/// Assumes `bars` is sorted ascending by timestamp. Returns `None` if empty.
+pub fn timestamp_to_bar_index(timestamp: i64, bars: &[(i64, f64)]) -> Option<usize> {
+    if bars.is_empty() {
+        return None;
+    }
+    let pos = bars.partition_point(|(ts, _)| *ts < timestamp);
+    if pos == 0 {
+        Some(0)
+    } else if pos >= bars.len() {
+        Some(bars.len() - 1)
+    } else {
+        let prev_diff = bars[pos - 1].0.abs_diff(timestamp);
+        let curr_diff = bars[pos].0.abs_diff(timestamp);
+        if prev_diff <= curr_diff {
+            Some(pos - 1)
+        } else {
+            Some(pos)
+        }
+    }
+}
+
+/// Returns true if `timestamp` falls within the visible bars span (with a half-bar margin).
+pub fn timestamp_in_range(timestamp: i64, bars: &[(i64, f64)]) -> bool {
+    let (Some(&(first, _)), Some(&(last, _))) = (bars.first(), bars.last()) else {
+        return false;
+    };
+    let half_step = if bars.len() >= 2 {
+        (last.saturating_sub(first) / (bars.len() as i64 - 1)).max(1) / 2
+    } else {
+        0
+    };
+    timestamp >= first.saturating_sub(half_step) && timestamp <= last.saturating_add(half_step)
 }
 
 /// Nearest visible candle timestamp to a drawing anchor. Empty/malformed inputs safely return None.
@@ -260,10 +318,7 @@ pub fn timestamp_x(timestamp: i64, bars: &[(i64, f64)], left: f32, width: f32) -
     if bars.is_empty() || !width.is_finite() || width <= 0.0 {
         return None;
     }
-    let (idx, _) = bars
-        .iter()
-        .enumerate()
-        .min_by_key(|(_, (ts, _))| ts.abs_diff(timestamp))?;
+    let idx = timestamp_to_bar_index(timestamp, bars)?;
     Some(left + (idx as f32 + 0.5) * width / bars.len() as f32)
 }
 
@@ -310,15 +365,70 @@ mod tests {
     fn undo_clear_are_key_isolated() {
         let mut store = DrawingStore::default();
         store
-            .active_mut("A", "5m")
+            .active_mut("XAUUSD")
             .start_or_commit_click(DrawingTool::VLine, P);
         store
-            .active_mut("A", "1h")
+            .active_mut("US500")
             .start_or_commit_click(DrawingTool::HLine, P);
-        store.active_mut("A", "5m").undo_last();
-        assert_eq!(store.active("A", "1h").items.len(), 1);
-        store.active_mut("A", "1h").clear_active();
-        assert!(store.active("A", "5m").items.is_empty());
+        store.active_mut("XAUUSD").undo_last();
+        assert_eq!(store.active("US500").items.len(), 1);
+        store.active_mut("US500").clear_active();
+        assert!(store.active("XAUUSD").items.is_empty());
+    }
+    #[test]
+    fn migrate_legacy_keys_merges_per_symbol_and_isolates_tickers() {
+        let mut store = DrawingStore::default();
+        let hline = Drawing::HLine { price: 2500.0 };
+        let vline = Drawing::VLine { timestamp: 1_800 };
+        let us_hline = Drawing::HLine { price: 5800.0 };
+        store.by_key.insert(
+            "XAUUSD|5m".into(),
+            DrawingState {
+                items: vec![hline.clone(), vline.clone()],
+                ..Default::default()
+            },
+        );
+        store.by_key.insert(
+            "XAUUSD|15m".into(),
+            DrawingState {
+                items: vec![hline.clone()], // duplicate should be deduped
+                ..Default::default()
+            },
+        );
+        store.by_key.insert(
+            "US500|1h".into(),
+            DrawingState {
+                items: vec![us_hline.clone()],
+                ..Default::default()
+            },
+        );
+        store.migrate_legacy_keys();
+        assert_eq!(store.by_key.len(), 2);
+        assert_eq!(store.active("XAUUSD").items, vec![hline, vline]);
+        assert_eq!(store.active("US500").items, vec![us_hline]);
+        assert!(!store.by_key.contains_key("XAUUSD|5m"));
+    }
+    #[test]
+    fn timestamp_projection_maps_5m_anchor_across_higher_timeframes() {
+        // Drawing placed at 10:15 (ts = 600 + 900 = 1500) on 5m
+        let ts_5m = 900; // 15m into hour
+        let bars_15m: Vec<(i64, f64)> = (0..8).map(|i| (i * 900, 100.0)).collect();
+        let bars_1h: Vec<(i64, f64)> = (0..4).map(|i| (i * 3600, 100.0)).collect();
+        let bars_4h: Vec<(i64, f64)> = (0..3).map(|i| (i * 14400, 100.0)).collect();
+
+        assert_eq!(timestamp_to_bar_index(ts_5m, &bars_15m), Some(1));
+        assert_eq!(timestamp_to_bar_index(ts_5m, &bars_1h), Some(0));
+        assert_eq!(timestamp_to_bar_index(ts_5m, &bars_4h), Some(0));
+
+        // Clamping off-screen left / right
+        assert_eq!(timestamp_to_bar_index(-5000, &bars_1h), Some(0));
+        assert_eq!(timestamp_to_bar_index(999_999, &bars_1h), Some(3));
+        assert!(!timestamp_in_range(-5000, &bars_1h));
+        assert!(!timestamp_in_range(999_999, &bars_1h));
+        assert!(timestamp_in_range(ts_5m, &bars_1h));
+
+        let x = timestamp_x(ts_5m, &bars_15m, 0.0, 800.0).unwrap();
+        assert!((x - 150.0).abs() < 1e-3);
     }
     #[test]
     fn undo_clears_pending_point() {
