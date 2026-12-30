@@ -148,28 +148,23 @@ fn parse_impact(raw: &str) -> Option<EventImpact> {
     }
 }
 
-fn parse_date(raw: Option<&Value>) -> (Option<i64>, String) {
-    let Some(s) = raw.and_then(Value::as_str).map(str::trim) else {
-        return (None, String::new());
-    };
+fn parse_date(raw: Option<&Value>) -> Option<(i64, String)> {
+    let s = raw.and_then(Value::as_str).map(str::trim)?;
     if s.is_empty() {
-        return (None, String::new());
+        return None;
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        let day = dt.date_naive().format("%Y-%m-%d").to_string();
-        (Some(dt.timestamp()), day)
-    } else {
-        let day = s.chars().take(10).collect();
-        (None, day)
-    }
+    let dt = DateTime::parse_from_rfc3339(s).ok()?;
+    let day = dt.date_naive().format("%Y-%m-%d").to_string();
+    Some((dt.timestamp(), day))
 }
 
 /// Parse the Forex Factory weekly JSON array into chronologically sorted
 /// [`EcoEvent`]s.
 ///
-/// Malformed entries, entries with empty titles, and `"Holiday"` (or unknown
-/// impact) entries are skipped gracefully. Invalid top-level JSON returns an
-/// empty `Vec`.
+/// Malformed entries (including missing, empty, or invalid RFC 3339 `date`
+/// fields), entries with empty titles, and `"Holiday"` (or unknown impact)
+/// entries are skipped gracefully. Invalid top-level JSON returns an empty
+/// `Vec`.
 pub fn parse_forex_factory_json(raw: &str) -> Vec<EcoEvent> {
     let Ok(Value::Array(items)) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
@@ -192,13 +187,15 @@ pub fn parse_forex_factory_json(raw: &str) -> Vec<EcoEvent> {
             continue;
         };
 
-        let (timestamp_utc, day) = parse_date(obj.get("date"));
+        let Some((timestamp_utc, day)) = parse_date(obj.get("date")) else {
+            continue;
+        };
         let country = non_empty_string(obj.get("country")).unwrap_or_default();
         let forecast = non_empty_string(obj.get("forecast"));
         let previous = non_empty_string(obj.get("previous"));
 
         events.push(EcoEvent {
-            timestamp_utc,
+            timestamp_utc: Some(timestamp_utc),
             day,
             country,
             title,
@@ -368,14 +365,26 @@ mod tests {
             "date": "not-a-timestamp",
             "impact": "Medium"
           },
+          {
+            "title": "Empty Date Event",
+            "country": "USD",
+            "date": "   ",
+            "impact": "High"
+          },
+          {
+            "title": "Missing Date Event",
+            "country": "EUR",
+            "impact": "Low"
+          },
           "not-an-object",
           42
         ]"#;
 
         let events = parse_forex_factory_json(json);
-        assert_eq!(events.len(), 4);
+        assert_eq!(events.len(), 3);
 
-        // Chronological order: 10:00Z, 18:30Z (13:30-05:00), 21:30Z, then None timestamp.
+        // Chronological order: 10:00Z, 18:30Z (13:30-05:00), 21:30Z.
+        // Rows with missing, empty, or invalid RFC 3339 dates are skipped.
         assert_eq!(events[0].title, "Retail Sales m/m");
         assert_eq!(events[0].country, "EUR");
         assert_eq!(events[0].impact, EventImpact::Medium);
@@ -399,10 +408,6 @@ mod tests {
 
         assert_eq!(events[2].title, "API Weekly Crude Oil Stock");
         assert_eq!(events[2].impact, EventImpact::Low);
-
-        assert_eq!(events[3].title, "Bad Date Event");
-        assert_eq!(events[3].timestamp_utc, None);
-        assert_eq!(events[3].day, "not-a-time");
     }
 
     #[test]
