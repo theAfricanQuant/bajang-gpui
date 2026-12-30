@@ -905,6 +905,7 @@ pub struct ChartState {
     pub vwap_anchor: VwapAnchor,
     pub show_volume_profile: bool,
     pub show_macdv: bool,
+    pub show_drawings: bool,
     pub symbol_index: usize,
     pub session_pair: bajang_core::sessions::SessionPair,
     pub timeframe: Timeframe,
@@ -1298,6 +1299,56 @@ impl ChartState {
         self.drill_context = None;
     }
 
+    /// Put the Manual Chart into price-only Clean mode, or restore saved drawings if already hidden.
+    ///
+    /// Returns `true` when entering clean mode (so the caller can also clear strategy overlays)
+    /// and `false` when restoring `show_drawings = true`.
+    pub fn clean_chart(&mut self) -> bool {
+        if !self.show_drawings {
+            self.show_drawings = true;
+            return false;
+        }
+        self.show_volume = false;
+        self.show_session_demarcators = false;
+        self.show_daily_demarkers = false;
+        self.show_weekly_demarkers = false;
+        self.demarkers_open = false;
+        self.show_session_vwap = false;
+        self.show_vwap_envelope = false;
+        self.show_volume_profile = false;
+        self.show_macdv = false;
+        self.indicators.clear_all();
+        self.indicators_open = false;
+        self.overlay_toggles = OverlayToggles::default();
+        self.clear_drill_context();
+        let active_key = DrawingStore::key(self.active_symbol());
+        if let Some(d) = self.drawings.by_key.get_mut(&active_key) {
+            if d.tool == DrawingTool::Drill {
+                d.tool = DrawingTool::None;
+            }
+            d.selected = None;
+            d.pending = None;
+            d.measured = None;
+        }
+        self.show_drawings = false;
+        true
+    }
+
+    /// Select a drawing tool on the active symbol, re-enabling drawing visibility for drawing tools.
+    pub fn select_drawing_tool(&mut self, tool: DrawingTool) {
+        if !matches!(tool, DrawingTool::None | DrawingTool::Drill) {
+            self.show_drawings = true;
+        }
+        let key = DrawingStore::key(self.active_symbol());
+        let state = self.drawings.by_key.entry(key).or_default();
+        state.tool = tool;
+        state.pending = None;
+        state.measured = None;
+        if tool != DrawingTool::None {
+            state.selected = None;
+        }
+    }
+
     /// Begin drilling into the candle at `bar_index` on `target_tf` (usually `M5`).
     /// Returns `true` if bars were immediately resampled from cached M5 data,
     /// or `false` if the caller needs to trigger a fetch (or if the drill was a no-op).
@@ -1435,6 +1486,7 @@ impl ChartState {
             vwap_anchor: VwapAnchor::Auto,
             show_volume_profile: false,
             show_macdv: false,
+            show_drawings: true,
             symbol_index: default_symbol_idx,
             session_pair: bajang_core::sessions::default_session_pair_for_symbol("XAUUSD"),
             timeframe: tf,
@@ -1600,6 +1652,22 @@ impl Render for DrawingTooltip {
     }
 }
 
+struct OwnedTooltip(SharedString);
+impl Render for OwnedTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .text_xs()
+            .text_color(TEXT)
+            .child(self.0.clone())
+    }
+}
+
 fn drawing_rail_icon(tool: DrawingTool) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -1698,6 +1766,7 @@ fn drawing_action_icon(which: u8, color: Rgba) -> impl IntoElement {
             let y = f32::from(bounds.origin.y);
             let mut path = PathBuilder::stroke(px(1.8));
             if which == 0 {
+                // Undo arrow
                 path.move_to(point(px(x + 15.), px(y + 6.)));
                 path.line_to(point(px(x + 9.), px(y + 6.)));
                 path.line_to(point(px(x + 6.), px(y + 9.)));
@@ -1706,20 +1775,31 @@ fn drawing_action_icon(which: u8, color: Rgba) -> impl IntoElement {
                 path.move_to(point(px(x + 5.), px(y + 6.)));
                 path.line_to(point(px(x + 9.), px(y + 3.)));
                 path.line_to(point(px(x + 9.), px(y + 9.)));
+            } else if which == 1 {
+                // Delete selected: single crisp ×
+                path.move_to(point(px(x + 5.5), px(y + 5.5)));
+                path.line_to(point(px(x + 14.5), px(y + 14.5)));
+                path.move_to(point(px(x + 14.5), px(y + 5.5)));
+                path.line_to(point(px(x + 5.5), px(y + 14.5)));
             } else {
-                path.move_to(point(px(x + 5.), px(y + 5.)));
-                path.line_to(point(px(x + 15.), px(y + 15.)));
-                path.move_to(point(px(x + 15.), px(y + 5.)));
-                path.line_to(point(px(x + 5.), px(y + 15.)));
+                // Clear all: trash can icon (handle, lid, bin, slats)
+                path.move_to(point(px(x + 7.5), px(y + 5.)));
+                path.line_to(point(px(x + 7.5), px(y + 3.5)));
+                path.line_to(point(px(x + 12.5), px(y + 3.5)));
+                path.line_to(point(px(x + 12.5), px(y + 5.)));
+                path.move_to(point(px(x + 4.), px(y + 5.5)));
+                path.line_to(point(px(x + 16.), px(y + 5.5)));
+                path.move_to(point(px(x + 5.5), px(y + 5.5)));
+                path.line_to(point(px(x + 6.5), px(y + 16.)));
+                path.line_to(point(px(x + 13.5), px(y + 16.)));
+                path.line_to(point(px(x + 14.5), px(y + 5.5)));
+                path.move_to(point(px(x + 8.5), px(y + 8.5)));
+                path.line_to(point(px(x + 8.5), px(y + 13.5)));
+                path.move_to(point(px(x + 11.5), px(y + 8.5)));
+                path.line_to(point(px(x + 11.5), px(y + 13.5)));
             }
             if let Ok(path) = path.build() {
                 window.paint_path(path, color);
-            }
-            if which == 2 {
-                window.paint_quad(fill(
-                    Bounds::new(point(px(x + 3.), px(y + 3.)), size(px(14.), px(14.))),
-                    with_alpha(ACCENT, 0.12),
-                ));
             }
         },
     )
@@ -1749,6 +1829,7 @@ pub fn render_chart_panel<V: 'static>(
     on_pan_left: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_pan_right: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_reset: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_clean: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_scroll_zoom: impl Fn(&mut V, f32, &mut Context<V>) + 'static,
     on_pointer_move: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
     on_pointer_down: impl Fn(&mut V, Point<Pixels>, bool, &mut Context<V>) + 'static,
@@ -2457,6 +2538,24 @@ pub fn render_chart_panel<V: 'static>(
                 on_reset(this, cx);
             },
         )))
+        .child({
+            let is_clean = !state.show_drawings;
+            let clean_tip = if is_clean {
+                "Clean mode active — click to show saved drawings"
+            } else {
+                "Hide all indicators, overlays, drill & drawings"
+            };
+            tool_btn("chart-clean", "Clean")
+                .tooltip(move |_, cx| cx.new(|_| DrawingTooltip(clean_tip)).into())
+                .when(is_clean, |el| {
+                    el.bg(with_alpha(ACCENT, 0.16))
+                        .border_color(ACCENT)
+                        .text_color(ACCENT)
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    on_clean(this, cx);
+                }))
+        })
         .child(
             tool_btn("chart-vol", "Vol")
                 .when(state.show_volume, |e| e.text_color(ACCENT))
@@ -3221,6 +3320,7 @@ pub fn render_chart_panel<V: 'static>(
     let (all_bars_for_canvas, raw_bars_for_canvas) = cached_bar_vectors(state);
     let extra_canvas: Option<(ExtraStudy, Rc<ExtraStudyData>)> = active_extra.zip(extra_data);
     let drawings_for_canvas = state.drawings.active(symbol);
+    let show_drawings_for_canvas = state.show_drawings;
     let drill_for_canvas = state
         .drill_context
         .as_ref()
@@ -3496,6 +3596,7 @@ pub fn render_chart_panel<V: 'static>(
                         window.paint_path(path, color);
                     }
                 };
+            if show_drawings_for_canvas {
             for (drawing_idx, item) in drawings_for_canvas.items.iter().enumerate() {
                 let drawing_color = if drawings_for_canvas.selected == Some(drawing_idx) {
                     c(0xb8e6ff)
@@ -3721,6 +3822,7 @@ pub fn render_chart_panel<V: 'static>(
                         );
                     }
                 }
+            }
             }
 
             // Horizontal grid lines + right-side price axis labels
@@ -5265,14 +5367,14 @@ pub fn render_chart_panel<V: 'static>(
             let del = on_delete_selected.clone();
             div()
                 .id("drawing-delete")
-                .w(px(30.))
-                .h(px(30.))
+                .w(px(32.))
+                .py(px(3.))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
                 .rounded_md()
                 .cursor_pointer()
-                .text_color(if enabled { TEXT } else { MUTED })
                 .bg(ROW_ALT)
                 .hover(|e| e.bg(CARD))
                 .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Delete selected drawing")).into())
@@ -5280,31 +5382,42 @@ pub fn render_chart_panel<V: 'static>(
                     1,
                     if enabled { TEXT } else { c(0x50596b) },
                 ))
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(if enabled { MUTED } else { c(0x50596b) })
+                        .child("Del"),
+                )
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if enabled {
                         del(this, cx);
                     }
                 }))
         })
-        .child(
+        .child({
+            let clear_tip: SharedString = format!("Clear all drawings on {symbol}").into();
             div()
                 .id("drawing-clear")
-                .w(px(30.))
-                .h(px(30.))
+                .w(px(32.))
+                .py(px(3.))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
                 .rounded_md()
                 .cursor_pointer()
-                .text_color(TEXT)
                 .bg(ROW_ALT)
-                .hover(|e| e.bg(CARD))
-                .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Clear all drawings")).into())
-                .child(drawing_action_icon(2, TEXT))
+                .hover(|e| e.bg(DOWN_BG))
+                .tooltip(move |_, cx| {
+                    let tip = clear_tip.clone();
+                    cx.new(|_| OwnedTooltip(tip)).into()
+                })
+                .child(drawing_action_icon(2, DOWN_FG))
+                .child(div().text_size(px(8.5)).text_color(DOWN_FG).child("Clear"))
                 .on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| on_drawing_edit(this, true, cx)),
-                ),
-        );
+                )
+        });
 
     // Bottom status bar
     let status_text = state.status_message.clone().unwrap_or_else(|| {
@@ -6876,5 +6989,111 @@ mod tests {
         assert!(chart.drill_context.is_some());
         chart.clear_drill_context();
         assert!(chart.drill_context.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn clean_chart_clears_indicators_overlays_and_drill_without_deleting_drawings() {
+        let study = bajang_core::studies::august_london_study();
+        let mut chart = ChartState::new(&study);
+        let sym = chart.active_symbol().to_string();
+        let base_ts = 1_700_000_000;
+        let raw_m5: Vec<Bar> = (0..600)
+            .map(|i| {
+                let p = 3550.0 + (i as f64) * 0.1;
+                sample_bar(base_ts + i as i64 * 300, p, p + 2.0, p - 1.5, p + 0.5, 20.0)
+            })
+            .collect();
+        chart.raw_m5 = Some(raw_m5);
+        assert!(chart.switch_timeframe(Timeframe::H4));
+        chart.show_volume = true;
+        chart.show_session_demarcators = true;
+        chart.show_daily_demarkers = true;
+        chart.show_weekly_demarkers = true;
+        chart.demarkers_open = true;
+        chart.show_session_vwap = true;
+        chart.show_vwap_envelope = true;
+        chart.show_volume_profile = true;
+        chart.show_macdv = true;
+        chart.indicators.add_ma();
+        chart.indicators_open = true;
+        chart.overlay_toggles.session_box = true;
+        chart.overlay_toggles.ib_levels = true;
+        chart.overlay_toggles.break_markers = true;
+
+        // Add a saved drawing that must survive clean_chart().
+        let p = crate::drawings::DrawingPoint {
+            timestamp: chart.bars[0].timestamp,
+            price: chart.bars[0].close,
+        };
+        chart
+            .drawings
+            .active_mut(&sym)
+            .start_or_commit_click(DrawingTool::HLine, p);
+        chart.drawings.active_mut(&sym).selected = Some(0);
+        assert_eq!(chart.drawings.active(&sym).items.len(), 1);
+
+        // Activate drill mode and context.
+        chart.drawings.active_mut(&sym).tool = DrawingTool::Drill;
+        assert!(chart.start_drill(2, Timeframe::M5));
+        assert!(chart.drill_context.is_some());
+
+        // Enter clean mode.
+        assert!(chart.clean_chart());
+        assert!(!chart.show_volume);
+        assert!(!chart.show_session_demarcators);
+        assert!(!chart.show_daily_demarkers);
+        assert!(!chart.show_weekly_demarkers);
+        assert!(!chart.demarkers_open);
+        assert!(!chart.show_session_vwap);
+        assert!(!chart.show_vwap_envelope);
+        assert!(!chart.show_volume_profile);
+        assert!(!chart.show_macdv);
+        assert!(chart.indicators.items.is_empty());
+        assert!(!chart.indicators_open);
+        assert_eq!(chart.overlay_toggles, OverlayToggles::default());
+        assert!(chart.drill_context.is_none());
+        assert_eq!(chart.drawings.active(&sym).tool, DrawingTool::None);
+        assert!(chart.drawings.active(&sym).selected.is_none());
+        assert!(!chart.show_drawings);
+        // Saved drawings are preserved non-destructively.
+        assert_eq!(chart.drawings.active(&sym).items.len(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn clean_chart_when_hidden_restores_show_drawings() {
+        let study = bajang_core::studies::august_london_study();
+        let mut chart = ChartState::new(&study);
+        assert!(chart.show_drawings);
+
+        assert!(chart.clean_chart());
+        assert!(!chart.show_drawings);
+
+        // Clicking Clean again restores drawing visibility while keeping indicators off.
+        assert!(!chart.clean_chart());
+        assert!(chart.show_drawings);
+        assert!(!chart.show_volume);
+        assert!(!chart.show_session_vwap);
+        assert!(!chart.show_macdv);
+    }
+
+    #[::core::prelude::v1::test]
+    fn selecting_drawing_tool_re_enables_show_drawings() {
+        let study = bajang_core::studies::august_london_study();
+        let mut chart = ChartState::new(&study);
+        let sym = chart.active_symbol().to_string();
+
+        assert!(chart.clean_chart());
+        assert!(!chart.show_drawings);
+
+        // Pointer and Drill keep drawings hidden.
+        chart.select_drawing_tool(DrawingTool::None);
+        assert!(!chart.show_drawings);
+        chart.select_drawing_tool(DrawingTool::Drill);
+        assert!(!chart.show_drawings);
+
+        // Selecting a drawing tool makes drawings visible again immediately.
+        chart.select_drawing_tool(DrawingTool::Box);
+        assert!(chart.show_drawings);
+        assert_eq!(chart.drawings.active(&sym).tool, DrawingTool::Box);
     }
 }

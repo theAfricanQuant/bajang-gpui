@@ -6926,6 +6926,24 @@ impl BajangApp {
                 this.chart.hovered_bar_idx = None;
                 cx.notify();
             },
+            |this, cx| {
+                this.chart.demarkers_open = false;
+                this.chart.indicators_open = false;
+                this.session_pair_open = false;
+                this.base_anchor_open = false;
+                this.ib_dropdown_open = false;
+                this.stretch_dropdown_open = false;
+                this.filter_dropdown_open = false;
+                this.symbol_dropdown_open = false;
+                this.drawing_drag = None;
+                if this.chart.clean_chart() {
+                    this.london_open_enabled = false;
+                    this.ny_open_enabled = false;
+                    this.volatility_breakout = false;
+                    this.save_chart_state();
+                }
+                cx.notify();
+            },
             |this, delta_y, cx| {
                 let total = this.chart.bars.len();
                 if delta_y > 1.0 {
@@ -7099,7 +7117,8 @@ impl BajangApp {
                     return;
                 }
                 // Cursor mode selects and edits a drawing before falling back to chart panning.
-                if let (Some(geo), Some(scale)) =
+                if this.chart.show_drawings {
+                    if let (Some(geo), Some(scale)) =
                     (this.chart.plot_geo.get(), this.chart.drawing_scale.get())
                 {
                     let range = this.chart.viewport.visible_range(this.chart.bars.len());
@@ -7150,6 +7169,7 @@ impl BajangApp {
                     } else if let Some(state) = this.chart.drawings.by_key.get_mut(&key) {
                         state.selected = None;
                     }
+                }
                 }
                 this.chart.drag_anchor_x = Some(f32::from(pos.x));
                 this.chart.drag_start_offset = this.chart.viewport.offset_from_end;
@@ -7256,13 +7276,8 @@ impl BajangApp {
                 if tool == DrawingTool::Drill && !drill::can_drill_from(this.chart.timeframe) {
                     return;
                 }
-                let key = drawings::DrawingStore::key(this.chart.active_symbol());
-                let state = this.chart.drawings.by_key.entry(key).or_default();
-                state.tool = tool;
-                state.pending = None;
-                state.measured = None;
+                this.chart.select_drawing_tool(tool);
                 if tool != DrawingTool::None {
-                    state.selected = None;
                     this.drawing_drag = None;
                 }
                 cx.notify();
