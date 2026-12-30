@@ -1266,6 +1266,22 @@ impl ChartState {
         self.data_revision = self.data_revision.wrapping_add(1);
     }
 
+    pub fn switch_timeframe(&mut self, tf: Timeframe) -> bool {
+        if self.timeframe == tf {
+            return false;
+        }
+        let key = DrawingStore::key(self.active_symbol());
+        if let Some(drawings) = self.drawings.by_key.get_mut(&key) {
+            drawings.pending = None;
+            drawings.measured = None;
+            drawings.selected = None;
+        }
+        self.timeframe = tf;
+        self.viewport.reset();
+        self.hovered_bar_idx = None;
+        self.resample_cached(tf)
+    }
+
     pub fn resample_cached(&mut self, tf: Timeframe) -> bool {
         let Some(raw) = self.raw_m5.as_ref() else {
             return false;
@@ -2498,11 +2514,7 @@ pub fn render_chart_panel<V: 'static>(
                 .when_some(indicators_menu, |el, menu| el.child(deferred(menu))),
         )
         .when(
-            state
-                .drawings
-                .active(symbol, timeframe_label(tf))
-                .pending
-                .is_some(),
+            state.drawings.active(symbol).pending.is_some(),
             |e| e.child(div().text_xs().text_color(ACCENT).child("Click 2nd point…")),
         )
         .child(
@@ -3074,7 +3086,7 @@ pub fn render_chart_panel<V: 'static>(
     let visible_range_for_canvas = range.clone();
     let (all_bars_for_canvas, raw_bars_for_canvas) = cached_bar_vectors(state);
     let extra_canvas: Option<(ExtraStudy, Rc<ExtraStudyData>)> = active_extra.zip(extra_data);
-    let drawings_for_canvas = state.drawings.active(symbol, timeframe_label(tf));
+    let drawings_for_canvas = state.drawings.active(symbol);
     let stretch_for_canvas = if active_stretch == StretchSpec::None {
         Rc::new(Vec::new())
     } else {
@@ -3349,26 +3361,29 @@ pub fn render_chart_panel<V: 'static>(
                 };
                 match *item {
                     Drawing::VLine { timestamp } => {
-                        if let Some(x) = drawing_x(timestamp) {
-                            for yy in (plot_top as i32..(plot_top + price_area_h) as i32).step_by(9)
-                            {
-                                window.paint_quad(fill(
-                                    Bounds::new(
-                                        point(px(x), px(yy as f32)),
-                                        size(px(1.5), px(5.0)),
-                                    ),
-                                    with_alpha(drawing_color, 0.9),
-                                ));
-                            }
-                            if drawings_for_canvas.selected == Some(drawing_idx) {
-                                let y = plot_top + price_area_h / 2.;
-                                window.paint_quad(fill(
-                                    Bounds::new(
-                                        point(px(x - 3.), px(y - 3.)),
-                                        size(px(6.), px(6.)),
-                                    ),
-                                    c(0xffffff),
-                                ));
+                        if crate::drawings::timestamp_in_range(timestamp, &anchors) {
+                            if let Some(x) = drawing_x(timestamp) {
+                                for yy in
+                                    (plot_top as i32..(plot_top + price_area_h) as i32).step_by(9)
+                                {
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(x), px(yy as f32)),
+                                            size(px(1.5), px(5.0)),
+                                        ),
+                                        with_alpha(drawing_color, 0.9),
+                                    ));
+                                }
+                                if drawings_for_canvas.selected == Some(drawing_idx) {
+                                    let y = plot_top + price_area_h / 2.;
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(x - 3.), px(y - 3.)),
+                                            size(px(6.), px(6.)),
+                                        ),
+                                        c(0xffffff),
+                                    ));
+                                }
                             }
                         }
                     }
@@ -4766,7 +4781,7 @@ pub fn render_chart_panel<V: 'static>(
         }))
         .child(chart_canvas);
 
-    let active_drawing = state.drawings.active(symbol, timeframe_label(tf));
+    let active_drawing = state.drawings.active(symbol);
     let drawing_strip = [
         (DrawingTool::None, "Cursor"),
         (DrawingTool::Box, "Box"),
@@ -5844,6 +5859,137 @@ mod tests {
             &study,
         );
         assert!(chart.raw_m5.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn drawings_persist_across_timeframes_and_isolate_tickers() {
+        let mut chart = ChartState::new(&august_london_study());
+        let xau = chart.active_symbol().to_string();
+        assert_eq!(xau, "XAUUSD");
+        let bars: Vec<Bar> = (0..100)
+            .map(|i| sample_bar(i * 300, 2500.0 + i as f64, 2502.0 + i as f64, 2499.0 + i as f64, 2501.0 + i as f64, 100.0))
+            .collect();
+        chart.raw_m5 = Some(bars.clone());
+        chart.bars = bars;
+
+        let p1 = crate::drawings::DrawingPoint {
+            timestamp: 900,
+            price: 2505.0,
+        };
+        let p2 = crate::drawings::DrawingPoint {
+            timestamp: 3_600,
+            price: 2520.0,
+        };
+        let d = chart.drawings.active_mut(&xau);
+        d.start_or_commit_click(DrawingTool::HLine, p1);
+        d.start_or_commit_click(DrawingTool::VLine, p1);
+        d.start_or_commit_click(DrawingTool::Trendline, p1);
+        d.start_or_commit_click(DrawingTool::Trendline, p2);
+        d.start_or_commit_click(DrawingTool::Box, p1);
+        d.start_or_commit_click(DrawingTool::Box, p2);
+        d.selected = Some(0);
+        d.pending = Some(p1);
+
+        let expected = chart.drawings.active(&xau).items.clone();
+        assert_eq!(expected.len(), 4);
+
+        for tf in [Timeframe::M15, Timeframe::H1, Timeframe::H4, Timeframe::D1, Timeframe::M5] {
+            let _ = chart.switch_timeframe(tf);
+            let active = chart.drawings.active(&xau);
+            assert_eq!(active.items, expected, "drawings lost on {tf:?}");
+            assert!(active.pending.is_none());
+            assert!(active.selected.is_none());
+        }
+
+        // Switching to a different ticker must not leak XAUUSD drawings.
+        assert!(chart.drawings.active("US500").items.is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn indicators_and_toggles_persist_and_recompute_on_timeframe_switch() {
+        let mut chart = ChartState::new(&august_london_study());
+        let bars: Vec<Bar> = (0..120)
+            .map(|i| {
+                let base = 100.0 + (i as f64) * 0.5;
+                sample_bar(
+                    i * 300,
+                    base,
+                    base + 2.0,
+                    base - 1.0,
+                    base + 1.0,
+                    100.0 + (i % 7) as f64 * 10.0,
+                )
+            })
+            .collect();
+        chart.raw_m5 = Some(bars.clone());
+        chart.bars = bars;
+        chart.show_session_vwap = true;
+        chart.show_vwap_envelope = true;
+        chart.vwap_anchor = VwapAnchor::NyOpen;
+        chart.show_volume_profile = true;
+        chart.show_macdv = true;
+        chart.show_volume = true;
+        chart.show_session_demarcators = true;
+        chart.show_daily_demarkers = true;
+        chart.show_weekly_demarkers = true;
+        chart.indicators.add_ma();
+        let indicator_count = chart.indicators.items.len();
+
+        let rev_m5 = chart.data_revision;
+        let vwap_m5 = cached_session_vwap(&chart);
+        let macdv_m5 = cached_macdv(&chart);
+        let ind_m5 = cached_indicator_data(&chart);
+        let vp_m5 = cached_volume_profile(&chart, &(0..chart.bars.len())).unwrap();
+        assert_eq!(vwap_m5.vwap.len(), 120);
+        assert_eq!(macdv_m5.macdv.len(), 120);
+
+        // M5 -> M15
+        assert!(chart.switch_timeframe(Timeframe::M15));
+        assert!(chart.data_revision > rev_m5);
+        assert_eq!(chart.bars.len(), 40);
+        assert!(chart.show_session_vwap);
+        assert!(chart.show_vwap_envelope);
+        assert_eq!(chart.vwap_anchor, VwapAnchor::NyOpen);
+        assert!(chart.show_volume_profile);
+        assert!(chart.show_macdv);
+        assert!(chart.show_volume);
+        assert!(chart.show_session_demarcators);
+        assert!(chart.show_daily_demarkers);
+        assert!(chart.show_weekly_demarkers);
+        assert_eq!(chart.indicators.items.len(), indicator_count);
+
+        let vwap_m15 = cached_session_vwap(&chart);
+        let macdv_m15 = cached_macdv(&chart);
+        let ind_m15 = cached_indicator_data(&chart);
+        let vp_m15 = cached_volume_profile(&chart, &(0..chart.bars.len())).unwrap();
+        assert_eq!(vwap_m15.vwap.len(), 40);
+        assert_eq!(macdv_m15.macdv.len(), 40);
+        assert_eq!(ind_m15.series[0].1.len(), 40);
+        assert!(!Rc::ptr_eq(&vwap_m5, &vwap_m15));
+        assert!(!Rc::ptr_eq(&macdv_m5, &macdv_m15));
+        assert!(!Rc::ptr_eq(&ind_m5, &ind_m15));
+        assert!(!Rc::ptr_eq(&vp_m5, &vp_m15));
+
+        // H1 -> D1 -> H1 preserves toggles even across intraday-only gates
+        assert!(chart.switch_timeframe(Timeframe::H1));
+        assert!(chart.switch_timeframe(Timeframe::D1));
+        assert!(chart.show_session_demarcators);
+        assert!(chart.show_daily_demarkers);
+        assert!(chart.show_weekly_demarkers);
+        assert!(chart.show_session_vwap);
+        assert!(chart.show_vwap_envelope);
+        assert!(chart.show_volume_profile);
+        assert!(chart.show_macdv);
+        // Intraday-safe rendering doesn't panic on D1 bars
+        let _ = cached_session_vwap(&chart);
+        let _ = cached_macdv(&chart);
+        let _ = cached_indicator_data(&chart);
+        let _ = cached_volume_profile(&chart, &(0..chart.bars.len()));
+
+        assert!(chart.switch_timeframe(Timeframe::H1));
+        assert!(chart.show_session_demarcators);
+        assert!(chart.show_session_vwap);
+        assert!(chart.show_macdv);
     }
 
     fn sample_bar(ts: i64, open: f64, high: f64, low: f64, close: f64, volume: f64) -> Bar {
