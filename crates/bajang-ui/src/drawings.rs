@@ -6,6 +6,7 @@ use std::collections::HashMap;
 pub enum DrawingTool {
     #[default]
     None,
+    Drill,
     Box,
     Trendline,
     VLine,
@@ -22,7 +23,11 @@ pub enum Drawing {
     Box { p1: DrawingPoint, p2: DrawingPoint },
     Trendline { p1: DrawingPoint, p2: DrawingPoint },
     VLine { timestamp: i64 },
-    HLine { price: f64 },
+    HLine {
+        price: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_ts: Option<i64>,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragHandle {
@@ -49,7 +54,7 @@ impl DrawingState {
         }
         self.tool = tool;
         match tool {
-            DrawingTool::None => self.pending = None,
+            DrawingTool::None | DrawingTool::Drill => self.pending = None,
             DrawingTool::VLine => {
                 self.items.push(Drawing::VLine {
                     timestamp: point.timestamp,
@@ -57,7 +62,10 @@ impl DrawingState {
                 self.pending = None;
             }
             DrawingTool::HLine => {
-                self.items.push(Drawing::HLine { price: point.price });
+                self.items.push(Drawing::HLine {
+                    price: point.price,
+                    start_ts: None,
+                });
                 self.pending = None;
             }
             DrawingTool::Box | DrawingTool::Trendline | DrawingTool::Measure => {
@@ -96,6 +104,7 @@ impl DrawingState {
 }
 
 /// Finds the topmost drawing under a pixel point. `map` converts drawing anchors to pixels.
+#[cfg(test)]
 pub fn hit_test<F, P>(
     drawings: &[Drawing],
     target: (f32, f32),
@@ -106,6 +115,41 @@ pub fn hit_test<F, P>(
 ) -> Option<(usize, DragHandle)>
 where
     F: Fn(DrawingPoint) -> Option<(f32, f32)>,
+    P: Fn(f64) -> Option<f32>,
+{
+    let map_hline = |ts: i64| {
+        map(DrawingPoint {
+            timestamp: ts,
+            price: 0.0,
+        })
+        .map(|p| p.0)
+    };
+    hit_test_with_hline_anchor(
+        drawings,
+        target,
+        &map,
+        map_hline,
+        &price_y,
+        x_bounds,
+        threshold_px,
+    )
+}
+
+/// Variant of `hit_test` that uses a dedicated resolver for anchored `HLine`
+/// start X positions so out-of-range future anchors return `None` (matching
+/// the renderer) without affecting other drawing types.
+pub fn hit_test_with_hline_anchor<F, H, P>(
+    drawings: &[Drawing],
+    target: (f32, f32),
+    map: F,
+    hline_start_x: H,
+    price_y: P,
+    x_bounds: (f32, f32),
+    threshold_px: f32,
+) -> Option<(usize, DragHandle)>
+where
+    F: Fn(DrawingPoint) -> Option<(f32, f32)>,
+    H: Fn(i64) -> Option<f32>,
     P: Fn(f64) -> Option<f32>,
 {
     let near = |a: (f32, f32), b: (f32, f32), t: f32| (a.0 - b.0).hypot(a.1 - b.1) <= t;
@@ -144,9 +188,22 @@ where
                     return Some((i, DragHandle::Body));
                 }
             }
-            Drawing::HLine { price } => {
+            Drawing::HLine { price, start_ts } => {
                 let Some(y) = price_y(*price) else { continue };
-                if target.0 >= x_bounds.0 && target.0 <= x_bounds.1 && (target.1 - y).abs() <= 6.0 {
+                let left = match start_ts {
+                    None => x_bounds.0,
+                    Some(ts) => {
+                        let Some(x) = hline_start_x(*ts) else {
+                            continue;
+                        };
+                        x.max(x_bounds.0)
+                    }
+                };
+                if left <= x_bounds.1
+                    && target.0 >= left
+                    && target.0 <= x_bounds.1
+                    && (target.1 - y).abs() <= 6.0
+                {
                     return Some((i, DragHandle::Body));
                 }
             }
@@ -166,7 +223,7 @@ where
 
 pub fn apply_drag(drawing: &mut Drawing, handle: DragHandle, from: DrawingPoint, to: DrawingPoint) {
     match drawing {
-        Drawing::HLine { price } => *price = to.price,
+        Drawing::HLine { price, .. } => *price = to.price,
         Drawing::VLine { timestamp } => *timestamp = to.timestamp,
         Drawing::Box { p1, p2 } | Drawing::Trendline { p1, p2 } => match handle {
             DragHandle::P1 => *p1 = to,
@@ -322,6 +379,37 @@ pub fn timestamp_x(timestamp: i64, bars: &[(i64, f64)], left: f32, width: f32) -
     Some(left + (idx as f32 + 0.5) * width / bars.len() as f32)
 }
 
+/// Shared start-X resolver for `HLine` rendering and hit-testing:
+/// - `start_ts == None`: full-width line starting at `left`.
+/// - `start_ts == Some(ts)` earlier than first bar: clamped to `left`.
+/// - `start_ts == Some(ts)` beyond the last visible bar (plus one step): `None`.
+/// - Otherwise: bar center X for `ts`.
+pub fn hline_ray_start_x(
+    start_ts: Option<i64>,
+    bars: &[(i64, f64)],
+    left: f32,
+    width: f32,
+) -> Option<f32> {
+    let Some(ts) = start_ts else {
+        return Some(left);
+    };
+    let (Some(&(first, _)), Some(&(last, _))) = (bars.first(), bars.last()) else {
+        return None;
+    };
+    let step = if bars.len() >= 2 {
+        (last.saturating_sub(first) / (bars.len() as i64 - 1)).max(1)
+    } else {
+        300
+    };
+    if ts < first {
+        Some(left)
+    } else if ts >= last.saturating_add(step) {
+        None
+    } else {
+        timestamp_x(ts, bars, left, width)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,9 +466,15 @@ mod tests {
     #[test]
     fn migrate_legacy_keys_merges_per_symbol_and_isolates_tickers() {
         let mut store = DrawingStore::default();
-        let hline = Drawing::HLine { price: 2500.0 };
+        let hline = Drawing::HLine {
+            price: 2500.0,
+            start_ts: None,
+        };
         let vline = Drawing::VLine { timestamp: 1_800 };
-        let us_hline = Drawing::HLine { price: 5800.0 };
+        let us_hline = Drawing::HLine {
+            price: 5800.0,
+            start_ts: None,
+        };
         store.by_key.insert(
             "XAUUSD|5m".into(),
             DrawingState {
@@ -433,7 +527,10 @@ mod tests {
     #[test]
     fn undo_clears_pending_point() {
         let mut state = DrawingState::default();
-        state.items.push(Drawing::HLine { price: 1. });
+        state.items.push(Drawing::HLine {
+            price: 1.,
+            start_ts: None,
+        });
         state.selected = Some(0);
         state.undo_last();
         assert_eq!(state.selected, None);
@@ -476,7 +573,10 @@ mod tests {
         let map = |p: DrawingPoint| Some((p.timestamp as f32 * 10., p.price as f32 * 10.));
         let mut state = DrawingState {
             items: vec![
-                Drawing::HLine { price: 2. },
+                Drawing::HLine {
+                    price: 2.,
+                    start_ts: None,
+                },
                 Drawing::VLine { timestamp: 10 },
                 Drawing::Trendline { p1: a, p2: b },
                 Drawing::Box { p1: a, p2: b },
@@ -527,7 +627,10 @@ mod tests {
         .is_none());
         assert_eq!(
             hit_test(
-                &[Drawing::HLine { price: 2. }],
+                &[Drawing::HLine {
+                    price: 2.,
+                    start_ts: None,
+                }],
                 (140., 20.),
                 |_| None,
                 |p| Some(p as f32 * 10.),
@@ -545,7 +648,13 @@ mod tests {
                 price: 7.,
             },
         );
-        assert_eq!(state.items[0], Drawing::HLine { price: 7. });
+        assert_eq!(
+            state.items[0],
+            Drawing::HLine {
+                price: 7.,
+                start_ts: None,
+            }
+        );
         apply_drag(
             &mut state.items[1],
             DragHandle::Body,
@@ -591,5 +700,99 @@ mod tests {
         assert!(measure_summary("SPY", p(0.), p(1.), 3).contains("+0.00%"));
         assert!(measure_summary("SPY", p(f64::NAN), p(1.), 3).contains("+0.00%"));
         assert_eq!(tick_size_and_unit("GCO"), (0.01, "ticks"));
+    }
+    #[test]
+    fn legacy_hline_without_start_ts_deserializes() {
+        let json = r#"{"HLine":{"price":2512.5}}"#;
+        let parsed: Drawing = serde_json::from_str(json).expect("legacy HLine deserializes");
+        assert_eq!(
+            parsed,
+            Drawing::HLine {
+                price: 2512.5,
+                start_ts: None,
+            }
+        );
+        let anchored = Drawing::HLine {
+            price: 2512.5,
+            start_ts: Some(1_700_000_000),
+        };
+        let encoded = serde_json::to_string(&anchored).unwrap();
+        let roundtrip: Drawing = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(roundtrip, anchored);
+    }
+    #[test]
+    fn anchored_hline_future_start_ts_returns_no_hit() {
+        let bars: Vec<(i64, f64)> = (0..10).map(|i| (1_000 + i * 300, 100.0)).collect();
+        let future_ts = 1_000 + 20 * 300;
+        let past_ts = 500;
+        let inside_ts = 1_000 + 5 * 300;
+
+        assert_eq!(hline_ray_start_x(Some(future_ts), &bars, 10.0, 200.0), None);
+        assert_eq!(
+            hline_ray_start_x(Some(past_ts), &bars, 10.0, 200.0),
+            Some(10.0)
+        );
+        let inside_x = hline_ray_start_x(Some(inside_ts), &bars, 10.0, 200.0).unwrap();
+
+        let future_hline = [Drawing::HLine {
+            price: 100.0,
+            start_ts: Some(future_ts),
+        }];
+        let map = |p: DrawingPoint| {
+            let x = timestamp_x(p.timestamp, &bars, 10.0, 200.0)?;
+            Some((x, p.price as f32))
+        };
+        let map_hline = |ts: i64| hline_ray_start_x(Some(ts), &bars, 10.0, 200.0);
+
+        // Future anchor is suppressed (no hit even at the rightmost bar).
+        assert!(hit_test_with_hline_anchor(
+            &future_hline,
+            (200.0, 100.0),
+            map,
+            map_hline,
+            |p| Some(p as f32),
+            (10.0, 210.0),
+            6.0,
+        )
+        .is_none());
+
+        // Inside anchor hits only to the right of its start X.
+        let inside_hline = [Drawing::HLine {
+            price: 100.0,
+            start_ts: Some(inside_ts),
+        }];
+        assert!(hit_test_with_hline_anchor(
+            &inside_hline,
+            (inside_x - 20.0, 100.0),
+            map,
+            map_hline,
+            |p| Some(p as f32),
+            (10.0, 210.0),
+            6.0,
+        )
+        .is_none());
+        assert_eq!(
+            hit_test_with_hline_anchor(
+                &inside_hline,
+                (inside_x + 20.0, 100.0),
+                map,
+                map_hline,
+                |p| Some(p as f32),
+                (10.0, 210.0),
+                6.0,
+            ),
+            Some((0, DragHandle::Body))
+        );
+
+        // Failed timestamp mapping does not fall back to full plot for anchored HLine.
+        assert!(hit_test(
+            &future_hline,
+            (50.0, 100.0),
+            |_| None,
+            |p| Some(p as f32),
+            (10.0, 210.0),
+            6.0,
+        )
+        .is_none());
     }
 }

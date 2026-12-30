@@ -29,6 +29,10 @@ use gpui::prelude::*;
 use gpui::*;
 
 use crate::drawings::{Drawing, DrawingStore, DrawingTool};
+use crate::drill::{
+    band_x_span, can_drill_from, format_drill_tooltip, frame_viewport_for_drill, lower_timeframes,
+    pin_hl_to_store, timeframe_badge, DrillAction, DrillContext,
+};
 use crate::extra_studies::{
     ib_study_status, paint_gap_fill, paint_ib_quadrants_and_ext, paint_midnight_open,
     paint_session_pivots, paint_weekly_open, status_meta, to_ohlcv_bars, ExtraStudy,
@@ -87,7 +91,7 @@ fn compute_chart_breakouts(
 use crate::persist::ChartTemplate;
 use crate::theme::{
     c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, NEUTRAL_FG,
-    ROW_ALT, SCREENED_BG, TEXT, UP_FG, WARN_BG, WARN_FG,
+    ROW_ALT, SCREENED_BG, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
 };
 
 // ---------------------------------------------------------------- palette ---
@@ -922,6 +926,7 @@ pub struct ChartState {
     pub ib_bars: usize,
     pub templates: Vec<ChartTemplate>,
     pub drawings: DrawingStore,
+    pub drill_context: Option<DrillContext>,
     /// Revision for bar inputs used by render-time derived data.
     data_revision: u64,
     render_cache: RefCell<ChartRenderCache>,
@@ -1276,10 +1281,104 @@ impl ChartState {
             drawings.measured = None;
             drawings.selected = None;
         }
+        if let Some(ref ctx) = self.drill_context {
+            if !ctx.matches_chart(self.active_symbol(), tf) {
+                self.drill_context = None;
+            }
+        }
         self.timeframe = tf;
         self.viewport.reset();
         self.hovered_bar_idx = None;
         self.resample_cached(tf)
+    }
+
+    /// Clear any active ephemeral HTF drill-down context.
+    pub fn clear_drill_context(&mut self) {
+        self.drill_context = None;
+    }
+
+    /// Begin drilling into the candle at `bar_index` on `target_tf` (usually `M5`).
+    /// Returns `true` if bars were immediately resampled from cached M5 data,
+    /// or `false` if the caller needs to trigger a fetch (or if the drill was a no-op).
+    pub fn start_drill(&mut self, bar_index: usize, target_tf: Timeframe) -> bool {
+        if !can_drill_from(self.timeframe) {
+            return false;
+        }
+        let Some(&bar) = self.bars.get(bar_index) else {
+            return false;
+        };
+        let symbol = self.active_symbol().to_string();
+        let Some(ctx) = DrillContext::from_bar(
+            symbol.clone(),
+            self.timeframe,
+            bar,
+            self.viewport.visible_count,
+            self.viewport.offset_from_end,
+        ) else {
+            return false;
+        };
+        if !ctx.matches_chart(&symbol, target_tf) {
+            return false;
+        }
+        self.drill_context = Some(ctx);
+        // When dropping onto the lowest TF, return cursor to pointer mode so the
+        // user isn't left holding a disabled Drill tool.
+        if target_tf == Timeframe::M5 {
+            let key = DrawingStore::key(&symbol);
+            if let Some(d) = self.drawings.by_key.get_mut(&key) {
+                if d.tool == DrawingTool::Drill {
+                    d.tool = DrawingTool::None;
+                }
+            }
+        }
+        let resampled = self.switch_timeframe(target_tf);
+        if resampled {
+            self.frame_drill_viewport();
+        }
+        resampled
+    }
+
+    /// Frame the viewport so the active drill HTF window sits on the left with
+    /// ~1-2x width of follow-through lower-TF bars visible to the right.
+    pub fn frame_drill_viewport(&mut self) {
+        let Some(ref ctx) = self.drill_context else {
+            return;
+        };
+        if !ctx.matches_chart(self.active_symbol(), self.timeframe) {
+            return;
+        }
+        let (vis, offset) = frame_viewport_for_drill(
+            &self.bars,
+            ctx.source_open_ts,
+            ctx.source_close_ts,
+            self.timeframe,
+            MIN_VISIBLE_BARS,
+            MAX_VISIBLE_BARS,
+        );
+        self.viewport.visible_count = vis;
+        self.viewport.offset_from_end = offset;
+        self.viewport.clamp(self.bars.len());
+    }
+
+    /// Return to the drill's `source_tf` and restore the saved zoom/scroll viewport.
+    /// Returns `None` if no drill context is active, `Some(true)` if resampled
+    /// from cache immediately, or `Some(false)` if the caller should fetch.
+    pub fn back_from_drill(&mut self) -> Option<bool> {
+        let ctx = self.drill_context.take()?;
+        let resampled = self.switch_timeframe(ctx.source_tf);
+        self.viewport.visible_count = ctx.prev_visible_count;
+        self.viewport.offset_from_end = ctx.prev_offset_from_end;
+        self.viewport.clamp(self.bars.len());
+        Some(resampled)
+    }
+
+    /// Pin the active drill candle's High and Low as permanent horizontal lines
+    /// inside `DrawingStore`. Returns `true` when newly pinned.
+    pub fn pin_drill_hl(&mut self) -> bool {
+        let Some(ctx) = self.drill_context.as_mut() else {
+            return false;
+        };
+        pin_hl_to_store(&mut self.drawings, ctx)
     }
 
     pub fn resample_cached(&mut self, tf: Timeframe) -> bool {
@@ -1347,6 +1446,7 @@ impl ChartState {
             ib_bars: DEFAULT_IB_BARS,
             templates: Vec::new(),
             drawings: DrawingStore::default(),
+            drill_context: None,
             data_revision: 0,
             render_cache: RefCell::default(),
             stashed_live: None,
@@ -1430,7 +1530,15 @@ impl ChartState {
                     self.status_message = note;
                     self.is_error = is_error;
                     self.hovered_bar_idx = None;
-                    self.viewport.clamp(self.bars.len());
+                    if self
+                        .drill_context
+                        .as_ref()
+                        .is_some_and(|d| d.matches_chart(self.active_symbol(), self.timeframe))
+                    {
+                        self.frame_drill_viewport();
+                    } else {
+                        self.viewport.clamp(self.bars.len());
+                    }
                 }
             }
             FetchOutcome::Failed {
@@ -1498,6 +1606,20 @@ fn drawing_rail_icon(tool: DrawingTool) -> impl IntoElement {
                     path.line_to(point(px(x + 10.), px(y + 12.)));
                     path.line_to(point(px(x + 15.), px(y + 12.)));
                     path.line_to(point(px(x + 5.), px(y + 3.)));
+                }
+                DrawingTool::Drill => {
+                    // Outer HTF frame
+                    path.move_to(point(px(x + 4.), px(y + 3.)));
+                    path.line_to(point(px(x + 16.), px(y + 3.)));
+                    path.line_to(point(px(x + 16.), px(y + 10.)));
+                    path.move_to(point(px(x + 4.), px(y + 3.)));
+                    path.line_to(point(px(x + 4.), px(y + 10.)));
+                    // Downward drill arrow
+                    path.move_to(point(px(x + 10.), px(y + 7.)));
+                    path.line_to(point(px(x + 10.), px(y + 17.)));
+                    path.move_to(point(px(x + 6.5), px(y + 13.5)));
+                    path.line_to(point(px(x + 10.), px(y + 17.)));
+                    path.line_to(point(px(x + 13.5), px(y + 13.5)));
                 }
                 DrawingTool::Box => {
                     path.move_to(point(px(x + 3.), px(y + 4.)));
@@ -1618,13 +1740,14 @@ pub fn render_chart_panel<V: 'static>(
     on_reset: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_scroll_zoom: impl Fn(&mut V, f32, &mut Context<V>) + 'static,
     on_pointer_move: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
-    on_pointer_down: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
+    on_pointer_down: impl Fn(&mut V, Point<Pixels>, bool, &mut Context<V>) + 'static,
     on_pointer_up: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_indicators_panel: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_indicator: impl Fn(&mut V, IndicatorAction, &mut Context<V>) + 'static + Clone,
     on_drawing_tool: impl Fn(&mut V, DrawingTool, &mut Context<V>) + 'static + Clone,
     on_drawing_edit: impl Fn(&mut V, bool, &mut Context<V>) + 'static + Clone,
     on_delete_selected: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
+    on_drill_action: impl Fn(&mut V, DrillAction, &mut Context<V>) + 'static + Clone,
     on_toggle_volume: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_sessions: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_daily_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
@@ -3087,6 +3210,11 @@ pub fn render_chart_panel<V: 'static>(
     let (all_bars_for_canvas, raw_bars_for_canvas) = cached_bar_vectors(state);
     let extra_canvas: Option<(ExtraStudy, Rc<ExtraStudyData>)> = active_extra.zip(extra_data);
     let drawings_for_canvas = state.drawings.active(symbol);
+    let drill_for_canvas = state
+        .drill_context
+        .as_ref()
+        .filter(|d| d.matches_chart(symbol, tf))
+        .cloned();
     let stretch_for_canvas = if active_stretch == StretchSpec::None {
         Rc::new(Vec::new())
     } else {
@@ -3204,6 +3332,10 @@ pub fn render_chart_panel<V: 'static>(
             );
             if let Some((es, ref data)) = extra_canvas {
                 extra_levels.extend(data.levels(es));
+            }
+            if let Some(ref d) = drill_for_canvas {
+                extra_levels.push(d.high);
+                extra_levels.push(d.low);
             }
             let scale = PriceScale::from_bars_with_levels(
                 &visible_bars,
@@ -3387,9 +3519,14 @@ pub fn render_chart_panel<V: 'static>(
                             }
                         }
                     }
-                    Drawing::HLine { price } if price.is_finite() => {
+                    Drawing::HLine { price, start_ts } if price.is_finite() => {
+                        let Some(line_start_x) = crate::drawings::hline_ray_start_x(
+                            start_ts, &anchors, plot_left, plot_width,
+                        ) else {
+                            continue;
+                        };
                         let y = scale.price_to_y(price);
-                        for xx in (plot_left as i32..(plot_left + plot_width) as i32).step_by(9) {
+                        for xx in (line_start_x as i32..(plot_left + plot_width) as i32).step_by(9) {
                             window.paint_quad(fill(
                                 Bounds::new(point(px(xx as f32), px(y)), size(px(5.0), px(1.5))),
                                 drawing_color,
@@ -3407,7 +3544,7 @@ pub fn render_chart_panel<V: 'static>(
                             TEXT,
                         );
                         if drawings_for_canvas.selected == Some(drawing_idx) {
-                            let x = plot_left + plot_width / 2.;
+                            let x = (line_start_x + plot_left + plot_width) / 2.;
                             window.paint_quad(fill(
                                 Bounds::new(point(px(x - 3.), px(y - 3.)), size(px(6.), px(6.))),
                                 c(0xffffff),
@@ -4733,8 +4870,187 @@ pub fn render_chart_panel<V: 'static>(
                 slot_w,
             );
 
+            // HTF Drill-down reference band (behind candles)
+            if let Some(ref d) = drill_for_canvas {
+                if let Some((band_left, band_right, _)) = band_x_span(
+                    &visible_bars,
+                    d.source_open_ts,
+                    d.source_close_ts,
+                    plot_left,
+                    plot_width,
+                ) {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(band_left), px(plot_top)),
+                            size(px((band_right - band_left).max(1.0)), px(price_area_h)),
+                        ),
+                        with_alpha(ACCENT, 0.08),
+                    ));
+                    for edge_x in [band_left, band_right] {
+                        for yy in (plot_top as i32..(plot_top + price_area_h) as i32).step_by(9) {
+                            let seg_h = 5.0_f32.min(plot_top + price_area_h - yy as f32).max(1.0);
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(edge_x), px(yy as f32)), size(px(1.0), px(seg_h))),
+                                with_alpha(ACCENT, 0.45),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            // Drill mode candle hover highlight (subtle vertical column)
+            if drawings_for_canvas.tool == DrawingTool::Drill && can_drill_from(tf) {
+                if let Some(vi) = hovered_vis_idx {
+                    if vi < n {
+                        let col_x = plot_left + vi as f32 * slot_w;
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(col_x), px(plot_top)),
+                                size(px(slot_w.max(2.0)), px(price_area_h)),
+                            ),
+                            with_alpha(ACCENT, 0.14),
+                        ));
+                    }
+                }
+            }
+
             // Last-price marker on right axis
             paint_last_price_marker(window, cx, &visible_bars, &scale, plot_left, plot_width);
+
+            // HTF Drill-down projected High/Low rays, labels, and right-axis tags
+            if let Some(ref d) = drill_for_canvas {
+                if let Some((_, _, ray_start_x)) = band_x_span(
+                    &visible_bars,
+                    d.source_open_ts,
+                    d.source_close_ts,
+                    plot_left,
+                    plot_width,
+                ) {
+                    let plot_right = plot_left + plot_width;
+                    let badge = timeframe_badge(d.source_tf);
+                    let rays = [
+                        (
+                            d.high,
+                            UP_FG,
+                            UP_BG,
+                            format!("{badge} High · {}", format_price(d.high)),
+                            format!("{badge} H"),
+                            -14.0_f32,
+                        ),
+                        (
+                            d.low,
+                            DOWN_FG,
+                            DOWN_BG,
+                            format!("{badge} Low · {}", format_price(d.low)),
+                            format!("{badge} L"),
+                            4.0_f32,
+                        ),
+                    ];
+                    for (price, color, bg, label_text, tag_text, label_dy) in rays {
+                        if !price.is_finite() {
+                            continue;
+                        }
+                        let y = scale.price_to_y(price);
+                        if y < plot_top - 4.0 || y > plot_top + price_area_h + 4.0 {
+                            continue;
+                        }
+                        let mut xx = ray_start_x;
+                        while xx < plot_right {
+                            let seg_w = 6.0_f32.min(plot_right - xx);
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(xx), px(y)), size(px(seg_w), px(1.25))),
+                                with_alpha(color, 0.90),
+                            ));
+                            xx += 10.0;
+                        }
+                        let label_shared = SharedString::from(label_text);
+                        let run = TextRun {
+                            len: label_shared.len(),
+                            font: font("sans-serif"),
+                            color: color.into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = window
+                            .text_system()
+                            .shape_line(label_shared, px(10.0), &[run], None);
+                        let lw = f32::from(shaped.width());
+                        let lx = (ray_start_x + 6.0).min((plot_right - lw - 8.0).max(plot_left + 4.0));
+                        let ly = (y + label_dy).clamp(plot_top + 2.0, plot_top + price_area_h - 14.0);
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(lx - 4.0), px(ly - 1.0)), size(px(lw + 8.0), px(13.0))),
+                            with_alpha(CARD, 0.88),
+                        ));
+                        let _ = shaped.paint(
+                            point(px(lx), px(ly)),
+                            px(12.0),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                        crate::extra_studies::paint_axis_tag(
+                            window,
+                            cx,
+                            plot_right,
+                            y,
+                            PRICE_AXIS_WIDTH,
+                            tag_text.into(),
+                            bg,
+                            color,
+                            color,
+                        );
+                    }
+                }
+            }
+
+            // Drill mode compact hover tooltip pill
+            if drawings_for_canvas.tool == DrawingTool::Drill && can_drill_from(tf) {
+                if let Some(vi) = hovered_vis_idx {
+                    if let Some(bar) = visible_bars.get(vi) {
+                        let tip = SharedString::from(format_drill_tooltip(
+                            tf,
+                            Timeframe::M5,
+                            bar.timestamp,
+                        ));
+                        let run = TextRun {
+                            len: tip.len(),
+                            font: font("sans-serif"),
+                            color: TEXT.into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = window
+                            .text_system()
+                            .shape_line(tip, px(10.5), &[run], None);
+                        let tw = f32::from(shaped.width());
+                        let col_center = plot_left + (vi as f32 + 0.5) * slot_w;
+                        let pill_w = tw + 14.0;
+                        let pill_x = (col_center - pill_w / 2.0)
+                            .clamp(plot_left + 4.0, (plot_left + plot_width - pill_w - 4.0).max(plot_left + 4.0));
+                        let pill_y = (hover_y.unwrap_or(plot_top + 28.0) - 28.0)
+                            .clamp(plot_top + 4.0, (plot_top + price_area_h - 24.0).max(plot_top + 4.0));
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(pill_x), px(pill_y)), size(px(pill_w), px(20.0))),
+                            with_alpha(CARD, 0.94),
+                        ));
+                        window.paint_quad(fill(
+                            Bounds::new(point(px(pill_x), px(pill_y)), size(px(2.0), px(20.0))),
+                            ACCENT,
+                        ));
+                        let _ = shaped.paint(
+                            point(px(pill_x + 8.0), px(pill_y + 4.0)),
+                            px(13.0),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            }
 
             // Interactive crosshair
             paint_crosshair(
@@ -4766,7 +5082,7 @@ pub fn render_chart_panel<V: 'static>(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                on_pointer_down(this, ev.position, cx);
+                on_pointer_down(this, ev.position, ev.modifiers.shift, cx);
             }),
         )
         .on_mouse_up(
@@ -4782,8 +5098,10 @@ pub fn render_chart_panel<V: 'static>(
         .child(chart_canvas);
 
     let active_drawing = state.drawings.active(symbol);
+    let drill_enabled = can_drill_from(tf);
     let drawing_strip = [
         (DrawingTool::None, "Cursor"),
+        (DrawingTool::Drill, "Drill"),
         (DrawingTool::Box, "Box"),
         (DrawingTool::Trendline, "Trend"),
         (DrawingTool::VLine, "VLine"),
@@ -4803,27 +5121,53 @@ pub fn render_chart_panel<V: 'static>(
             .border_r_1()
             .border_color(BORDER),
         |col, (tool, label)| {
+            let is_drill = tool == DrawingTool::Drill;
+            let disabled = is_drill && !drill_enabled;
+            let is_active = active_drawing.tool == tool && !disabled;
             let cb = on_drawing_tool.clone();
-            col.child(
-                div()
-                    .id(format!("drawing-strip-{label}"))
-                    .w(px(30.))
-                    .h(px(30.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded_md()
+            let tip_text = if disabled {
+                "Drill (switch to 15m+)"
+            } else if is_drill {
+                "Drill candle to 5m (or Shift+Click)"
+            } else {
+                label
+            };
+            let mut btn = div()
+                .id(format!("drawing-strip-{label}"))
+                .w(px(32.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .bg(if is_active { ACCENT } else { ROW_ALT })
+                .tooltip(move |_, cx| cx.new(|_| DrawingTooltip(tip_text)).into())
+                .child(drawing_rail_icon(tool));
+            if is_drill {
+                btn = btn.py(px(3.)).child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(if disabled {
+                            c(0x50596b)
+                        } else if is_active {
+                            ACCENT_DARK
+                        } else {
+                            MUTED
+                        })
+                        .child("Drill"),
+                );
+            } else {
+                btn = btn.h(px(30.));
+            }
+            if disabled {
+                btn = btn.opacity(0.45).cursor_default();
+            } else {
+                btn = btn
                     .cursor_pointer()
-                    .bg(if active_drawing.tool == tool {
-                        ACCENT
-                    } else {
-                        ROW_ALT
-                    })
                     .hover(|e| e.bg(CARD))
-                    .tooltip(move |_, cx| cx.new(|_| DrawingTooltip(label)).into())
-                    .child(drawing_rail_icon(tool))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, tool, cx))),
-            )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, tool, cx)));
+            }
+            col.child(btn)
         },
     );
     let undo_cb = on_drawing_edit.clone();
@@ -4918,6 +5262,128 @@ pub fn render_chart_panel<V: 'static>(
         .text_color(status_color)
         .child(status_text);
 
+    let drill_breadcrumb = state
+        .drill_context
+        .as_ref()
+        .filter(|d| d.matches_chart(symbol, tf))
+        .map(|d| {
+            let src_badge = timeframe_badge(d.source_tf);
+            let range_text = d.range_label();
+            let pinned = d.pinned;
+            let back_cb = on_drill_action.clone();
+            let pin_cb = on_drill_action.clone();
+            let clear_cb = on_drill_action.clone();
+
+            let mut tf_pills = div().flex().items_center().gap_1();
+            for &ltf in lower_timeframes(d.source_tf) {
+                let active = tf == ltf;
+                let sw_cb = on_drill_action.clone();
+                tf_pills = tf_pills.child(
+                    div()
+                        .id(format!("drill-tf-{}", timeframe_label(ltf)))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_xs()
+                        .cursor_pointer()
+                        .bg(if active { ACCENT } else { CARD })
+                        .text_color(if active { ACCENT_DARK } else { MUTED })
+                        .border_1()
+                        .border_color(if active { ACCENT } else { BORDER })
+                        .hover(|e| e.text_color(TEXT))
+                        .child(timeframe_label(ltf))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            sw_cb(this, DrillAction::SwitchTf(ltf), cx);
+                        })),
+                );
+            }
+
+            let mut pin_btn = div()
+                .id("drill-pin-hl")
+                .px_2()
+                .py(px(2.))
+                .rounded_sm()
+                .text_xs()
+                .border_1()
+                .border_color(if pinned { UP_FG } else { BORDER })
+                .bg(if pinned { UP_BG } else { CARD })
+                .text_color(if pinned { UP_FG } else { TEXT })
+                .child(if pinned { "Pinned H/L" } else { "Pin H/L" });
+            if !pinned {
+                pin_btn = pin_btn
+                    .cursor_pointer()
+                    .hover(|e| e.border_color(ACCENT))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        pin_cb(this, DrillAction::PinHL, cx);
+                    }));
+            }
+
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(ROW_ALT)
+                .border_b_1()
+                .border_color(BORDER)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("drill-back-btn")
+                                .px_2()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .bg(with_alpha(ACCENT, 0.16))
+                                .text_color(ACCENT)
+                                .border_1()
+                                .border_color(with_alpha(ACCENT, 0.45))
+                                .hover(|e| e.bg(with_alpha(ACCENT, 0.25)))
+                                .child(format!("← Back to {src_badge}"))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    back_cb(this, DrillAction::Back, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(MUTED)
+                                .child(format!("Viewing {src_badge} bar · {range_text}")),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(tf_pills)
+                        .child(pin_btn)
+                        .child(
+                            div()
+                                .id("drill-clear-btn")
+                                .px_1p5()
+                                .py(px(2.))
+                                .rounded_sm()
+                                .text_xs()
+                                .cursor_pointer()
+                                .text_color(MUTED)
+                                .hover(|e| e.bg(CARD).text_color(TEXT))
+                                .child("✕")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    clear_cb(this, DrillAction::Clear, cx);
+                                })),
+                        ),
+                )
+        });
+
     div()
         .relative()
         .flex_1()
@@ -4932,6 +5398,7 @@ pub fn render_chart_panel<V: 'static>(
         .when_some(symbol_chips, |el, menu| el.child(deferred(menu)))
         .child(hud)
         .child(legend)
+        .when_some(drill_breadcrumb, |el, bar| el.child(bar))
         .child(
             div()
                 .flex_1()
@@ -6218,5 +6685,90 @@ mod tests {
             (prior.last().unwrap().start_ts, prior.last().unwrap().end_ts),
             (open, close)
         );
+    }
+
+    #[::core::prelude::v1::test]
+    fn chart_drill_down_lifecycle_and_restore() {
+        let study = bajang_core::studies::august_london_study();
+        let mut chart = ChartState::new(&study);
+        // Provide 600 M5 bars (50 hours) so resampling to H4/H1/M15/M5 works locally.
+        let base_ts = 1_700_000_000;
+        let raw_m5: Vec<Bar> = (0..600)
+            .map(|i| {
+                let p = 3550.0 + (i as f64) * 0.1;
+                sample_bar(base_ts + i as i64 * 300, p, p + 2.0, p - 1.5, p + 0.5, 20.0)
+            })
+            .collect();
+        chart.raw_m5 = Some(raw_m5);
+        assert!(chart.switch_timeframe(Timeframe::H4));
+        chart.viewport.visible_count = 15;
+        chart.viewport.offset_from_end = 2;
+        chart.viewport.clamp(chart.bars.len());
+        let saved_vis = chart.viewport.visible_count;
+        let saved_off = chart.viewport.offset_from_end;
+
+        let target_bar = chart.bars[3];
+        let sym = chart.active_symbol().to_string();
+        chart.drawings.active_mut(&sym).tool = DrawingTool::Drill;
+
+        assert!(chart.start_drill(3, Timeframe::M5));
+        assert_eq!(chart.timeframe, Timeframe::M5);
+        assert_eq!(chart.drawings.active(&sym).tool, DrawingTool::None);
+        let ctx = chart.drill_context.as_ref().expect("drill context active");
+        assert_eq!(ctx.source_tf, Timeframe::H4);
+        assert_eq!(ctx.source_open_ts, target_bar.timestamp);
+        assert_eq!(ctx.high, target_bar.high);
+        assert_eq!(ctx.low, target_bar.low);
+        assert_eq!(ctx.prev_visible_count, saved_vis);
+        assert_eq!(ctx.prev_offset_from_end, saved_off);
+
+        // Switching to another lower TF keeps drill_context active.
+        assert!(chart.switch_timeframe(Timeframe::M15));
+        assert!(chart.drill_context.is_some());
+        assert!(chart.switch_timeframe(Timeframe::H1));
+        assert!(chart.drill_context.is_some());
+
+        // Pin H/L writes UTC-anchored lines into DrawingStore and prevents duplicates.
+        assert!(chart.pin_drill_hl());
+        assert_eq!(
+            chart.drawings.active(&sym).items,
+            vec![
+                Drawing::HLine {
+                    price: target_bar.high,
+                    start_ts: Some(target_bar.timestamp),
+                },
+                Drawing::HLine {
+                    price: target_bar.low,
+                    start_ts: Some(target_bar.timestamp),
+                },
+            ]
+        );
+        assert!(!chart.pin_drill_hl());
+        assert_eq!(chart.drawings.active(&sym).items.len(), 2);
+
+        // Back restores source_tf, saved viewport, and clears drill_context.
+        assert_eq!(chart.back_from_drill(), Some(true));
+        assert!(chart.drill_context.is_none());
+        assert_eq!(chart.timeframe, Timeframe::H4);
+        assert_eq!(chart.viewport.visible_count, saved_vis);
+        assert_eq!(chart.viewport.offset_from_end, saved_off);
+
+        // Drilling from M5 is strictly a no-op.
+        assert!(chart.switch_timeframe(Timeframe::M5));
+        assert!(!chart.start_drill(0, Timeframe::M5));
+        assert!(chart.drill_context.is_none());
+
+        // Switching to >= source_tf clears drill_context.
+        assert!(chart.switch_timeframe(Timeframe::H4));
+        assert!(chart.start_drill(2, Timeframe::M5));
+        assert!(chart.drill_context.is_some());
+        assert!(chart.switch_timeframe(Timeframe::H4));
+        assert!(chart.drill_context.is_none());
+
+        // Symbol change clears drill_context explicitly.
+        assert!(chart.start_drill(2, Timeframe::M5));
+        assert!(chart.drill_context.is_some());
+        chart.clear_drill_context();
+        assert!(chart.drill_context.is_none());
     }
 }

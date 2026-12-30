@@ -101,7 +101,7 @@ fn finite(state: &ChartPersistState) -> bool {
             Drawing::Box { p1, p2 } | Drawing::Trendline { p1, p2 } => {
                 p1.price.is_finite() && p2.price.is_finite()
             }
-            Drawing::HLine { price } => price.is_finite(),
+            Drawing::HLine { price, .. } => price.is_finite(),
             Drawing::VLine { .. } => true,
         })
 }
