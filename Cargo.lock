@@ -545,6 +545,7 @@ dependencies = [
 name = "bajang-data"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "parquet",
  "serde",
  "serde_json",
