@@ -771,21 +771,6 @@ impl BajangApp {
         self.ib_report.recompute_if_loaded();
         let entity = cx.entity();
         let handlers = ib_report::IbReportHandlers {
-            on_pick_tab: {
-                let entity = entity.clone();
-                Box::new(move |tab: ib_report::IbReportTab| {
-                    let entity = entity.clone();
-                    Box::new(move |_: &ClickEvent, _, cx: &mut App| {
-                        entity.update(cx, |this, cx| {
-                            this.ib_report.active_tab = tab;
-                            this.ib_report.ticker_menu_open = false;
-                            this.ib_report.duration_menu_open = false;
-                            this.ib_report.recompute_if_loaded();
-                            cx.notify();
-                        });
-                    })
-                })
-            },
             on_pick_scenario: {
                 let entity = entity.clone();
                 Box::new(move |scenario: ib_report::RetestScenario| {
