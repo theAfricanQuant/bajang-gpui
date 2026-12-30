@@ -313,6 +313,9 @@ pub struct RetestExtensionBucket {
     pub retest_75: usize,
     pub retest_50: usize,
     pub retest_25: usize,
+    /// Post-break wick touch of the opposite IB edge (`low <= ib_low` on Up Break,
+    /// `high >= ib_high` on Down Break).
+    pub retest_opposite: usize,
     pub ext_05: usize,
     pub ext_10: usize,
     pub ext_15: usize,
@@ -345,6 +348,10 @@ impl RetestExtensionBucket {
 
     pub fn retest_25_pct(self) -> f64 {
         Self::pct(self.retest_25, self.total)
+    }
+
+    pub fn retest_opposite_pct(self) -> f64 {
+        Self::pct(self.retest_opposite, self.total)
     }
 
     pub fn ext_05_pct(self) -> f64 {
@@ -526,6 +533,7 @@ pub fn compute_ib_retest_extension_report_for_weekdays(
                                         after_break.iter().any(|b| b.low <= lo + 0.50 * range);
                                     let hit_25 =
                                         after_break.iter().any(|b| b.low <= lo + 0.25 * range);
+                                    let hit_opposite = after_break.iter().any(|b| b.low <= lo);
                                     if hit_100 {
                                         bucket.retest_100 += 1;
                                     } else {
@@ -534,6 +542,7 @@ pub fn compute_ib_retest_extension_report_for_weekdays(
                                     bucket.retest_75 += hit_75 as usize;
                                     bucket.retest_50 += hit_50 as usize;
                                     bucket.retest_25 += hit_25 as usize;
+                                    bucket.retest_opposite += hit_opposite as usize;
                                     bucket.ext_05 += after_break
                                         .iter()
                                         .any(|b| b.high >= hi + 0.5 * range)
@@ -559,6 +568,7 @@ pub fn compute_ib_retest_extension_report_for_weekdays(
                                         after_break.iter().any(|b| b.high >= lo + 0.50 * range);
                                     let hit_25 =
                                         after_break.iter().any(|b| b.high >= hi - 0.25 * range);
+                                    let hit_opposite = after_break.iter().any(|b| b.high >= hi);
                                     if hit_100 {
                                         bucket.retest_100 += 1;
                                     } else {
@@ -567,6 +577,7 @@ pub fn compute_ib_retest_extension_report_for_weekdays(
                                     bucket.retest_75 += hit_75 as usize;
                                     bucket.retest_50 += hit_50 as usize;
                                     bucket.retest_25 += hit_25 as usize;
+                                    bucket.retest_opposite += hit_opposite as usize;
                                     bucket.ext_05 += after_break
                                         .iter()
                                         .any(|b| b.low <= lo - 0.5 * range)
@@ -1979,6 +1990,7 @@ mod tests {
         let b = report.bucket(IbFormationOrder::HighFirst, BreakSide::Down);
         assert_eq!(b.total, 2);
         assert_eq!((b.no_retest, b.retest_100, b.retest_75, b.retest_50, b.retest_25), (1, 1, 1, 0, 0));
+        assert_eq!(b.retest_opposite, 0);
         assert_eq!((b.ext_05, b.ext_10, b.ext_15, b.ext_20), (2, 2, 1, 1));
         assert!((b.no_retest_pct() - 50.0).abs() < 1e-9);
         assert!((b.retest_100_pct() - 50.0).abs() < 1e-9);
@@ -2006,7 +2018,7 @@ mod tests {
         let b = report.bucket(IbFormationOrder::LowFirst, BreakSide::Up);
         assert_eq!(b.total, 1);
         assert_eq!(b.no_retest, 1);
-        assert_eq!((b.retest_100, b.retest_75, b.retest_50, b.retest_25), (0, 0, 0, 0));
+        assert_eq!((b.retest_100, b.retest_75, b.retest_50, b.retest_25, b.retest_opposite), (0, 0, 0, 0, 0));
         assert_eq!((b.ext_05, b.ext_10, b.ext_15, b.ext_20), (0, 0, 0, 0));
     }
 
@@ -2034,6 +2046,7 @@ mod tests {
                 b.retest_75_pct(),
                 b.retest_50_pct(),
                 b.retest_25_pct(),
+                b.retest_opposite_pct(),
                 b.ext_05_pct(),
                 b.ext_10_pct(),
                 b.ext_15_pct(),
