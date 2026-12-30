@@ -329,13 +329,11 @@ pub fn ruler_unit_for_symbol(symbol: &str) -> (f64, &'static str, usize) {
         "MXN", "ZAR", "TRY", "PLN", "HUF", "CZK", "CNH", "CNY",
     ];
     let upper = symbol.trim().to_ascii_uppercase();
-    let is_yahoo_fx = upper.ends_with("=X");
     let base = upper.strip_suffix("=X").unwrap_or(&upper);
-    let is_fx_pair = is_yahoo_fx
-        || (base.len() == 6
-            && base.is_ascii()
-            && FX_CODES.contains(&&base[0..3])
-            && FX_CODES.contains(&&base[3..6]));
+    let is_fx_pair = base.len() == 6
+        && base.is_ascii()
+        && FX_CODES.contains(&&base[0..3])
+        && FX_CODES.contains(&&base[3..6]);
     if is_fx_pair {
         if base.contains("JPY") {
             (0.01, "pips", 3)
@@ -980,10 +978,14 @@ mod tests {
         assert_eq!(ruler_unit_for_symbol("EURUSD=X"), (0.0001, "pips", 5));
 
         assert_eq!(ruler_unit_for_symbol("XAUUSD"), (1.0, "pts", 2));
+        assert_eq!(ruler_unit_for_symbol("XAUUSD=X"), (1.0, "pts", 2));
         assert_eq!(ruler_unit_for_symbol("XAGUSD"), (1.0, "pts", 2));
+        assert_eq!(ruler_unit_for_symbol("XAGUSD=X"), (1.0, "pts", 2));
         assert_eq!(ruler_unit_for_symbol("US500"), (1.0, "pts", 2));
         assert_eq!(ruler_unit_for_symbol("JP225"), (1.0, "pts", 2));
         assert_eq!(ruler_unit_for_symbol("BTCUSD"), (1.0, "pts", 2));
+        assert_eq!(ruler_unit_for_symbol("BTCUSD=X"), (1.0, "pts", 2));
+        assert_eq!(ruler_unit_for_symbol("FOO=X"), (1.0, "pts", 2));
         assert_eq!(ruler_unit_for_symbol("UNKNOWN"), (1.0, "pts", 2));
     }
 

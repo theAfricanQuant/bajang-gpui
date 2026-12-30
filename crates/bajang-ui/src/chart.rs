@@ -942,6 +942,7 @@ pub struct ChartState {
     pub drawings: DrawingStore,
     pub drill_context: Option<DrillContext>,
     pub ruler: Option<RulerState>,
+    pub ruler_mode: bool,
     /// Revision for bar inputs used by render-time derived data.
     data_revision: u64,
     render_cache: RefCell<ChartRenderCache>,
@@ -1363,17 +1364,9 @@ impl ChartState {
     /// Cancel an active ruler overlay and exit `Ruler` mode back to `Pointer`.
     /// Returns `true` if any visible ruler state or active tool changed.
     pub fn cancel_ruler(&mut self) -> bool {
-        let mut changed = self.ruler.take().is_some();
-        let key = DrawingStore::key(self.active_symbol());
-        if let Some(d) = self.drawings.by_key.get_mut(&key) {
-            if d.tool == DrawingTool::Measure {
-                d.tool = DrawingTool::None;
-                d.pending = None;
-                d.measured = None;
-                changed = true;
-            }
-        }
-        changed
+        let cleared_ruler = self.ruler.take().is_some();
+        let exited_mode = std::mem::take(&mut self.ruler_mode);
+        cleared_ruler || exited_mode
     }
 
     /// Put the Manual Chart into price-only Clean mode, or restore saved drawings if already hidden.
@@ -1382,6 +1375,7 @@ impl ChartState {
     /// and `false` when restoring `show_drawings = true`.
     pub fn clean_chart(&mut self) -> bool {
         self.clear_ruler();
+        self.ruler_mode = false;
         if !self.show_drawings {
             self.show_drawings = true;
             return false;
@@ -1411,15 +1405,17 @@ impl ChartState {
     }
 
     /// Select a drawing tool on the active symbol, re-enabling drawing visibility for drawing tools.
+    /// Selecting `DrawingTool::Measure` activates the strictly ephemeral `ruler_mode` without
+    /// touching `DrawingStore` or undo/redo stacks.
     pub fn select_drawing_tool(&mut self, tool: DrawingTool) {
-        if !matches!(
-            tool,
-            DrawingTool::None | DrawingTool::Drill | DrawingTool::Measure
-        ) {
-            self.show_drawings = true;
+        if tool == DrawingTool::Measure {
+            self.ruler_mode = true;
+            return;
         }
-        if tool != DrawingTool::Measure {
-            self.clear_ruler();
+        self.ruler_mode = false;
+        self.clear_ruler();
+        if !matches!(tool, DrawingTool::None | DrawingTool::Drill) {
+            self.show_drawings = true;
         }
         let key = DrawingStore::key(self.active_symbol());
         let state = self.drawings.by_key.entry(key).or_default();
@@ -1599,6 +1595,7 @@ impl ChartState {
             drawings: DrawingStore::default(),
             drill_context: None,
             ruler: None,
+            ruler_mode: false,
             data_revision: 0,
             render_cache: RefCell::default(),
             stashed_live: None,
@@ -5472,7 +5469,11 @@ pub fn render_chart_panel<V: 'static>(
             let is_drill = tool == DrawingTool::Drill;
             let is_ruler = tool == DrawingTool::Measure;
             let disabled = is_drill && !drill_enabled;
-            let is_active = active_drawing.tool == tool && !disabled;
+            let is_active = if is_ruler {
+                state.ruler_mode
+            } else {
+                !state.ruler_mode && active_drawing.tool == tool && !disabled
+            };
             let cb = on_drawing_tool.clone();
             let tip_text = if disabled {
                 "Drill (switch to 15m+)"
@@ -7351,12 +7352,15 @@ mod tests {
             price: 2012.5,
         };
 
-        // Enter Clean mode: selecting Ruler keeps show_drawings == false.
+        // Enter Clean mode: selecting Ruler keeps show_drawings == false
+        // and does NOT mutate DrawingStore.
         assert!(chart.clean_chart());
         assert!(!chart.show_drawings);
+        assert!(chart.drawings.by_key.is_empty());
         chart.select_drawing_tool(DrawingTool::Measure);
         assert!(!chart.show_drawings);
-        assert_eq!(chart.drawings.active(&sym).tool, DrawingTool::Measure);
+        assert!(chart.ruler_mode);
+        assert!(chart.drawings.by_key.is_empty());
 
         // Ephemeral drag (Middle-Drag / Alt+Drag): start -> update -> release clears it.
         chart.start_ruler(p1, true);
@@ -7380,6 +7384,7 @@ mod tests {
         // Esc cancels ruler overlay and exits Ruler mode back to Pointer.
         assert!(chart.cancel_ruler());
         assert!(chart.ruler.is_none());
+        assert!(!chart.ruler_mode);
         assert_eq!(chart.drawings.active(&sym).tool, DrawingTool::None);
         assert!(!chart.cancel_ruler());
     }

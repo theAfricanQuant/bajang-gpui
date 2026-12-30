@@ -7067,8 +7067,8 @@ impl BajangApp {
                     .get(&key)
                     .map(|d| d.tool)
                     .unwrap_or(DrawingTool::None);
-                // Alt+Drag or active Ruler tool starts the Crosshair Ruler (works even in Clean mode).
-                if alt || tool == DrawingTool::Measure {
+                // Alt+Drag or active Ruler mode starts the Crosshair Ruler (works even in Clean mode).
+                if alt || this.chart.ruler_mode {
                     if let (Some(geo), Some(scale)) =
                         (this.chart.plot_geo.get(), this.chart.drawing_scale.get())
                     {
