@@ -3,11 +3,13 @@
 //! - [`yahoo`]: Yahoo Finance `/v8/finance/chart` URL builder, parser, and
 //!   synchronous fetcher (`ureq`, no tokio).
 //! - [`cache`]: atomic, TTL-aware on-disk JSON bar cache.
+//! - [`eco_calendar`]: public economic calendar fetcher, parser, and TTL cache.
 //! - [`news_feed`]: public RSS news feed fetcher, parser, and TTL cache.
 //! - [`sessions`]: DST-aware market session schedules, clocks, and countdowns.
 //! - [`types`]: [`Bar`], [`Timeframe`], [`DataError`].
 
 pub mod cache;
+pub mod eco_calendar;
 pub mod fortress;
 pub mod news_feed;
 pub mod sessions;
