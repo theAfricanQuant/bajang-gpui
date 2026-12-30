@@ -6,6 +6,7 @@ pub mod indicators;
 pub mod levels;
 pub mod patterns;
 pub mod power_hour;
+pub mod profile;
 pub mod quant_contract;
 pub mod quant_sidecar;
 pub mod sessions;
@@ -13,6 +14,7 @@ pub mod storage;
 pub mod stretch;
 pub mod studies;
 pub mod validation;
+pub mod vwap;
 
 pub fn app_name() -> &'static str {
     "Bajang"

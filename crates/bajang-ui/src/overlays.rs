@@ -27,7 +27,7 @@ pub fn clamp_ib_bars(n: usize) -> usize {
 // ---------------------------------------------------------------- toggles ---
 
 /// Live visibility toggles for each IB12 overlay layer on the active study.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct OverlayToggles {
     pub session_box: bool,
     pub ib_levels: bool,
@@ -91,20 +91,6 @@ impl OverlayLevels {
 
     pub fn is_empty(&self) -> bool {
         self.active_count() == 0
-    }
-}
-
-impl Default for OverlayToggles {
-    fn default() -> Self {
-        Self {
-            session_box: true,
-            ib_levels: true,
-            break_markers: false,
-            levels: OverlayLevels::default(),
-            half_ext: false,
-            quadrants: false,
-            ext_1x: false,
-        }
     }
 }
 
@@ -1589,8 +1575,8 @@ mod tests {
     #[::core::prelude::v1::test]
     fn overlay_level_defaults_and_draft_apply_semantics() {
         let defaults = OverlayToggles::default();
-        assert!(defaults.session_box);
-        assert!(defaults.ib_levels);
+        assert!(!defaults.session_box);
+        assert!(!defaults.ib_levels);
         assert!(!defaults.break_markers);
         assert!(defaults.levels.is_empty());
         assert_eq!(defaults.levels.active_count(), 0);

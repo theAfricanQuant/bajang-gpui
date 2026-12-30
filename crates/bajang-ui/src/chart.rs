@@ -15,11 +15,13 @@ use bajang_core::indicators::{
 };
 use bajang_core::patterns::CandleDirection;
 use bajang_core::power_hour::PowerHourOutcome;
+use bajang_core::profile::{compute_volume_profile, VolumeProfile};
 use bajang_core::stretch::{
     aggregate_ny_days, compute_stretch_series, evaluate_breakout_filters, BreakoutFilter,
     ReferenceAnchor, StretchSpec,
 };
 use bajang_core::studies::{Outcome, Study};
+use bajang_core::vwap::{compute_session_vwap, VwapAnchor, VwapResult};
 use bajang_data::fortress::{load_fortress_bars, resample_bars, StatsWindow, FORTRESS_ASSETS};
 use bajang_data::{Bar, Timeframe};
 use gpui::prelude::*;
@@ -83,8 +85,8 @@ fn compute_chart_breakouts(
 
 use crate::persist::ChartTemplate;
 use crate::theme::{
-    c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, ROW_ALT, TEXT,
-    UP_FG, WARN_BG, WARN_FG,
+    c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, NEUTRAL_FG,
+    ROW_ALT, SCREENED_BG, TEXT, UP_FG, WARN_BG, WARN_FG,
 };
 
 // ---------------------------------------------------------------- palette ---
@@ -216,6 +218,182 @@ pub enum IndicatorAction {
     MacdParam(u64, char, isize),
     Step(u64, isize),
     Reset(u64),
+    ToggleSessionVwap,
+    ToggleVwapEnvelope,
+    SetVwapAnchor(VwapAnchor),
+    ToggleVolumeProfile,
+}
+
+/// Paints a session-aware line series that breaks cleanly whenever `session_keys[i]` changes.
+/// When `dashed` is `true`, alternates short painted segments and gaps.
+#[allow(clippy::too_many_arguments)]
+fn paint_session_series_line(
+    window: &mut Window,
+    values: &[Option<f64>],
+    session_keys: &[Option<i64>],
+    plot_left: f32,
+    slot_w: f32,
+    y_min: f32,
+    y_max: f32,
+    width: f32,
+    color: Rgba,
+    dashed: bool,
+    val_to_y: impl Fn(f64) -> f32,
+) {
+    let mut prev_pt: Option<Point<Pixels>> = None;
+    let mut prev_key: Option<i64> = None;
+    let mut builder = PathBuilder::stroke(px(width));
+    let mut has_segments = false;
+    let mut in_run = false;
+
+    for (i, val) in values.iter().enumerate() {
+        let key = session_keys.get(i).copied().flatten();
+        let session_reset = prev_key.is_some() && key != prev_key;
+        match val {
+            Some(v) if v.is_finite() => {
+                let x = plot_left + (i as f32 + 0.5) * slot_w;
+                let y = val_to_y(*v).clamp(y_min, y_max);
+                let pt = point(px(x), px(y));
+                if dashed {
+                    if !session_reset && i % 2 == 0 {
+                        if let Some(prev) = prev_pt {
+                            let mut seg = PathBuilder::stroke(px(width));
+                            seg.move_to(prev);
+                            seg.line_to(pt);
+                            if let Ok(path) = seg.build() {
+                                window.paint_path(path, color);
+                            }
+                        }
+                    }
+                } else if !in_run || session_reset {
+                    builder.move_to(pt);
+                    in_run = true;
+                } else {
+                    builder.line_to(pt);
+                    has_segments = true;
+                }
+                prev_pt = Some(pt);
+                prev_key = key;
+            }
+            _ => {
+                in_run = false;
+                prev_pt = None;
+                prev_key = key;
+            }
+        }
+    }
+
+    if !dashed && has_segments {
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+/// Paints a translucent horizontal Volume/TPO profile anchored to the right edge of the plot.
+#[allow(clippy::too_many_arguments)]
+fn paint_volume_profile(
+    window: &mut Window,
+    cx: &mut App,
+    profile: &VolumeProfile,
+    plot_left: f32,
+    plot_top: f32,
+    plot_width: f32,
+    price_bottom: f32,
+    price_to_y: impl Fn(f64) -> f32,
+) {
+    if profile.bins.is_empty() || profile.max_bin_weight <= 0.0 {
+        return;
+    }
+    let profile_right = plot_left + plot_width;
+    let max_bar_w = (plot_width * 0.18).clamp(40.0, 140.0);
+
+    for (i, bin) in profile.bins.iter().enumerate() {
+        let y_top = price_to_y(bin.high).clamp(plot_top, price_bottom);
+        let y_bot = price_to_y(bin.low).clamp(plot_top, price_bottom);
+        let h = (y_bot - y_top - 1.0).max(1.5);
+        if y_top >= price_bottom || y_bot <= plot_top {
+            continue;
+        }
+        let frac = (bin.weight / profile.max_bin_weight).clamp(0.0, 1.0) as f32;
+        let w = (frac * max_bar_w).max(1.0);
+        let bar_color = if i == profile.poc_idx {
+            with_alpha(WARN_FG, 0.42)
+        } else if bin.in_value_area {
+            with_alpha(ACCENT, 0.28)
+        } else {
+            with_alpha(NEUTRAL_FG, 0.14)
+        };
+        window.paint_quad(fill(
+            Bounds::new(point(px(profile_right - w), px(y_top)), size(px(w), px(h))),
+            bar_color,
+        ));
+    }
+
+    // Paint POC, VAH, VAL reference lines across the profile region.
+    let draw_ref_line = |window: &mut Window,
+                         cx: &mut App,
+                         price: f64,
+                         color: Rgba,
+                         thickness: f32,
+                         label: &'static str| {
+        let y = price_to_y(price);
+        if y < plot_top || y > price_bottom {
+            return;
+        }
+        let x0 = (profile_right - max_bar_w - 24.0).max(plot_left);
+        window.paint_quad(fill(
+            Bounds::new(point(px(x0), px(y)), size(px(profile_right - x0), px(thickness))),
+            color,
+        ));
+        let text = SharedString::from(label);
+        let run = TextRun {
+            len: text.len(),
+            font: font("sans-serif"),
+            color: color.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(text, px(8.5), &[run], None);
+        let _ = shaped.paint(
+            point(px(x0 + 2.0), px((y - 11.0).max(plot_top))),
+            px(32.0),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    };
+
+    draw_ref_line(window, cx, profile.vah, with_alpha(ACCENT, 0.65), 1.0, "VAH");
+    draw_ref_line(window, cx, profile.val, with_alpha(ACCENT, 0.65), 1.0, "VAL");
+    draw_ref_line(window, cx, profile.poc, WARN_FG, 1.5, "POC");
+
+    // Mode badge in the top-right corner inside plot bounds.
+    let badge = SharedString::from(profile.mode.label());
+    let run = TextRun {
+        len: badge.len(),
+        font: font("sans-serif"),
+        color: MUTED.into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let shaped = window
+        .text_system()
+        .shape_line(badge, px(9.0), &[run], None);
+    let badge_w = f32::from(shaped.width);
+    let _ = shaped.paint(
+        point(px((profile_right - badge_w - 6.0).max(plot_left)), px(plot_top + 4.0)),
+        px(badge_w + 4.0),
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 /// Paints a smooth line series on the canvas using `PathBuilder::stroke`,
@@ -715,6 +893,10 @@ pub struct ChartState {
     pub show_daily_demarkers: bool,
     pub show_weekly_demarkers: bool,
     pub demarkers_open: bool,
+    pub show_session_vwap: bool,
+    pub show_vwap_envelope: bool,
+    pub vwap_anchor: VwapAnchor,
+    pub show_volume_profile: bool,
     pub symbol_index: usize,
     pub session_pair: bajang_core::sessions::SessionPair,
     pub timeframe: Timeframe,
@@ -755,6 +937,8 @@ struct ChartRenderCache {
     indicators: RenderCacheMap<IndicatorRenderData>,
     stretches: RenderCacheMap<Vec<(i64, Option<f64>)>>,
     breakouts: RenderCacheMap<Vec<crate::overlays::BreakoutSegment>>,
+    session_vwap: Option<(String, Rc<VwapResult>)>,
+    volume_profile: Option<(String, Rc<VolumeProfile>)>,
 }
 
 const MAX_RENDER_CACHE_ENTRIES: usize = 64;
@@ -1030,6 +1214,34 @@ fn cached_chart_breakouts(
     value
 }
 
+fn cached_session_vwap(state: &ChartState) -> Rc<VwapResult> {
+    let ticker = state.active_symbol();
+    let key = format!("{}:{:?}:{ticker}", state.data_revision, state.vwap_anchor);
+    if let Some((cached_key, value)) = state.render_cache.borrow().session_vwap.as_ref() {
+        if cached_key == &key {
+            return Rc::clone(value);
+        }
+    }
+    let ohlcv = to_ohlcv_bars(&state.bars);
+    let value = Rc::new(compute_session_vwap(&ohlcv, state.vwap_anchor, ticker));
+    state.render_cache.borrow_mut().session_vwap = Some((key, Rc::clone(&value)));
+    value
+}
+
+fn cached_volume_profile(state: &ChartState, range: &Range<usize>) -> Option<Rc<VolumeProfile>> {
+    let key = format!("{}:{}:{}", state.data_revision, range.start, range.end);
+    if let Some((cached_key, value)) = state.render_cache.borrow().volume_profile.as_ref() {
+        if cached_key == &key {
+            return Some(Rc::clone(value));
+        }
+    }
+    let slice = state.bars.get(range.clone())?;
+    let ohlcv = to_ohlcv_bars(slice);
+    let profile = Rc::new(compute_volume_profile(&ohlcv, 28)?);
+    state.render_cache.borrow_mut().volume_profile = Some((key, Rc::clone(&profile)));
+    Some(profile)
+}
+
 impl ChartState {
     /// Drop cached M5 bars before starting a new symbol fetch.
     pub fn clear_raw_m5(&mut self) {
@@ -1072,9 +1284,13 @@ impl ChartState {
             raw_m5: None,
             show_volume: true,
             show_session_demarcators: false,
-            show_daily_demarkers: true,
+            show_daily_demarkers: false,
             show_weekly_demarkers: false,
             demarkers_open: false,
+            show_session_vwap: false,
+            show_vwap_envelope: false,
+            vwap_anchor: VwapAnchor::Auto,
+            show_volume_profile: false,
             symbol_index: default_symbol_idx,
             session_pair: bajang_core::sessions::default_session_pair_for_symbol("XAUUSD"),
             timeframe: tf,
@@ -1643,7 +1859,25 @@ pub fn render_chart_panel<V: 'static>(
         )
     });
 
-    let ind_active_count = state.indicators.items.len();
+    let ind_active_count = state.indicators.items.len()
+        + usize::from(state.show_session_vwap)
+        + usize::from(state.show_vwap_envelope)
+        + usize::from(state.show_volume_profile);
+    let show_session_vwap_for_canvas = state.show_session_vwap;
+    let show_vwap_envelope_for_canvas = state.show_vwap_envelope;
+    let show_volume_profile_for_canvas = state.show_volume_profile;
+    let session_vwap_data = if show_session_vwap_for_canvas || show_vwap_envelope_for_canvas {
+        Some(cached_session_vwap(state))
+    } else {
+        None
+    };
+    let visible_range_for_profile = state.viewport.visible_range(state.bars.len());
+    let volume_profile_for_canvas = if show_volume_profile_for_canvas {
+        cached_volume_profile(state, &visible_range_for_profile)
+    } else {
+        None
+    };
+    let visible_volume_profile_label = volume_profile_for_canvas.as_ref().map(|p| p.mode.label());
     let show_volume_for_canvas = state.show_volume;
     let show_sessions_for_canvas = state.show_session_demarcators && sessions_allowed_for_tf(tf);
     let show_daily_for_canvas = state.show_daily_demarkers && daily_demarkers_allowed_for_tf(tf);
@@ -1736,6 +1970,132 @@ pub fn render_chart_panel<V: 'static>(
             .border_color(BORDER)
             .rounded_md()
             .shadow_lg()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("Session VWAP & Profile"),
+            )
+            .child({
+                let cb = on_toggle_indicator.clone();
+                let active = state.show_session_vwap;
+                let resolved_anchor = state.vwap_anchor.resolve(state.active_symbol());
+                let is_twap = session_vwap_data
+                    .as_ref()
+                    .is_some_and(|res| res.is_twap_fallback);
+                let label = if active && is_twap {
+                    format!("✓ TWAP ({} · no vol)", resolved_anchor.label())
+                } else if active {
+                    format!("✓ Session VWAP ({})", resolved_anchor.label())
+                } else {
+                    format!("Session VWAP ({})", resolved_anchor.label())
+                };
+                div()
+                    .id("indicator-toggle-session-vwap")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .bg(if active { WARN_BG } else { CARD })
+                    .border_1()
+                    .border_color(if active { WARN_FG } else { BORDER })
+                    .text_color(if active { WARN_FG } else { TEXT })
+                    .hover(|el| el.bg(ROW_ALT))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cb(this, IndicatorAction::ToggleSessionVwap, cx)
+                    }))
+            })
+            .child({
+                let cb = on_toggle_indicator.clone();
+                let active = state.show_vwap_envelope;
+                let label = if active {
+                    "✓ VWAP Envelope (±1σ / ±2σ)"
+                } else {
+                    "VWAP Envelope (±1σ / ±2σ)"
+                };
+                div()
+                    .id("indicator-toggle-vwap-envelope")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .bg(if active { WARN_BG } else { CARD })
+                    .border_1()
+                    .border_color(if active { WARN_FG } else { BORDER })
+                    .text_color(if active { WARN_FG } else { TEXT })
+                    .hover(|el| el.bg(ROW_ALT))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cb(this, IndicatorAction::ToggleVwapEnvelope, cx)
+                    }))
+            })
+            .when(state.show_session_vwap || state.show_vwap_envelope, |el| {
+                let mut anchor_row = div()
+                    .flex()
+                    .flex_row()
+                    .gap_1()
+                    .px_1()
+                    .py_0p5();
+                for anchor in VwapAnchor::ALL {
+                    let cb = on_toggle_indicator.clone();
+                    let selected = state.vwap_anchor == anchor;
+                    anchor_row = anchor_row.child(
+                        div()
+                            .id(format!("vwap-anchor-{}", anchor.label()))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .bg(if selected { ACCENT } else { CARD })
+                            .border_1()
+                            .border_color(if selected { ACCENT } else { BORDER })
+                            .text_color(if selected { ACCENT_DARK } else { MUTED })
+                            .child(anchor.label())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cb(this, IndicatorAction::SetVwapAnchor(anchor), cx)
+                            })),
+                    );
+                }
+                el.child(anchor_row)
+            })
+            .child({
+                let cb = on_toggle_indicator.clone();
+                let active = state.show_volume_profile;
+                let mode_tag = visible_volume_profile_label
+                    .map(|lbl| format!(" ({lbl})"))
+                    .unwrap_or_default();
+                let label = if active {
+                    format!("✓ Volume Profile{mode_tag}")
+                } else {
+                    "Volume Profile".to_string()
+                };
+                div()
+                    .id("indicator-toggle-volume-profile")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .bg(if active { SCREENED_BG } else { CARD })
+                    .border_1()
+                    .border_color(if active { ACCENT } else { BORDER })
+                    .text_color(if active { ACCENT } else { TEXT })
+                    .hover(|el| el.bg(ROW_ALT))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cb(this, IndicatorAction::ToggleVolumeProfile, cx)
+                    }))
+            })
+            .child(div().mx_2().my_1().h(px(1.)).bg(BORDER))
             .child(
                 div()
                     .px_2()
@@ -2692,6 +3052,7 @@ pub fn render_chart_panel<V: 'static>(
             )
         })
         .collect();
+    let visible_range_for_vwap = range.clone();
 
     let chart_canvas = canvas(
         |_bounds, _window, _cx| (),
@@ -3812,6 +4173,143 @@ pub fn render_chart_panel<V: 'static>(
 
             // Paint every visible instance, keeping the drawing scale tied to the same price area.
             let price_bottom = plot_top + price_area_h;
+            if let Some(profile) = volume_profile_for_canvas.as_ref() {
+                paint_volume_profile(
+                    window,
+                    cx,
+                    profile,
+                    plot_left,
+                    plot_top,
+                    plot_width,
+                    price_bottom,
+                    |v| scale.price_to_y(v),
+                );
+            }
+            if let Some(res) = session_vwap_data.as_ref() {
+                let s_keys = res
+                    .session_keys
+                    .get(visible_range_for_vwap.clone())
+                    .unwrap_or(&[]);
+                if show_vwap_envelope_for_canvas {
+                    let u2 = res
+                        .upper_2
+                        .get(visible_range_for_vwap.clone())
+                        .unwrap_or(&[]);
+                    let l2 = res
+                        .lower_2
+                        .get(visible_range_for_vwap.clone())
+                        .unwrap_or(&[]);
+                    let u1 = res
+                        .upper_1
+                        .get(visible_range_for_vwap.clone())
+                        .unwrap_or(&[]);
+                    let l1 = res
+                        .lower_1
+                        .get(visible_range_for_vwap.clone())
+                        .unwrap_or(&[]);
+                    paint_session_series_line(
+                        window,
+                        u2,
+                        s_keys,
+                        plot_left,
+                        slot_w,
+                        plot_top,
+                        price_bottom,
+                        1.0,
+                        with_alpha(WARN_FG, 0.42),
+                        true,
+                        |v| scale.price_to_y(v),
+                    );
+                    paint_session_series_line(
+                        window,
+                        l2,
+                        s_keys,
+                        plot_left,
+                        slot_w,
+                        plot_top,
+                        price_bottom,
+                        1.0,
+                        with_alpha(WARN_FG, 0.42),
+                        true,
+                        |v| scale.price_to_y(v),
+                    );
+                    paint_session_series_line(
+                        window,
+                        u1,
+                        s_keys,
+                        plot_left,
+                        slot_w,
+                        plot_top,
+                        price_bottom,
+                        1.0,
+                        with_alpha(WARN_FG, 0.68),
+                        true,
+                        |v| scale.price_to_y(v),
+                    );
+                    paint_session_series_line(
+                        window,
+                        l1,
+                        s_keys,
+                        plot_left,
+                        slot_w,
+                        plot_top,
+                        price_bottom,
+                        1.0,
+                        with_alpha(WARN_FG, 0.68),
+                        true,
+                        |v| scale.price_to_y(v),
+                    );
+                }
+                if show_session_vwap_for_canvas {
+                    let vwap_vals = res
+                        .vwap
+                        .get(visible_range_for_vwap.clone())
+                        .unwrap_or(&[]);
+                    paint_session_series_line(
+                        window,
+                        vwap_vals,
+                        s_keys,
+                        plot_left,
+                        slot_w,
+                        plot_top,
+                        price_bottom,
+                        1.75,
+                        WARN_FG,
+                        false,
+                        |v| scale.price_to_y(v),
+                    );
+                }
+                // Compact top-left label indicating VWAP vs TWAP fallback and active anchor.
+                let kind = if res.is_twap_fallback { "TWAP" } else { "VWAP" };
+                let suffix = if show_vwap_envelope_for_canvas {
+                    " ±1σ/±2σ"
+                } else {
+                    ""
+                };
+                let label = SharedString::from(format!(
+                    "{kind} ({}){suffix}",
+                    res.anchor.label()
+                ));
+                let run = TextRun {
+                    len: label.len(),
+                    font: font("sans-serif"),
+                    color: WARN_FG.into(),
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let shaped = window
+                    .text_system()
+                    .shape_line(label, px(9.5), &[run], None);
+                let _ = shaped.paint(
+                    point(px(plot_left + 6.0), px(plot_top + 4.0)),
+                    px(f32::from(shaped.width) + 4.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
             for (inst, series) in &visible_indicator_series {
                 let color = c(inst.color_hex);
                 match inst.kind {
@@ -5213,9 +5711,19 @@ mod tests {
     }
 
     #[::core::prelude::v1::test]
-    fn chart_defaults_to_daily_demarkers_enabled() {
+    fn manual_chart_defaults_to_price_only() {
         let chart = ChartState::new(&august_london_study());
-        assert!(chart.show_daily_demarkers);
+        assert!(!chart.show_daily_demarkers);
+        assert!(!chart.show_weekly_demarkers);
+        assert!(!chart.show_session_demarcators);
+        assert!(!chart.overlay_toggles.session_box);
+        assert!(!chart.overlay_toggles.ib_levels);
+        assert!(!chart.overlay_toggles.break_markers);
+        assert!(!chart.show_session_vwap);
+        assert!(!chart.show_vwap_envelope);
+        assert!(!chart.show_volume_profile);
+        assert_eq!(chart.vwap_anchor, VwapAnchor::Auto);
+        assert!(chart.indicators.items.is_empty());
     }
 
     #[::core::prelude::v1::test]

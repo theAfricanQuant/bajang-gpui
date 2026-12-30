@@ -598,7 +598,7 @@ impl BajangApp {
             session_pair_open: false,
             defs,
             active_study: default_study,
-            london_open_enabled: true,
+            london_open_enabled: false,
             ny_open_enabled: false,
             center_view,
             studies_open,
@@ -7183,8 +7183,27 @@ impl BajangApp {
                     }
                     IndicatorAction::Step(id, delta) => indicators.step_period(id, delta),
                     IndicatorAction::Reset(id) => indicators.reset_period(id),
+                    IndicatorAction::ToggleSessionVwap => {
+                        this.chart.show_session_vwap = !this.chart.show_session_vwap;
+                    }
+                    IndicatorAction::ToggleVwapEnvelope => {
+                        this.chart.show_vwap_envelope = !this.chart.show_vwap_envelope;
+                    }
+                    IndicatorAction::SetVwapAnchor(anchor) => {
+                        this.chart.vwap_anchor = anchor;
+                    }
+                    IndicatorAction::ToggleVolumeProfile => {
+                        this.chart.show_volume_profile = !this.chart.show_volume_profile;
+                    }
                 }
-                if !matches!(action, IndicatorAction::Edit(_)) {
+                if !matches!(
+                    action,
+                    IndicatorAction::Edit(_)
+                        | IndicatorAction::ToggleSessionVwap
+                        | IndicatorAction::ToggleVwapEnvelope
+                        | IndicatorAction::SetVwapAnchor(_)
+                        | IndicatorAction::ToggleVolumeProfile
+                ) {
                     this.save_chart_state();
                 }
                 if matches!(
