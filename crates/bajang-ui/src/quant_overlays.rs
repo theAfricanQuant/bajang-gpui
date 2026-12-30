@@ -10,7 +10,7 @@ use bajang_core::quant_contract::{ChartBand, ChartMarker, ChartPayload, ChartSeg
 use gpui::*;
 
 use crate::overlays::{paint_dashed_hline, with_alpha};
-use crate::theme::{ACCENT, ACCENT_DARK, DOWN_FG, NEUTRAL_FG, SCREENED_FG, UP_FG, WARN_FG};
+use crate::theme::{ACCENT, ACCENT_DARK, DOWN_FG, MAROON, NEUTRAL_FG, SCREENED_FG, UP_FG, WARN_FG};
 
 /// Base half-size (in pixels) of rendered entry/exit markers.
 pub const MARKER_RADIUS: f32 = 4.5;
@@ -158,13 +158,18 @@ pub fn legend_items_for_strategy(strategy_id: &str) -> Vec<LegendItem> {
             },
             LegendItem {
                 symbol: "┄",
-                label: "Q25/50/75",
+                label: "0.75/0.50/0.25",
                 color: NEUTRAL_FG,
             },
             LegendItem {
                 symbol: "┄",
-                label: "Ext",
-                color: ACCENT,
+                label: "+Ext",
+                color: UP_FG,
+            },
+            LegendItem {
+                symbol: "┄",
+                label: "-Ext",
+                color: MAROON,
             },
             LegendItem {
                 symbol: "▮",
@@ -342,8 +347,8 @@ fn segment_style(role: &str, label: &str) -> (Rgba, bool) {
         "upper" => (UP_FG, true),
         "lower" => (DOWN_FG, true),
         "base" | "base_price" | "poi" => (WARN_FG, false),
-        "ib_ext_upper" | "ext_upper" => (ACCENT, true),
-        "ib_ext_lower" | "ext_lower" => (ACCENT, true),
+        "ib_ext_upper" | "ext_upper" => (UP_FG, true),
+        "ib_ext_lower" | "ext_lower" => (MAROON, true),
         _ if l == "base price" => (WARN_FG, false),
         _ if r.contains("ext") || l.contains("ext") => (ACCENT, true),
         _ if r.contains("q25") || r.contains("q50") || r.contains("q75") => (NEUTRAL_FG, true),
@@ -921,7 +926,7 @@ mod tests {
         build_draw_list, clip_time_range, legend_items_for_strategy, segment_style,
         timestamp_to_x, visible_payload_prices, MarkerSide, QuantOverlayBounds, MARKER_EXTENT,
     };
-    use crate::theme::{ACCENT, DOWN_FG, NEUTRAL_FG, SCREENED_FG, UP_FG, WARN_FG};
+    use crate::theme::{ACCENT, DOWN_FG, MAROON, NEUTRAL_FG, SCREENED_FG, UP_FG, WARN_FG};
     use bajang_core::quant_contract::ChartPayload;
     use serde_json::json;
 
@@ -1169,8 +1174,11 @@ mod tests {
         assert!(q_dashed);
 
         let (ext_color, ext_dashed) = segment_style("ib_ext_upper", "Ext +1x");
-        assert_eq!(ext_color, ACCENT);
+        assert_eq!(ext_color, UP_FG);
         assert!(ext_dashed);
+        let (ext_dn_color, ext_dn_dashed) = segment_style("ib_ext_lower", "Ext -1x");
+        assert_eq!(ext_dn_color, MAROON);
+        assert!(ext_dn_dashed);
 
         let (lower_color, lower_dashed) = segment_style("lower", "Lower");
         assert_eq!(lower_color, DOWN_FG);
@@ -1389,8 +1397,9 @@ mod tests {
         assert!(ib.iter().any(|i| i.label == "IBL" && i.color == DOWN_FG));
         assert!(ib
             .iter()
-            .any(|i| i.label == "Q25/50/75" && i.color == NEUTRAL_FG));
-        assert!(ib.iter().any(|i| i.label == "Ext" && i.color == ACCENT));
+            .any(|i| i.label == "0.75/0.50/0.25" && i.color == NEUTRAL_FG));
+        assert!(ib.iter().any(|i| i.label == "+Ext" && i.color == UP_FG));
+        assert!(ib.iter().any(|i| i.label == "-Ext" && i.color == MAROON));
         assert!(ib
             .iter()
             .any(|i| i.label == "IB Formation" && i.color == ACCENT));

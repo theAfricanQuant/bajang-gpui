@@ -3435,6 +3435,7 @@ pub fn render_chart_panel<V: 'static>(
             );
             paint_selected_overlay_levels(
                 window,
+                cx,
                 &overlays_for_canvas.overlays,
                 &visible_range_for_canvas,
                 toggles_for_canvas.levels,
@@ -3443,6 +3444,7 @@ pub fn render_chart_panel<V: 'static>(
                 plot_width,
                 plot_top,
                 price_area_h,
+                PRICE_AXIS_WIDTH,
                 slot_w,
                 |p| scale.price_to_y(p),
             );

@@ -17,7 +17,7 @@ use bajang_data::Bar;
 use gpui::*;
 
 use crate::overlays::{with_alpha, IbOverlay, OverlayToggles, StudyOverlayStyle};
-use crate::theme::{c, MUTED, UP_BG, UP_FG, WARN_BG, WARN_FG};
+use crate::theme::{c, MAROON, MUTED, UP_BG, UP_FG, WARN_BG, WARN_FG};
 
 // ---------------------------------------------------------------- palette ---
 
@@ -672,18 +672,14 @@ pub fn paint_ib_quadrants_and_ext(
         }
 
         if toggles.ext_1x {
-            for price in [ov.ib_high + width, ov.ib_low - width] {
+            for (price, color) in [
+                (ov.ib_high + width, with_alpha(UP_FG, 0.75)),
+                (ov.ib_low - width, with_alpha(MAROON, 0.85)),
+            ] {
                 let y = price_to_y(price);
                 if y >= plot_top && y <= plot_bottom {
                     crate::overlays::paint_dashed_hline(
-                        window,
-                        x1,
-                        x2,
-                        y,
-                        1.0,
-                        6.0,
-                        4.0,
-                        with_alpha(style.ext_color, 0.60),
+                        window, x1, x2, y, 1.0, 6.0, 4.0, color,
                     );
                 }
             }
