@@ -292,9 +292,22 @@ pub fn measure_summary(
         bar_delta.unsigned_abs()
     )
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrawingAction {
+    Undo,
+    Redo,
+    Clear,
+}
+
+const MAX_UNDO_HISTORY: usize = 100;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DrawingStore {
     pub by_key: HashMap<String, DrawingState>,
+    #[serde(skip)]
+    undo_stack: HashMap<String, Vec<Vec<Drawing>>>,
+    #[serde(skip)]
+    redo_stack: HashMap<String, Vec<Vec<Drawing>>>,
 }
 impl DrawingStore {
     /// Drawings are keyed per symbol so they persist across timeframe switches.
@@ -310,6 +323,142 @@ impl DrawingStore {
     #[allow(dead_code)]
     pub fn active_mut(&mut self, symbol: &str) -> &mut DrawingState {
         self.by_key.entry(Self::key(symbol)).or_default()
+    }
+    /// Record a pre-mutation snapshot for `symbol` and clear its redo stack.
+    pub fn record_undo_snapshot(&mut self, symbol: &str, before: Vec<Drawing>) {
+        let key = Self::key(symbol);
+        let stack = self.undo_stack.entry(key.clone()).or_default();
+        if stack.len() >= MAX_UNDO_HISTORY {
+            stack.remove(0);
+        }
+        stack.push(before);
+        if let Some(redo) = self.redo_stack.get_mut(&key) {
+            redo.clear();
+        }
+    }
+    /// True when `symbol` has an undo step available (history snapshot, drawing, or pending anchor).
+    pub fn can_undo(&self, symbol: &str) -> bool {
+        let key = Self::key(symbol);
+        self.undo_stack.get(&key).is_some_and(|s| !s.is_empty())
+            || self
+                .by_key
+                .get(&key)
+                .is_some_and(|s| !s.items.is_empty() || s.pending.is_some())
+    }
+    /// True when `symbol` has an undone step available to redo.
+    pub fn can_redo(&self, symbol: &str) -> bool {
+        let key = Self::key(symbol);
+        self.redo_stack.get(&key).is_some_and(|s| !s.is_empty())
+    }
+    /// Apply a drawing click for `symbol`. Returns `true` when an item was committed.
+    pub fn start_or_commit_click(
+        &mut self,
+        symbol: &str,
+        tool: DrawingTool,
+        point: DrawingPoint,
+    ) -> bool {
+        let key = Self::key(symbol);
+        let before = self
+            .by_key
+            .get(&key)
+            .map(|s| s.items.clone())
+            .unwrap_or_default();
+        let state = self.by_key.entry(key).or_default();
+        state.start_or_commit_click(tool, point);
+        let committed = state.items.len() > before.len();
+        if committed {
+            self.record_undo_snapshot(symbol, before);
+        }
+        committed
+    }
+    /// Undo the last drawing mutation for `symbol`, pushing the undone state onto its redo stack.
+    /// Returns `true` when state changed.
+    pub fn undo(&mut self, symbol: &str) -> bool {
+        let key = Self::key(symbol);
+        if let Some(prev) = self.undo_stack.get_mut(&key).and_then(Vec::pop) {
+            let state = self.by_key.entry(key.clone()).or_default();
+            let current = std::mem::replace(&mut state.items, prev);
+            state.pending = None;
+            if state.selected.is_some_and(|idx| idx >= state.items.len()) {
+                state.selected = None;
+            }
+            let redo = self.redo_stack.entry(key).or_default();
+            if redo.len() >= MAX_UNDO_HISTORY {
+                redo.remove(0);
+            }
+            redo.push(current);
+            return true;
+        }
+        let Some(state) = self.by_key.get_mut(&key) else {
+            return false;
+        };
+        if !state.items.is_empty() {
+            let current = state.items.clone();
+            state.undo_last();
+            let redo = self.redo_stack.entry(key).or_default();
+            if redo.len() >= MAX_UNDO_HISTORY {
+                redo.remove(0);
+            }
+            redo.push(current);
+            return true;
+        }
+        if state.pending.take().is_some() {
+            return true;
+        }
+        false
+    }
+    /// Redo the most recently undone drawing state for `symbol`, pushing current back onto undo.
+    /// Returns `true` when state changed.
+    pub fn redo(&mut self, symbol: &str) -> bool {
+        let key = Self::key(symbol);
+        let Some(next) = self.redo_stack.get_mut(&key).and_then(Vec::pop) else {
+            return false;
+        };
+        let state = self.by_key.entry(key.clone()).or_default();
+        let current = std::mem::replace(&mut state.items, next);
+        state.pending = None;
+        if state.selected.is_some_and(|idx| idx >= state.items.len()) {
+            state.selected = None;
+        }
+        let undo = self.undo_stack.entry(key).or_default();
+        if undo.len() >= MAX_UNDO_HISTORY {
+            undo.remove(0);
+        }
+        undo.push(current);
+        true
+    }
+    /// Clear all drawings for `symbol`. Records undo and clears redo when items existed.
+    pub fn clear(&mut self, symbol: &str) -> bool {
+        let key = Self::key(symbol);
+        let Some(state) = self.by_key.get_mut(&key) else {
+            return false;
+        };
+        if !state.items.is_empty() {
+            let before = state.items.clone();
+            state.clear_active();
+            self.record_undo_snapshot(symbol, before);
+            return true;
+        }
+        let had_ephemeral =
+            state.pending.is_some() || state.measured.is_some() || state.selected.is_some();
+        state.clear_active();
+        had_ephemeral
+    }
+    /// Delete the selected drawing for `symbol`. Records undo and clears redo when removed.
+    pub fn delete_selected(&mut self, symbol: &str) -> bool {
+        let key = Self::key(symbol);
+        let Some(state) = self.by_key.get_mut(&key) else {
+            return false;
+        };
+        let can_delete = state.selected.is_some_and(|i| i < state.items.len());
+        if !can_delete {
+            state.selected = None;
+            return false;
+        }
+        let before = state.items.clone();
+        state.delete_selected();
+        self.record_undo_snapshot(symbol, before);
+        true
     }
     /// Migrate legacy `"symbol|timeframe"` keys to `"symbol"`, merging items
     /// deterministically and clearing ephemeral state.
@@ -794,5 +943,112 @@ mod tests {
             6.0,
         )
         .is_none());
+    }
+    #[test]
+    fn undo_and_redo_round_trip_multiple_steps() {
+        let mut store = DrawingStore::default();
+        let sym = "XAUUSD";
+        let p2 = DrawingPoint {
+            timestamp: 20,
+            price: 3.0,
+        };
+        let p3 = DrawingPoint {
+            timestamp: 30,
+            price: 4.0,
+        };
+
+        assert!(!store.can_undo(sym));
+        assert!(!store.can_redo(sym));
+        assert!(!store.undo(sym));
+        assert!(!store.redo(sym));
+
+        assert!(store.start_or_commit_click(sym, DrawingTool::VLine, P));
+        assert!(store.start_or_commit_click(sym, DrawingTool::HLine, p2));
+        assert!(!store.start_or_commit_click(sym, DrawingTool::Trendline, P));
+        assert!(store.start_or_commit_click(sym, DrawingTool::Trendline, p3));
+        assert_eq!(store.active(sym).items.len(), 3);
+        let full = store.active(sym).items.clone();
+
+        // Undo all three steps.
+        assert!(store.undo(sym));
+        assert_eq!(store.active(sym).items.len(), 2);
+        assert!(store.can_redo(sym));
+        assert!(store.undo(sym));
+        assert_eq!(store.active(sym).items.len(), 1);
+        assert!(store.undo(sym));
+        assert!(store.active(sym).items.is_empty());
+        assert!(!store.can_undo(sym));
+        assert!(!store.undo(sym));
+
+        // Redo all three steps back to exact original drawings.
+        assert!(store.redo(sym));
+        assert_eq!(store.active(sym).items.len(), 1);
+        assert!(store.redo(sym));
+        assert_eq!(store.active(sym).items.len(), 2);
+        assert!(store.redo(sym));
+        assert_eq!(store.active(sym).items, full);
+        assert!(!store.can_redo(sym));
+        assert!(!store.redo(sym));
+    }
+    #[test]
+    fn new_mutation_after_undo_clears_redo_stack() {
+        let mut store = DrawingStore::default();
+        let sym = "US500";
+        let p2 = DrawingPoint {
+            timestamp: 25,
+            price: 5800.0,
+        };
+
+        // Add -> undo -> add clears redo
+        assert!(store.start_or_commit_click(sym, DrawingTool::VLine, P));
+        assert!(store.undo(sym));
+        assert!(store.can_redo(sym));
+        assert!(store.start_or_commit_click(sym, DrawingTool::HLine, p2));
+        assert!(!store.can_redo(sym));
+        assert!(!store.redo(sym));
+
+        // Delete -> undo -> redo restores deleted drawing
+        store.active_mut(sym).selected = Some(0);
+        assert!(store.delete_selected(sym));
+        assert!(store.active(sym).items.is_empty());
+        assert!(store.undo(sym));
+        assert_eq!(store.active(sym).items.len(), 1);
+        assert!(store.redo(sym));
+        assert!(store.active(sym).items.is_empty());
+
+        // Clear -> undo restores all items -> new snapshot clears redo
+        assert!(store.undo(sym));
+        assert!(store.clear(sym));
+        assert!(store.active(sym).items.is_empty());
+        assert!(store.undo(sym));
+        assert_eq!(store.active(sym).items.len(), 1);
+        assert!(store.can_redo(sym));
+        let before = store.active(sym).items.clone();
+        store.active_mut(sym).items.push(Drawing::VLine { timestamp: 99 });
+        store.record_undo_snapshot(sym, before);
+        assert!(!store.can_redo(sym));
+    }
+    #[test]
+    fn undo_and_redo_are_isolated_per_symbol() {
+        let mut store = DrawingStore::default();
+        let p2 = DrawingPoint {
+            timestamp: 20,
+            price: 5000.0,
+        };
+        assert!(store.start_or_commit_click("XAUUSD", DrawingTool::VLine, P));
+        assert!(store.start_or_commit_click("US500", DrawingTool::HLine, p2));
+
+        assert!(store.undo("XAUUSD"));
+        assert!(store.active("XAUUSD").items.is_empty());
+        assert!(store.can_redo("XAUUSD"));
+        assert_eq!(store.active("US500").items.len(), 1);
+        assert!(!store.can_redo("US500"));
+        assert!(!store.redo("US500"));
+
+        assert!(store.undo("US500"));
+        assert!(store.active("US500").items.is_empty());
+        assert!(store.redo("XAUUSD"));
+        assert_eq!(store.active("XAUUSD").items.len(), 1);
+        assert!(store.active("US500").items.is_empty());
     }
 }

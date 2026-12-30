@@ -28,7 +28,7 @@ use bajang_data::{Bar, Timeframe};
 use gpui::prelude::*;
 use gpui::*;
 
-use crate::drawings::{Drawing, DrawingStore, DrawingTool};
+use crate::drawings::{Drawing, DrawingAction, DrawingStore, DrawingTool};
 use crate::drill::{
     band_x_span, can_drill_from, format_demarker_label, format_drill_tooltip,
     frame_viewport_for_drill, htf_boundary_demarkers, lower_timeframes, pin_hl_to_store,
@@ -1428,7 +1428,13 @@ impl ChartState {
         let Some(ctx) = self.drill_context.as_mut() else {
             return false;
         };
-        pin_hl_to_store(&mut self.drawings, ctx)
+        let symbol = ctx.symbol.clone();
+        let before = self.drawings.active(&symbol).items;
+        let pinned = pin_hl_to_store(&mut self.drawings, ctx);
+        if pinned && self.drawings.active(&symbol).items != before {
+            self.drawings.record_undo_snapshot(&symbol, before);
+        }
+        pinned
     }
 
     /// Toggle subtle vertical boundary demarkers for surrounding HTF candles
@@ -1763,17 +1769,31 @@ fn drawing_action_icon(which: u8, color: Rgba) -> impl IntoElement {
             let x = f32::from(bounds.origin.x);
             let y = f32::from(bounds.origin.y);
             let mut path = PathBuilder::stroke(px(1.8));
-            if which == 0 {
-                // Undo arrow
-                path.move_to(point(px(x + 15.), px(y + 6.)));
-                path.line_to(point(px(x + 9.), px(y + 6.)));
-                path.line_to(point(px(x + 6.), px(y + 9.)));
-                path.line_to(point(px(x + 6.), px(y + 13.)));
-                path.line_to(point(px(x + 10.), px(y + 16.)));
-                path.move_to(point(px(x + 5.), px(y + 6.)));
-                path.line_to(point(px(x + 9.), px(y + 3.)));
-                path.line_to(point(px(x + 9.), px(y + 9.)));
-            } else if which == 1 {
+            if which == 0 || which == 1 {
+                // Undo (left) and Redo (exact horizontal mirror, right)
+                let flip = which == 1;
+                let mx = |lx: f32| if flip { 20.0 - lx } else { lx };
+                let r = 4.5_f32;
+                let cx_arc = 10.0_f32;
+                let cy_arc = 10.5_f32;
+                // Stem rising to the rounded corner
+                path.move_to(point(px(x + mx(14.5)), px(y + 16.0)));
+                path.line_to(point(px(x + mx(14.5)), px(y + cy_arc)));
+                // Smooth quarter-circle bend toward the horizontal arm
+                const ARC_STEPS: usize = 8;
+                for i in 1..=ARC_STEPS {
+                    let t = (i as f32 / ARC_STEPS as f32) * std::f32::consts::FRAC_PI_2;
+                    let lx = cx_arc + r * t.cos();
+                    let ly = cy_arc - r * t.sin();
+                    path.line_to(point(px(x + mx(lx)), px(y + ly)));
+                }
+                // Horizontal arm to arrowhead tip
+                path.line_to(point(px(x + mx(5.5)), px(y + 6.0)));
+                // Crisp open arrowhead
+                path.move_to(point(px(x + mx(8.5)), px(y + 3.0)));
+                path.line_to(point(px(x + mx(5.5)), px(y + 6.0)));
+                path.line_to(point(px(x + mx(8.5)), px(y + 9.0)));
+            } else if which == 2 {
                 // Delete selected: single crisp ×
                 path.move_to(point(px(x + 5.5), px(y + 5.5)));
                 path.line_to(point(px(x + 14.5), px(y + 14.5)));
@@ -1835,7 +1855,7 @@ pub fn render_chart_panel<V: 'static>(
     on_toggle_indicators_panel: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_indicator: impl Fn(&mut V, IndicatorAction, &mut Context<V>) + 'static + Clone,
     on_drawing_tool: impl Fn(&mut V, DrawingTool, &mut Context<V>) + 'static + Clone,
-    on_drawing_edit: impl Fn(&mut V, bool, &mut Context<V>) + 'static + Clone,
+    on_drawing_edit: impl Fn(&mut V, DrawingAction, &mut Context<V>) + 'static + Clone,
     on_delete_selected: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_drill_action: impl Fn(&mut V, DrillAction, &mut Context<V>) + 'static + Clone,
     on_toggle_volume: impl Fn(&mut V, &mut Context<V>) + 'static,
@@ -5341,25 +5361,80 @@ pub fn render_chart_panel<V: 'static>(
             col.child(btn)
         },
     );
+    let undo_enabled = state.drawings.can_undo(symbol);
+    let redo_enabled = state.drawings.can_redo(symbol);
     let undo_cb = on_drawing_edit.clone();
+    let redo_cb = on_drawing_edit.clone();
     let drawing_strip = drawing_strip
         .child(div().w(px(24.)).h(px(1.)).my_1().bg(BORDER))
-        .child(
-            div()
+        .child({
+            let mut btn = div()
                 .id("drawing-undo")
-                .w(px(30.))
-                .h(px(30.))
+                .w(px(32.))
+                .py(px(3.))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
                 .rounded_md()
-                .cursor_pointer()
                 .bg(ROW_ALT)
-                .hover(|e| e.bg(CARD))
-                .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Undo")).into())
-                .child(drawing_action_icon(0, TEXT))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| undo_cb(this, false, cx))),
-        )
+                .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Undo (Ctrl+Z)")).into())
+                .child(drawing_action_icon(
+                    0,
+                    if undo_enabled { TEXT } else { MUTED },
+                ))
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(MUTED)
+                        .child("Undo"),
+                );
+            if undo_enabled {
+                btn = btn
+                    .cursor_pointer()
+                    .hover(|e| e.bg(CARD))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        undo_cb(this, DrawingAction::Undo, cx)
+                    }));
+            } else {
+                btn = btn.opacity(0.45).cursor_default();
+            }
+            btn
+        })
+        .child({
+            let mut btn = div()
+                .id("drawing-redo")
+                .w(px(32.))
+                .py(px(3.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .bg(ROW_ALT)
+                .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Redo (Ctrl+Shift+Z)")).into())
+                .child(drawing_action_icon(
+                    1,
+                    if redo_enabled { TEXT } else { MUTED },
+                ))
+                .child(
+                    div()
+                        .text_size(px(8.5))
+                        .text_color(MUTED)
+                        .child("Redo"),
+                );
+            if redo_enabled {
+                btn = btn
+                    .cursor_pointer()
+                    .hover(|e| e.bg(CARD))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        redo_cb(this, DrawingAction::Redo, cx)
+                    }));
+            } else {
+                btn = btn.opacity(0.45).cursor_default();
+            }
+            btn
+        })
         .child({
             let enabled = active_drawing.selected.is_some();
             let del = on_delete_selected.clone();
@@ -5377,7 +5452,7 @@ pub fn render_chart_panel<V: 'static>(
                 .hover(|e| e.bg(CARD))
                 .tooltip(|_, cx| cx.new(|_| DrawingTooltip("Delete selected drawing")).into())
                 .child(drawing_action_icon(
-                    1,
+                    2,
                     if enabled { TEXT } else { c(0x50596b) },
                 ))
                 .child(
@@ -5410,11 +5485,11 @@ pub fn render_chart_panel<V: 'static>(
                     let tip = clear_tip.clone();
                     cx.new(|_| OwnedTooltip(tip)).into()
                 })
-                .child(drawing_action_icon(2, DOWN_FG))
+                .child(drawing_action_icon(3, DOWN_FG))
                 .child(div().text_size(px(8.5)).text_color(DOWN_FG).child("Clear"))
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| on_drawing_edit(this, true, cx)),
-                )
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    on_drawing_edit(this, DrawingAction::Clear, cx)
+                }))
         });
 
     // Bottom status bar

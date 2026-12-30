@@ -478,6 +478,7 @@ struct BajangApp {
     chart_state_path: Option<PathBuf>,
     chart: ChartState,
     drawing_drag: Option<(usize, drawings::DragHandle, drawings::DrawingPoint)>,
+    drawing_drag_snapshot: Option<(String, Vec<drawings::Drawing>)>,
     focus_handle: FocusHandle,
     stats_state: stats_view::StatsState,
     ib_report: ib_report::IbReportState,
@@ -625,6 +626,7 @@ impl BajangApp {
             chart_state_path,
             chart,
             drawing_drag: None,
+            drawing_drag_snapshot: None,
             focus_handle: cx.focus_handle(),
             stats_state,
             ib_report: ib_report::IbReportState::default(),
@@ -7089,25 +7091,11 @@ impl BajangApp {
                                     timestamp: this.chart.bars[range.start + vi].timestamp,
                                     price: scale.y_to_price(y),
                                 };
-                                let before = this
+                                let committed = this
                                     .chart
                                     .drawings
-                                    .by_key
-                                    .get(&key)
-                                    .map_or(0, |d| d.items.len());
-                                this.chart
-                                    .drawings
-                                    .by_key
-                                    .entry(key.clone())
-                                    .or_default()
-                                    .start_or_commit_click(tool, point);
-                                let after = this
-                                    .chart
-                                    .drawings
-                                    .by_key
-                                    .get(&key)
-                                    .map_or(0, |d| d.items.len());
-                                if after > before {
+                                    .start_or_commit_click(&key, tool, point);
+                                if committed {
                                     this.save_chart_state();
                                 }
                                 cx.notify();
@@ -7158,9 +7146,17 @@ impl BajangApp {
                                     timestamp: bar.timestamp,
                                     price: scale.y_to_price(y),
                                 };
-                                let state = this.chart.drawings.by_key.entry(key).or_default();
+                                let before_items = this
+                                    .chart
+                                    .drawings
+                                    .by_key
+                                    .get(&key)
+                                    .map(|s| s.items.clone())
+                                    .unwrap_or_default();
+                                let state = this.chart.drawings.by_key.entry(key.clone()).or_default();
                                 state.selected = Some(idx);
                                 this.drawing_drag = Some((idx, handle, at));
+                                this.drawing_drag_snapshot = Some((key, before_items));
                                 this.chart.drag_anchor_x = None;
                                 cx.notify();
                                 return;
@@ -7177,8 +7173,15 @@ impl BajangApp {
             },
             |this, cx| {
                 if this.drawing_drag.take().is_some() {
+                    if let Some((sym, before)) = this.drawing_drag_snapshot.take() {
+                        if this.chart.drawings.active(&sym).items != before {
+                            this.chart.drawings.record_undo_snapshot(&sym, before);
+                        }
+                    }
                     this.save_chart_state();
                     cx.notify();
+                } else {
+                    this.drawing_drag_snapshot = None;
                 }
                 if this.chart.drag_anchor_x.take().is_some() {
                     cx.notify();
@@ -7282,26 +7285,29 @@ impl BajangApp {
                 }
                 cx.notify();
             },
-            |this, clear, cx| {
-                let key = drawings::DrawingStore::key(this.chart.active_symbol());
-                let state = this.chart.drawings.by_key.entry(key).or_default();
-                if clear {
-                    state.clear_active();
-                } else {
-                    state.undo_last();
-                }
+            |this, action, cx| {
+                let sym = this.chart.active_symbol().to_string();
+                let changed = match action {
+                    drawings::DrawingAction::Clear => this.chart.drawings.clear(&sym),
+                    drawings::DrawingAction::Undo => this.chart.drawings.undo(&sym),
+                    drawings::DrawingAction::Redo => this.chart.drawings.redo(&sym),
+                };
                 this.drawing_drag = None;
-                this.save_chart_state();
-                cx.notify();
+                this.drawing_drag_snapshot = None;
+                if changed {
+                    this.save_chart_state();
+                    cx.notify();
+                }
             },
             |this, cx| {
-                let key = drawings::DrawingStore::key(this.chart.active_symbol());
-                if let Some(state) = this.chart.drawings.by_key.get_mut(&key) {
-                    state.delete_selected();
-                }
+                let sym = this.chart.active_symbol().to_string();
+                let deleted = this.chart.drawings.delete_selected(&sym);
                 this.drawing_drag = None;
-                this.save_chart_state();
-                cx.notify();
+                this.drawing_drag_snapshot = None;
+                if deleted {
+                    this.save_chart_state();
+                    cx.notify();
+                }
             },
             |this, action, cx| {
                 match action {
@@ -7717,15 +7723,32 @@ impl Render for BajangApp {
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let key = event.keystroke.key.to_ascii_lowercase();
-                if key == "delete" || key == "backspace" {
-                    let k = drawings::DrawingStore::key(this.chart.active_symbol());
-                    if let Some(state) = this.chart.drawings.by_key.get_mut(&k) {
-                        if state.selected.is_some() {
-                            state.delete_selected();
-                            this.drawing_drag = None;
-                            this.save_chart_state();
-                            cx.notify();
-                        }
+                let primary =
+                    event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
+                let shift = event.keystroke.modifiers.shift;
+                if primary && key == "z" && !shift {
+                    let sym = this.chart.active_symbol().to_string();
+                    if this.chart.drawings.undo(&sym) {
+                        this.drawing_drag = None;
+                        this.drawing_drag_snapshot = None;
+                        this.save_chart_state();
+                        cx.notify();
+                    }
+                } else if (primary && key == "z" && shift) || (primary && key == "y" && !shift) {
+                    let sym = this.chart.active_symbol().to_string();
+                    if this.chart.drawings.redo(&sym) {
+                        this.drawing_drag = None;
+                        this.drawing_drag_snapshot = None;
+                        this.save_chart_state();
+                        cx.notify();
+                    }
+                } else if key == "delete" || key == "backspace" {
+                    let sym = this.chart.active_symbol().to_string();
+                    if this.chart.drawings.delete_selected(&sym) {
+                        this.drawing_drag = None;
+                        this.drawing_drag_snapshot = None;
+                        this.save_chart_state();
+                        cx.notify();
                     }
                 }
             }))
