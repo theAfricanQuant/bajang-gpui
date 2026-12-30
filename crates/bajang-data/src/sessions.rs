@@ -365,7 +365,7 @@ pub fn session_status_in_tz(
     let today_close = local_minutes_to_utc(local_date, close_min, session_tz);
 
     let (is_open, countdown_secs, ref_open_utc, ref_close_utc) =
-        if is_weekday(local_date) && now_utc >= today_open && now_utc < today_close {
+        if cfg.enabled && is_weekday(local_date) && now_utc >= today_open && now_utc < today_close {
             (
                 true,
                 (today_close - now_utc) as u64,
@@ -502,18 +502,20 @@ mod tests {
         assert_eq!(ldn.open_in_display_tz, "07:00");
         assert_eq!(ldn.close_in_display_tz, "15:30");
 
-        let ber_summer = session_status(
-            SessionId::Berlin,
-            &SessionConfig::default_for(SessionId::Berlin),
-            summer,
-        );
+        let enabled_cfg = SessionConfig {
+            enabled: true,
+            custom_open_minutes: None,
+            custom_close_minutes: None,
+        };
+
+        let ber_summer = session_status(SessionId::Berlin, &enabled_cfg, summer);
         assert!(ber_summer.is_open); // 16:00 CEST is inside 09:00–17:30 CEST
         assert_eq!(ber_summer.open_in_display_tz, "07:00");
         assert_eq!(ber_summer.close_in_display_tz, "15:30");
 
         let ber_winter = session_status(
             SessionId::Berlin,
-            &SessionConfig::default_for(SessionId::Berlin),
+            &enabled_cfg,
             ts(2025, 1, 15, 14, 0, 0),
         );
         assert!(ber_winter.is_open);
@@ -521,11 +523,7 @@ mod tests {
         assert_eq!(ber_winter.close_in_display_tz, "16:30");
 
         // Lagos stays UTC+1 year-round (10:00–14:30 WAT == 09:00–13:30 UTC).
-        let lagos_summer = session_status(
-            SessionId::Lagos,
-            &SessionConfig::default_for(SessionId::Lagos),
-            summer,
-        );
+        let lagos_summer = session_status(SessionId::Lagos, &enabled_cfg, summer);
         assert!(!lagos_summer.is_open);
         assert_eq!(lagos_summer.current_local_time_hhmmss, "15:00:00");
         assert_eq!(lagos_summer.open_in_display_tz, "09:00");
@@ -533,7 +531,7 @@ mod tests {
 
         let lagos_winter = session_status(
             SessionId::Lagos,
-            &SessionConfig::default_for(SessionId::Lagos),
+            &enabled_cfg,
             ts(2025, 1, 15, 10, 0, 0),
         );
         assert!(lagos_winter.is_open);
@@ -588,6 +586,18 @@ mod tests {
         assert_eq!(status.countdown_secs, 3_600);
         assert_eq!(status.open_in_display_tz, "10:00");
         assert_eq!(status.close_in_display_tz, "16:30");
+    }
+
+    #[test]
+    fn disabled_session_reports_not_open_during_market_hours() {
+        // Wed 2025-01-15 15:00:00 UTC is normally inside London hours (08:00–16:30 GMT).
+        let disabled = SessionConfig {
+            enabled: false,
+            custom_open_minutes: None,
+            custom_close_minutes: None,
+        };
+        let status = session_status(SessionId::London, &disabled, ts(2025, 1, 15, 15, 0, 0));
+        assert!(!status.is_open);
     }
 
     #[test]

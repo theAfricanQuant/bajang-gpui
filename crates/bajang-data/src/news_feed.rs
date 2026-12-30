@@ -54,7 +54,7 @@ impl NewsGroup {
             Self::All => &[
                 (
                     "CNBC Markets",
-                    "https://www.cnbc.com/id/100003114/device/rss/rss.html",
+                    "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114",
                 ),
                 (
                     "WSJ Markets",
@@ -77,7 +77,7 @@ impl NewsGroup {
             Self::Econ => &[
                 (
                     "CNBC Econ",
-                    "https://www.cnbc.com/id/20910258/device/rss/rss.html",
+                    "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258",
                 ),
                 (
                     "Bloomberg Economics",
@@ -95,7 +95,7 @@ impl NewsGroup {
             Self::Tech => &[
                 (
                     "CNBC Tech",
-                    "https://www.cnbc.com/id/19854910/device/rss/rss.html",
+                    "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19854910",
                 ),
                 (
                     "WSJ Tech",
@@ -226,7 +226,8 @@ pub fn unescape_html_entities(input: &str) -> String {
 }
 
 fn decode_entity(entity: &str) -> Option<String> {
-    let named = match entity {
+    let lower = entity.to_ascii_lowercase();
+    let named = match lower.as_str() {
         "amp" => Some("&"),
         "lt" => Some("<"),
         "gt" => Some(">"),
@@ -393,14 +394,18 @@ pub fn parse_rss(xml: &str, source: &str) -> Vec<NewsItem> {
 }
 
 /// Parse a Google News RSS feed, moving a trailing `" - Publisher"` suffix
-/// from each item's title into its `source` field.
+/// (2–40 chars, no hyphens) from each item's title into its `source` field.
 pub fn parse_google_news(xml: &str) -> Vec<NewsItem> {
     let mut items = parse_rss(xml, "Google News");
     for item in &mut items {
         if let Some((headline, publisher)) = item.title.rsplit_once(" - ") {
             let headline = headline.trim();
             let publisher = publisher.trim();
-            if !headline.is_empty() && !publisher.is_empty() {
+            let pub_len = publisher.chars().count();
+            if !headline.is_empty()
+                && (2..=40).contains(&pub_len)
+                && !publisher.contains('-')
+            {
                 item.source = publisher.to_string();
                 item.title = headline.to_string();
             }
@@ -467,8 +472,13 @@ fn fetch_xml(agent: &ureq::Agent, url: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+fn should_use_fallback(group: NewsGroup, item_count: usize) -> bool {
+    group == NewsGroup::All && item_count < 5
+}
+
 /// Fetch all primary RSS feeds for `group` with a per-feed timeout, falling
-/// back to Google News Business when all primary feeds yield 0 items.
+/// back to Google News Business only for [`NewsGroup::All`] when fewer than
+/// 5 items are returned from primary feeds.
 pub fn fetch_group(group: NewsGroup, timeout_ms: u64) -> NewsSnapshot {
     let agent = http_agent(timeout_ms);
     let mut lists = Vec::new();
@@ -484,10 +494,10 @@ pub fn fetch_group(group: NewsGroup, timeout_ms: u64) -> NewsSnapshot {
     let mut items = merge_news(lists, DEFAULT_NEWS_LIMIT);
     let mut used_fallback = false;
 
-    if items.is_empty() {
+    if should_use_fallback(group, items.len()) {
         match fetch_xml(&agent, GOOGLE_NEWS_FALLBACK_URL) {
             Ok(xml) => {
-                items = merge_news(vec![parse_google_news(&xml)], DEFAULT_NEWS_LIMIT);
+                items = merge_news(vec![items, parse_google_news(&xml)], DEFAULT_NEWS_LIMIT);
                 used_fallback = true;
             }
             Err(_) => failed_sources.push("Google News Business".to_string()),
@@ -509,7 +519,7 @@ mod tests {
 
     #[test]
     fn unescapes_named_decimal_hex_and_preserves_invalid() {
-        let input = "AT&amp;T &lt;news&gt; &quot;hi&quot; &apos;ok&apos; a&nbsp;b &lsquo;1&rsquo; &ldquo;2&rdquo; &ndash;&mdash;&hellip; &#65; &#x42; &#X43; &#99999999; &#xZZZZ; &unknown; &amp;lt;";
+        let input = "AT&amp;T &LT;news&GT; &QUOT;hi&quot; &Apos;ok&apos; a&NBSP;b &lsquo;1&rsquo; &ldquo;2&rdquo; &ndash;&mdash;&hellip; &#65; &#x42; &#X43; &#99999999; &#xZZZZ; &unknown; &amp;lt;";
         let out = unescape_html_entities(input);
         assert_eq!(
             out,
@@ -576,16 +586,65 @@ mod tests {
             <title>Headline without suffix</title>
             <link>https://news.google.com/articles/3</link>
           </item>
+          <item>
+            <title>Too short publisher - X</title>
+            <link>https://news.google.com/articles/4</link>
+          </item>
+          <item>
+            <title>Publisher too long - A Very Long Publisher Name Exceeding Forty Chars</title>
+            <link>https://news.google.com/articles/5</link>
+          </item>
+          <item>
+            <title>Headline - Co-op News</title>
+            <link>https://news.google.com/articles/6</link>
+          </item>
         </channel></rss>"#;
 
         let items = parse_google_news(xml);
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 6);
         assert_eq!(items[0].title, "Oil climbs on supply data");
         assert_eq!(items[0].source, "Reuters");
         assert_eq!(items[1].title, "US - China trade talks resume");
         assert_eq!(items[1].source, "Financial Times");
         assert_eq!(items[2].title, "Headline without suffix");
         assert_eq!(items[2].source, "Google News");
+        assert_eq!(items[3].title, "Too short publisher - X");
+        assert_eq!(items[3].source, "Google News");
+        assert_eq!(
+            items[4].title,
+            "Publisher too long - A Very Long Publisher Name Exceeding Forty Chars"
+        );
+        assert_eq!(items[4].source, "Google News");
+        assert_eq!(items[5].title, "Headline - Co-op News");
+        assert_eq!(items[5].source, "Google News");
+    }
+
+    #[test]
+    fn fallback_only_triggers_for_all_group_under_five_items() {
+        assert!(should_use_fallback(NewsGroup::All, 0));
+        assert!(should_use_fallback(NewsGroup::All, 4));
+        assert!(!should_use_fallback(NewsGroup::All, 5));
+        assert!(!should_use_fallback(NewsGroup::Econ, 0));
+        assert!(!should_use_fallback(NewsGroup::Tech, 0));
+        assert!(!should_use_fallback(NewsGroup::Crypto, 0));
+    }
+
+    #[test]
+    fn cnbc_feeds_use_combinedcms_endpoint() {
+        let checks = [
+            (NewsGroup::All, "100003114"),
+            (NewsGroup::Econ, "20910258"),
+            (NewsGroup::Tech, "19854910"),
+        ];
+        for (group, id) in checks {
+            let expected = format!(
+                "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id={id}"
+            );
+            assert!(
+                group.feeds().iter().any(|(_, url)| *url == expected),
+                "missing expected CNBC URL for {group:?}: {expected}"
+            );
+        }
     }
 
     #[test]
