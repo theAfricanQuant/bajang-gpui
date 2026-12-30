@@ -1,6 +1,7 @@
 #![recursion_limit = "2048"]
 mod chart;
 mod drawings;
+mod drill;
 mod extra_studies;
 mod ib_report;
 mod indicator_ui;
@@ -6073,6 +6074,7 @@ impl BajangApp {
                                 }
                                 this.drawing_drag = None;
                                 this.chart.symbol_index = idx;
+                                this.chart.clear_drill_context();
                                 this.chart.clear_raw_m5();
                                 this.chart.viewport.reset();
                                 this.chart.hovered_bar_idx = None;
@@ -6857,6 +6859,7 @@ impl BajangApp {
                     }
                     this.drawing_drag = None;
                     this.chart.symbol_index = idx;
+                    this.chart.clear_drill_context();
                     this.chart.clear_raw_m5();
                     this.stats_state.asset_idx = idx;
                     this.stats_state.ensure_loaded();
@@ -6877,6 +6880,14 @@ impl BajangApp {
                 if this.chart.timeframe != tf {
                     this.drawing_drag = None;
                     if this.chart.switch_timeframe(tf) {
+                        if this
+                            .chart
+                            .drill_context
+                            .as_ref()
+                            .is_some_and(|d| d.matches_chart(this.chart.active_symbol(), tf))
+                        {
+                            this.chart.frame_drill_viewport();
+                        }
                         cx.notify();
                     } else {
                         this.trigger_chart_fetch(false, cx);
@@ -6998,7 +7009,7 @@ impl BajangApp {
                     cx.notify();
                 }
             },
-            |this, pos, cx| {
+            |this, pos, shift, cx| {
                 this.chart.demarkers_open = false;
                 this.chart.indicators_open = false;
                 this.session_pair_open = false;
@@ -7015,6 +7026,36 @@ impl BajangApp {
                     .get(&key)
                     .map(|d| d.tool)
                     .unwrap_or(DrawingTool::None);
+                // Drill mode click or Shift+Click in pointer mode triggers HTF candle drill-down.
+                if tool == DrawingTool::Drill || (tool == DrawingTool::None && shift) {
+                    if drill::can_drill_from(this.chart.timeframe) {
+                        if let (Some(geo), Some(scale)) =
+                            (this.chart.plot_geo.get(), this.chart.drawing_scale.get())
+                        {
+                            let x = f32::from(pos.x);
+                            let y = f32::from(pos.y);
+                            if y >= scale.top && y <= scale.top + scale.height {
+                                let range =
+                                    this.chart.viewport.visible_range(this.chart.bars.len());
+                                if let Some(vi) =
+                                    index_from_x(x, geo.origin_x, geo.width, range.len())
+                                {
+                                    let bar_idx = range.start + vi;
+                                    this.drawing_drag = None;
+                                    if this.chart.start_drill(bar_idx, Timeframe::M5) {
+                                        cx.notify();
+                                    } else {
+                                        this.trigger_chart_fetch(false, cx);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if tool == DrawingTool::Drill {
+                        return;
+                    }
+                }
                 if tool != DrawingTool::None {
                     if let Some(geo) = this.chart.plot_geo.get() {
                         let x = f32::from(pos.x);
@@ -7204,6 +7245,9 @@ impl BajangApp {
                 cx.notify();
             },
             |this, tool, cx| {
+                if tool == DrawingTool::Drill && !drill::can_drill_from(this.chart.timeframe) {
+                    return;
+                }
                 let key = drawings::DrawingStore::key(this.chart.active_symbol());
                 let state = this.chart.drawings.by_key.entry(key).or_default();
                 state.tool = tool;
@@ -7235,6 +7279,41 @@ impl BajangApp {
                 this.drawing_drag = None;
                 this.save_chart_state();
                 cx.notify();
+            },
+            |this, action, cx| {
+                match action {
+                    drill::DrillAction::Back => {
+                        this.drawing_drag = None;
+                        if let Some(resampled) = this.chart.back_from_drill() {
+                            if resampled {
+                                cx.notify();
+                            } else {
+                                this.trigger_chart_fetch(false, cx);
+                            }
+                        }
+                    }
+                    drill::DrillAction::SwitchTf(tf) => {
+                        if this.chart.timeframe != tf {
+                            this.drawing_drag = None;
+                            if this.chart.switch_timeframe(tf) {
+                                this.chart.frame_drill_viewport();
+                                cx.notify();
+                            } else {
+                                this.trigger_chart_fetch(false, cx);
+                            }
+                        }
+                    }
+                    drill::DrillAction::PinHL => {
+                        if this.chart.pin_drill_hl() {
+                            this.save_chart_state();
+                            cx.notify();
+                        }
+                    }
+                    drill::DrillAction::Clear => {
+                        this.chart.clear_drill_context();
+                        cx.notify();
+                    }
+                }
             },
             |this, cx| {
                 this.chart.show_volume = !this.chart.show_volume;

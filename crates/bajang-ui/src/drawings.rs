@@ -6,6 +6,7 @@ use std::collections::HashMap;
 pub enum DrawingTool {
     #[default]
     None,
+    Drill,
     Box,
     Trendline,
     VLine,
@@ -49,7 +50,7 @@ impl DrawingState {
         }
         self.tool = tool;
         match tool {
-            DrawingTool::None => self.pending = None,
+            DrawingTool::None | DrawingTool::Drill => self.pending = None,
             DrawingTool::VLine => {
                 self.items.push(Drawing::VLine {
                     timestamp: point.timestamp,
