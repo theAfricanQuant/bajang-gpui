@@ -7074,7 +7074,7 @@ impl BajangApp {
                         return;
                     }
                 }
-                if tool != DrawingTool::None {
+                if tool != DrawingTool::None && this.chart.show_drawings {
                     if let Some(geo) = this.chart.plot_geo.get() {
                         let x = f32::from(pos.x);
                         let y = f32::from(pos.y);

@@ -1323,9 +1323,7 @@ impl ChartState {
         self.clear_drill_context();
         let active_key = DrawingStore::key(self.active_symbol());
         if let Some(d) = self.drawings.by_key.get_mut(&active_key) {
-            if d.tool == DrawingTool::Drill {
-                d.tool = DrawingTool::None;
-            }
+            d.tool = DrawingTool::None;
             d.selected = None;
             d.pending = None;
             d.measured = None;
@@ -7037,6 +7035,11 @@ mod tests {
         assert!(chart.start_drill(2, Timeframe::M5));
         assert!(chart.drill_context.is_some());
 
+        // Select a non-Drill drawing tool with pending state; Clean must reset it to Pointer.
+        chart.drawings.active_mut(&sym).tool = DrawingTool::Box;
+        chart.drawings.active_mut(&sym).pending = Some(p);
+        chart.drawings.active_mut(&sym).measured = Some((p, p));
+
         // Enter clean mode.
         assert!(chart.clean_chart());
         assert!(!chart.show_volume);
@@ -7054,6 +7057,8 @@ mod tests {
         assert!(chart.drill_context.is_none());
         assert_eq!(chart.drawings.active(&sym).tool, DrawingTool::None);
         assert!(chart.drawings.active(&sym).selected.is_none());
+        assert!(chart.drawings.active(&sym).pending.is_none());
+        assert!(chart.drawings.active(&sym).measured.is_none());
         assert!(!chart.show_drawings);
         // Saved drawings are preserved non-destructively.
         assert_eq!(chart.drawings.active(&sym).items.len(), 1);
