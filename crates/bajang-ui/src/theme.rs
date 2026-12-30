@@ -24,8 +24,8 @@ pub const UP_FG: Rgba = c(0x4ade80);
 pub const UP_BG: Rgba = c(0x14351f);
 pub const DOWN_FG: Rgba = c(0xf87171);
 pub const DOWN_BG: Rgba = c(0x3a1620);
-/// Bearish IB extension color.
-pub const MAROON: Rgba = c(0xa83248);
+/// Bearish IB extension color (>=4.5:1 contrast on dark CARD #171B24).
+pub const MAROON: Rgba = c(0xdc5570);
 pub const WARN_FG: Rgba = c(0xfbbf24);
 pub const WARN_BG: Rgba = c(0x3a2c14);
 pub const NEUTRAL_FG: Rgba = c(0x94a3b8);
