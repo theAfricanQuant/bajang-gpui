@@ -4,6 +4,7 @@ mod drawings;
 mod extra_studies;
 mod ib_report;
 mod indicator_ui;
+mod macdv_pane;
 mod nav_rail;
 mod overlays;
 mod persist;
@@ -7195,6 +7196,9 @@ impl BajangApp {
                     IndicatorAction::ToggleVolumeProfile => {
                         this.chart.show_volume_profile = !this.chart.show_volume_profile;
                     }
+                    IndicatorAction::ToggleMacdV => {
+                        this.chart.show_macdv = !this.chart.show_macdv;
+                    }
                 }
                 if !matches!(
                     action,
@@ -7203,6 +7207,7 @@ impl BajangApp {
                         | IndicatorAction::ToggleVwapEnvelope
                         | IndicatorAction::SetVwapAnchor(_)
                         | IndicatorAction::ToggleVolumeProfile
+                        | IndicatorAction::ToggleMacdV
                 ) {
                     this.save_chart_state();
                 }
