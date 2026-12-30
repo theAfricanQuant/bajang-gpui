@@ -1,8 +1,8 @@
-//! Initial Balance Reports — Report #1 (Formation Order → Outcome) and
-//! Report #2 (Post-Break Retest & Extension Probabilities).
+//! Initial Balance Reports — Formation Order, Retest & Extensions,
+//! Opening Candle Continuation, and Extension Levels (-4.0R → +4.0R).
 //!
-//! Renders clean 2-column reports inside the `Initial Balance` workspace using
-//! strictly Bàjāng `theme.rs` palette tokens.
+//! Renders all 4 reports stacked vertically inside the scrollable
+//! `Initial Balance` workspace using strictly Bàjāng `theme.rs` palette tokens.
 
 use std::sync::Arc;
 
@@ -21,34 +21,6 @@ use crate::theme::{
     ACCENT, ACCENT_DARK, BG, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, NEUTRAL_FG,
     ROW_ALT, SCREENED_FG, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
 };
-
-/// Active sub-report inside the Initial Balance report card.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum IbReportTab {
-    #[default]
-    FormationOrder,
-    RetestAndExtensions,
-    Continuation,
-    Levels,
-}
-
-impl IbReportTab {
-    pub const ALL: &'static [Self] = &[
-        Self::FormationOrder,
-        Self::RetestAndExtensions,
-        Self::Continuation,
-        Self::Levels,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::FormationOrder => "Formation Order",
-            Self::RetestAndExtensions => "Retest & Extensions",
-            Self::Continuation => "Continuation",
-            Self::Levels => "Levels",
-        }
-    }
-}
 
 /// One of the 4 post-break scenario buckets shown in IB Report #2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -489,13 +461,12 @@ pub fn format_settings_footer(
     )
 }
 
-/// Self-contained UI state for Initial Balance Reports (#1 and #2).
+/// Self-contained UI state for Initial Balance Reports.
 ///
 /// Loaded bars are held behind `Arc` so flipping `By Close | By Wick`,
-/// `IB Duration`, `Session`, tabs, scenarios, or weekday pills recomputes
+/// `IB Duration`, `Session`, scenarios, or weekday pills recomputes
 /// without cloning bar vectors on render.
 pub struct IbReportState {
-    pub active_tab: IbReportTab,
     pub scenario: RetestScenario,
     pub asset_idx: usize,
     pub ib_bars: usize,
@@ -526,7 +497,6 @@ pub struct IbReportState {
 impl Default for IbReportState {
     fn default() -> Self {
         Self {
-            active_tab: IbReportTab::FormationOrder,
             scenario: RetestScenario::BullishUp,
             asset_idx: 0,
             ib_bars: DEFAULT_IB_BARS,
@@ -660,7 +630,6 @@ pub type ClickCb = Box<dyn Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App)>;
 
 /// Callback bundle passed from `BajangApp` into [`render_ib_report_panel`].
 pub struct IbReportHandlers {
-    pub on_pick_tab: Box<dyn Fn(IbReportTab) -> ClickCb>,
     pub on_pick_scenario: Box<dyn Fn(RetestScenario) -> ClickCb>,
     pub on_toggle_ticker: ClickCb,
     pub on_pick_asset: Box<dyn Fn(usize) -> ClickCb>,
@@ -673,55 +642,13 @@ pub struct IbReportHandlers {
     pub on_run_report: ClickCb,
 }
 
-/// Renders the IB Report card with a shared header/tab switcher, shared single
-/// toolbar, and either Report #1 (`Formation Order`) or Report #2 (`Retest & Extensions`).
+/// Renders the IB Report card with a shared header, shared single toolbar,
+/// and all 4 report sections stacked vertically for smooth scrolling.
 pub fn render_ib_report_panel(
     state: &IbReportState,
     handlers: IbReportHandlers,
 ) -> gpui::Stateful<Div> {
     let clamped_bars = state.ib_bars.clamp(1, 25);
-    let (title, subtitle) = match state.active_tab {
-        IbReportTab::FormationOrder => (
-            "Initial Balance Report #1 · Formation Order → Outcome",
-            "When the IB low forms first (Bullish IB) vs high first (Bearish IB), how often does the session break up, down, both, or hold inside?",
-        ),
-        IbReportTab::RetestAndExtensions => (
-            "Initial Balance Report #2 · Post-Break Retest & Extensions",
-            "Strictly after the first break bar, how often does price pull back to IB quadrants (100% / 75% / 50% / 25%) or reach extensions (+0.5R to +2.0R)?",
-        ),
-        IbReportTab::Continuation => (
-            "Initial Balance · Opening Candle Continuation",
-            "When the IB opening candle closes bullish vs bearish, how often does the session close in the same direction (Continued) or reverse?",
-        ),
-        IbReportTab::Levels => (
-            "Initial Balance · Levels (-4.0R to +4.0R)",
-            "Cumulative hit rate across 16 symmetric 0.5R extension levels scanned strictly after the IB closes.",
-        ),
-    };
-
-    let tab_pills = IbReportTab::ALL.iter().copied().fold(
-        div().flex().flex_row().items_center().gap_1(),
-        |row, tab| {
-            let selected = state.active_tab == tab;
-            row.child(
-                div()
-                    .id(format!("ib-report-tab-{}", tab.label()))
-                    .px_2p5()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .whitespace_nowrap()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .bg(if selected { ACCENT } else { ROW_ALT })
-                    .border_1()
-                    .border_color(if selected { ACCENT } else { BORDER })
-                    .text_color(if selected { ACCENT_DARK } else { MUTED })
-                    .child(tab.label())
-                    .on_click((handlers.on_pick_tab)(tab)),
-            )
-        },
-    );
 
     let header = div()
         .flex()
@@ -740,35 +667,33 @@ pub fn render_ib_report_panel(
                         .text_sm()
                         .font_weight(FontWeight::BOLD)
                         .text_color(TEXT)
-                        .child(title),
+                        .child("Initial Balance Reports"),
                 )
-                .child(div().text_xs().text_color(MUTED).child(subtitle)),
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(MUTED)
+                        .child("Formation order, post-break retests, continuation & extension levels from local Fortress M5 data"),
+                ),
         )
         .child(
             div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(tab_pills)
-                .child(
-                    div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_md()
-                        .bg(ROW_ALT)
-                        .border_1()
-                        .border_color(BORDER)
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(MUTED)
-                        .child(format!(
-                            "{} · {}",
-                            format_ib_duration(clamped_bars),
-                            state.break_rule.label()
-                        )),
-                ),
+                .flex_none()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .bg(ROW_ALT)
+                .border_1()
+                .border_color(BORDER)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(MUTED)
+                .whitespace_nowrap()
+                .child(format!(
+                    "{} · {}",
+                    format_ib_duration(clamped_bars),
+                    state.break_rule.label()
+                )),
         );
 
     let on_pick_scenario = handlers.on_pick_scenario;
@@ -832,128 +757,111 @@ pub fn render_ib_report_panel(
         );
     }
 
-    match state.active_tab {
-        IbReportTab::FormationOrder => {
-            let Some(stats) = &state.report else {
-                return root.child(
-                    div()
-                        .px_3()
-                        .py_6()
-                        .rounded_md()
-                        .bg(BG)
-                        .border_1()
-                        .border_color(BORDER)
-                        .text_sm()
-                        .text_color(MUTED)
-                        .child("Click Run Report to compute Bullish IB / Bearish IB formation-order outcomes from local Fortress data."),
-                );
-            };
+    let any_loaded = state.report.is_some()
+        || state.retest_report.is_some()
+        || state.continuation_report.is_some()
+        || state.levels_report.is_some();
 
-            if stats.overall_total == 0 {
-                return root.child(
-                    div()
-                        .px_3()
-                        .py_6()
-                        .rounded_md()
-                        .bg(BG)
-                        .border_1()
-                        .border_color(BORDER)
-                        .text_sm()
-                        .text_color(MUTED)
-                        .child("No completed Initial Balance sessions matched this window and session filter."),
-                );
-            }
+    if !any_loaded {
+        return root.child(
+            div()
+                .px_3()
+                .py_6()
+                .rounded_md()
+                .bg(BG)
+                .border_1()
+                .border_color(BORDER)
+                .text_sm()
+                .text_color(MUTED)
+                .child("Click Run Report to compute Initial Balance reports from local Fortress data."),
+        );
+    }
 
-            if let Some(latest) = stats.latest {
-                root = root.child(render_latest_session_strip(latest));
-            }
+    let any_sessions = state.report.as_ref().is_some_and(|r| r.overall_total > 0)
+        || state
+            .retest_report
+            .as_ref()
+            .is_some_and(|r| r.overall_total > 0)
+        || state
+            .continuation_report
+            .as_ref()
+            .is_some_and(|r| r.overall_total > 0)
+        || state
+            .levels_report
+            .as_ref()
+            .is_some_and(|r| r.total_sessions > 0);
 
+    if !any_sessions {
+        return root.child(
+            div()
+                .px_3()
+                .py_6()
+                .rounded_md()
+                .bg(BG)
+                .border_1()
+                .border_color(BORDER)
+                .text_sm()
+                .text_color(MUTED)
+                .child("No completed Initial Balance sessions matched this window and session filter."),
+        );
+    }
+
+    let mut sections = div().flex().flex_col().gap_5();
+
+    if let Some(latest) = state.report.as_ref().and_then(|r| r.latest) {
+        sections = sections.child(render_latest_session_strip(latest));
+    }
+
+    // 1. Formation Order → Outcome
+    let formation_body = match &state.report {
+        Some(stats) if stats.overall_total > 0 => {
             let charts_panel =
                 render_charts_panel(clamped_bars, state.session, &state.weekdays, stats);
             let insights_panel = render_insights_panel(stats);
-
-            root.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_start()
-                    .gap_3()
-                    .child(charts_panel)
-                    .child(insights_panel),
-            )
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_start()
+                .gap_3()
+                .child(charts_panel)
+                .child(insights_panel)
         }
-        IbReportTab::RetestAndExtensions => {
-            let Some(report) = &state.retest_report else {
-                return root.child(
-                    div()
-                        .px_3()
-                        .py_6()
-                        .rounded_md()
-                        .bg(BG)
-                        .border_1()
-                        .border_color(BORDER)
-                        .text_sm()
-                        .text_color(MUTED)
-                        .child("Click Run Report to compute post-break retest and extension probabilities from local Fortress data."),
-                );
-            };
+        _ => empty_section_notice(
+            "No completed Initial Balance sessions matched this window and session filter.",
+        ),
+    };
+    sections = sections.child(render_report_section(
+        "ib-section-formation",
+        "1. Formation Order → Outcome",
+        "When the IB low forms first (Bullish IB) vs high first (Bearish IB), how often does the session break up, down, both, or hold inside?",
+        formation_body,
+    ));
 
-            if report.overall_total == 0 {
-                return root.child(
-                    div()
-                        .px_3()
-                        .py_6()
-                        .rounded_md()
-                        .bg(BG)
-                        .border_1()
-                        .border_color(BORDER)
-                        .text_sm()
-                        .text_color(MUTED)
-                        .child("No post-break Bullish IB / Bearish IB sessions matched this window and session filter."),
-                );
-            }
+    // 2. Retest & Extensions
+    let retest_body = match &state.retest_report {
+        Some(report) if report.overall_total > 0 => render_retest_extension_view(
+            state.scenario,
+            clamped_bars,
+            state.session,
+            &state.weekdays,
+            report,
+            on_pick_scenario,
+        ),
+        _ => empty_section_notice(
+            "No post-break Bullish IB / Bearish IB sessions matched this window and session filter.",
+        ),
+    };
+    sections = sections.child(render_report_section(
+        "ib-section-retest",
+        "2. Retest & Extensions",
+        "Strictly after the first break bar, how often does price pull back to IB quadrants (100% / 75% / 50% / 25%) or reach extensions (+0.5R to +2.0R)?",
+        retest_body,
+    ));
 
-            root.child(render_retest_extension_view(
-                state.scenario,
-                clamped_bars,
-                state.session,
-                &state.weekdays,
-                report,
-                on_pick_scenario,
-            ))
-        }
-        IbReportTab::Continuation => {
-            let Some(report) = &state.continuation_report else {
-                return root.child(
-                    div()
-                        .px_3()
-                        .py_6()
-                        .rounded_md()
-                        .bg(BG)
-                        .border_1()
-                        .border_color(BORDER)
-                        .text_sm()
-                        .text_color(MUTED)
-                        .child("Click Run Report to compute Opening Candle Continuation stats from local Fortress data."),
-                );
-            };
-
-            if report.overall_total == 0 {
-                return root.child(
-                    div()
-                        .px_3()
-                        .py_6()
-                        .rounded_md()
-                        .bg(BG)
-                        .border_1()
-                        .border_color(BORDER)
-                        .text_sm()
-                        .text_color(MUTED)
-                        .child("No completed sessions matched this window and session filter."),
-                );
-            }
-
+    // 3. Opening Candle Continuation
+    let continuation_body = match &state.continuation_report {
+        Some(report) if report.overall_total > 0 => {
             let charts_panel = render_continuation_charts_panel(
                 clamped_bars,
                 state.session,
@@ -961,57 +869,88 @@ pub fn render_ib_report_panel(
                 report,
             );
             let insights_panel = render_continuation_insights_panel(report);
-
-            root.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_start()
-                    .gap_3()
-                    .child(charts_panel)
-                    .child(insights_panel),
-            )
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_start()
+                .gap_3()
+                .child(charts_panel)
+                .child(insights_panel)
         }
-        IbReportTab::Levels => {
-            let Some(report) = &state.levels_report else {
-                return root.child(
-                    div()
-                        .px_3()
-                        .py_6()
-                        .rounded_md()
-                        .bg(BG)
-                        .border_1()
-                        .border_color(BORDER)
-                        .text_sm()
-                        .text_color(MUTED)
-                        .child("Click Run Report to compute -4.0R to +4.0R extension hit rates from local Fortress data."),
-                );
-            };
+        _ => empty_section_notice("No completed sessions matched this window and session filter."),
+    };
+    sections = sections.child(render_report_section(
+        "ib-section-continuation",
+        "3. Opening Candle Continuation",
+        "When the IB opening candle closes bullish vs bearish, how often does the session close in the same direction (Continued) or reverse?",
+        continuation_body,
+    ));
 
-            if report.total_sessions == 0 {
-                return root.child(
-                    div()
-                        .px_3()
-                        .py_6()
-                        .rounded_md()
-                        .bg(BG)
-                        .border_1()
-                        .border_color(BORDER)
-                        .text_sm()
-                        .text_color(MUTED)
-                        .child("No completed Initial Balance sessions matched this window and session filter."),
-                );
-            }
+    // 4. Extension Levels (-4.0R → +4.0R)
+    let levels_body = match &state.levels_report {
+        Some(report) if report.total_sessions > 0 => div().child(render_levels_histogram_panel(
+            clamped_bars,
+            state.session,
+            &state.weekdays,
+            report,
+        )),
+        _ => empty_section_notice(
+            "No completed Initial Balance sessions matched this window and session filter.",
+        ),
+    };
+    sections = sections.child(render_report_section(
+        "ib-section-levels",
+        "4. Extension Levels (-4.0R → +4.0R)",
+        "Cumulative hit rate across 16 symmetric 0.5R extension levels scanned strictly after the IB closes.",
+        levels_body,
+    ));
 
-            root.child(render_levels_histogram_panel(
-                clamped_bars,
-                state.session,
-                &state.weekdays,
-                report,
-            ))
-        }
-    }
+    root.child(sections)
+}
+
+fn render_report_section(
+    id: &'static str,
+    title: &'static str,
+    subtitle: &'static str,
+    body: Div,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .pt_4()
+        .border_t_1()
+        .border_color(BORDER)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(TEXT)
+                        .child(title),
+                )
+                .child(div().text_xs().text_color(MUTED).child(subtitle)),
+        )
+        .child(body)
+}
+
+fn empty_section_notice(message: &'static str) -> Div {
+    div()
+        .px_3()
+        .py_4()
+        .rounded_md()
+        .bg(BG)
+        .border_1()
+        .border_color(BORDER)
+        .text_xs()
+        .text_color(MUTED)
+        .child(message)
 }
 
 struct ControlsHandlers {
@@ -1173,13 +1112,13 @@ fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div
     }
 
     let session_pills = REPORT_SESSIONS.iter().copied().fold(
-        div().flex().flex_row().items_center().gap_1(),
+        div().flex().flex_row().items_center().gap_0p5(),
         |row, session| {
             let selected = state.session == session;
             row.child(
                 div()
                     .id(format!("ib-report-session-{}", session.label()))
-                    .px_2()
+                    .px_1p5()
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
@@ -1197,14 +1136,14 @@ fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div
     );
 
     let window_pills = REPORT_WINDOWS.iter().copied().fold(
-        div().flex().flex_row().items_center().gap_1(),
+        div().flex().flex_row().items_center().gap_0p5(),
         |row, window| {
             let selected = state.window == window;
             let label = window_short_label(window);
             row.child(
                 div()
                     .id(format!("ib-report-window-{label}"))
-                    .px_2()
+                    .px_1p5()
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
@@ -1222,13 +1161,13 @@ fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div
     );
 
     let rule_pills = BreakRule::ALL.iter().copied().fold(
-        div().flex().flex_row().items_center().gap_1(),
+        div().flex().flex_row().items_center().gap_0p5(),
         |row, rule| {
             let selected = state.break_rule == rule;
             row.child(
                 div()
                     .id(format!("ib-report-rule-{}", rule.label()))
-                    .px_2()
+                    .px_1p5()
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
@@ -1246,13 +1185,13 @@ fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div
     );
 
     let day_pills = REPORT_WEEKDAY_LABELS.iter().copied().enumerate().fold(
-        div().flex().flex_row().items_center().gap_1(),
+        div().flex().flex_row().items_center().gap_0p5(),
         |row, (idx, label)| {
             let selected = state.weekdays[idx];
             row.child(
                 div()
                     .id(format!("ib-report-day-{label}"))
-                    .px_2()
+                    .px_1p5()
                     .py_1()
                     .rounded_md()
                     .cursor_pointer()
@@ -1271,6 +1210,7 @@ fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div
 
     let run_btn = div()
         .id("ib-report-run-btn")
+        .flex_none()
         .px_3()
         .py_1()
         .rounded_md()
@@ -1297,11 +1237,13 @@ fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div
         .border_color(BORDER)
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_row()
                 .flex_wrap()
                 .items_center()
-                .gap_3()
+                .gap_2()
                 .child(ticker_wrap)
                 .child(duration_wrap)
                 .child(control_group("Session", session_pills))
@@ -1317,7 +1259,7 @@ fn control_group(label: &str, pills: Div) -> Div {
         .flex()
         .flex_row()
         .items_center()
-        .gap_1p5()
+        .gap_1()
         .child(
             div()
                 .text_xs()
@@ -2705,9 +2647,8 @@ mod tests {
     }
 
     #[test]
-    fn report_tab_scenario_duration_and_bar_formatting() {
+    fn scenario_duration_and_bar_formatting() {
         let state = IbReportState::default();
-        assert_eq!(state.active_tab, IbReportTab::FormationOrder);
         assert_eq!(state.scenario, RetestScenario::BullishUp);
         assert_eq!(state.ib_bars, DEFAULT_IB_BARS);
         assert_eq!(format_ib_duration(3), "IB3 · 15m");
@@ -2716,11 +2657,6 @@ mod tests {
         assert_eq!(format_ib_duration(18), "IB18 · 90m");
         assert_eq!(format_ib_duration(24), "IB24 · 120m");
         assert_eq!(REPORT_IB_DURATIONS, &[3, 6, 12, 18, 24]);
-        assert_eq!(IbReportTab::FormationOrder.label(), "Formation Order");
-        assert_eq!(
-            IbReportTab::RetestAndExtensions.label(),
-            "Retest & Extensions"
-        );
         assert_eq!(RetestScenario::BullishUp.label(), "Bullish IB → Up Break");
         assert_eq!(
             RetestScenario::BearishDown.label(),
@@ -2807,19 +2743,7 @@ mod tests {
     }
 
     #[test]
-    fn new_tabs_level_labels_continuation_segments_and_short_dates() {
-        assert_eq!(
-            IbReportTab::ALL,
-            &[
-                IbReportTab::FormationOrder,
-                IbReportTab::RetestAndExtensions,
-                IbReportTab::Continuation,
-                IbReportTab::Levels,
-            ]
-        );
-        assert_eq!(IbReportTab::Continuation.label(), "Continuation");
-        assert_eq!(IbReportTab::Levels.label(), "Levels");
-
+    fn level_labels_continuation_segments_and_short_dates() {
         assert_eq!(format_level_label(-4.0), "-4.0");
         assert_eq!(format_level_label(-0.5), "-0.5");
         assert_eq!(format_level_label(0.5), "+0.5");
