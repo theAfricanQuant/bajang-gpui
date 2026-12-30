@@ -302,11 +302,11 @@ fn paint_volume_profile(
     price_bottom: f32,
     price_to_y: impl Fn(f64) -> f32,
 ) {
-    if profile.bins.is_empty() || profile.max_bin_weight <= 0.0 {
+    if profile.bins.is_empty() || profile.max_bin_weight <= 0.0 || plot_width < 2.0 {
         return;
     }
     let profile_right = plot_left + plot_width;
-    let max_bar_w = (plot_width * 0.18).clamp(40.0, 140.0);
+    let max_bar_w = (plot_width * 0.18).clamp(40.0, 140.0).min(plot_width);
 
     for (i, bin) in profile.bins.iter().enumerate() {
         let y_top = price_to_y(bin.high).clamp(plot_top, price_bottom);
@@ -316,7 +316,7 @@ fn paint_volume_profile(
             continue;
         }
         let frac = (bin.weight / profile.max_bin_weight).clamp(0.0, 1.0) as f32;
-        let w = (frac * max_bar_w).max(1.0);
+        let w = (frac * max_bar_w).clamp(1.0, plot_width);
         let bar_color = if i == profile.poc_idx {
             with_alpha(WARN_FG, 0.42)
         } else if bin.in_value_area {
@@ -1282,7 +1282,7 @@ impl ChartState {
 
         Self {
             raw_m5: None,
-            show_volume: true,
+            show_volume: false,
             show_session_demarcators: false,
             show_daily_demarkers: false,
             show_weekly_demarkers: false,
@@ -5722,6 +5722,7 @@ mod tests {
         assert!(!chart.show_session_vwap);
         assert!(!chart.show_vwap_envelope);
         assert!(!chart.show_volume_profile);
+        assert!(!chart.show_volume);
         assert_eq!(chart.vwap_anchor, VwapAnchor::Auto);
         assert!(chart.indicators.items.is_empty());
     }
