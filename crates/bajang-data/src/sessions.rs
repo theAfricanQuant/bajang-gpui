@@ -276,7 +276,7 @@ fn utc_datetime(utc_ts: i64) -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(utc_ts, 0).unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
 }
 
-fn datetime_in_tz(utc_ts: i64, tz: DisplayTz) -> DateTime<FixedOffset> {
+pub(crate) fn datetime_in_tz(utc_ts: i64, tz: DisplayTz) -> DateTime<FixedOffset> {
     let offset = FixedOffset::east_opt(tz_offset_secs(tz, utc_ts))
         .unwrap_or_else(|| FixedOffset::east_opt(0).expect("zero offset"));
     utc_datetime(utc_ts).with_timezone(&offset)

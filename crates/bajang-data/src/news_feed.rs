@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::eco_calendar::EventImpact;
+
 /// Default per-feed HTTP timeout in milliseconds.
 pub const DEFAULT_TIMEOUT_MS: u64 = 6_000;
 
@@ -130,6 +132,96 @@ pub struct NewsItem {
     pub url: String,
     pub source: String,
     pub timestamp_utc: Option<i64>,
+}
+
+impl NewsItem {
+    /// Classify this headline's macro market impact using [`classify_headline_impact`].
+    pub fn impact(&self) -> Option<EventImpact> {
+        classify_headline_impact(&self.title, &self.source)
+    }
+}
+
+const HIGH_IMPACT_TRIGGERS: &[&str] = &[
+    "fomc",
+    "cpi",
+    "nonfarm",
+    "non-farm",
+    "payrolls",
+    "nfp",
+    "rate decision",
+    "interest rate",
+    "rate hike",
+    "rate cut",
+    "powell",
+    "ecb decision",
+    "boe decision",
+    "boj",
+    "pce",
+    "gdp",
+    "inflation surge",
+    "emergency",
+];
+
+const MEDIUM_IMPACT_TRIGGERS: &[&str] = &[
+    "inflation",
+    "fed",
+    "jobs report",
+    "unemployment",
+    "pmi",
+    "ism",
+    "retail sales",
+    "treasury",
+    "yield",
+    "tariff",
+    "oil surge",
+    "gold surges",
+    "ecb",
+    "boe",
+];
+
+fn contains_word_or_phrase(lower_haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    let bytes = lower_haystack.as_bytes();
+    while let Some(rel) = lower_haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + needle.len();
+    }
+    false
+}
+
+/// Classify a news headline's macro market impact level.
+///
+/// Returns `Some(EventImpact::High)` for Federal Reserve official press
+/// releases or major macro triggers (FOMC, CPI, NFP, rate decisions, etc.),
+/// `Some(EventImpact::Medium)` for secondary macro triggers (inflation, Fed,
+/// PMI, yields, tariffs, etc.), and `None` for routine headlines.
+pub fn classify_headline_impact(title: &str, source: &str) -> Option<EventImpact> {
+    if source.to_ascii_lowercase().contains("federal reserve") {
+        return Some(EventImpact::High);
+    }
+
+    let lower_title = title.to_ascii_lowercase();
+    if HIGH_IMPACT_TRIGGERS
+        .iter()
+        .any(|term| contains_word_or_phrase(&lower_title, term))
+    {
+        return Some(EventImpact::High);
+    }
+
+    if MEDIUM_IMPACT_TRIGGERS
+        .iter()
+        .any(|term| contains_word_or_phrase(&lower_title, term))
+    {
+        return Some(EventImpact::Medium);
+    }
+
+    None
 }
 
 /// Snapshot returned for a [`NewsGroup`] fetch.
@@ -721,5 +813,73 @@ mod tests {
             assert!(!group.label().is_empty());
             assert!(group.feeds().len() >= 4);
         }
+    }
+
+    #[test]
+    fn classifies_headline_impact_high_medium_and_none() {
+        // High impact via source and headline keywords.
+        assert_eq!(
+            classify_headline_impact("Board announces new policy note", "Federal Reserve"),
+            Some(EventImpact::High)
+        );
+        for title in [
+            "FOMC holds benchmark rate steady",
+            "US CPI rises faster than expected in December",
+            "NFP beats forecast as hiring accelerates",
+            "Non-farm payrolls add 250,000 jobs",
+            "Powell signals patience on next rate cut",
+            "ECB decision surprises markets with hawkish tone",
+            "BOJ adjusts policy settings overnight",
+            "Core PCE inflation print tops estimates",
+            "Q4 GDP growth revised higher",
+            "Emergency liquidity facility announced",
+        ] {
+            assert_eq!(
+                classify_headline_impact(title, "CNBC Markets"),
+                Some(EventImpact::High),
+                "expected High for: {title}"
+            );
+        }
+
+        // Medium impact triggers.
+        for title in [
+            "Manufacturing PMI rebounds above 50",
+            "10-year Treasury yield climbs to 4.5%",
+            "ISM services index cools slightly",
+            "Fed officials weigh sticky inflation risks",
+            "New tariff proposals rattle automakers",
+            "Retail sales edge higher ahead of holidays",
+            "Gold surges to fresh weekly peak",
+        ] {
+            assert_eq!(
+                classify_headline_impact(title, "WSJ Markets"),
+                Some(EventImpact::Medium),
+                "expected Medium for: {title}"
+            );
+        }
+
+        // Routine corporate headlines & word-boundary false positives.
+        for title in [
+            "Apple launches new laptop color option",
+            "Acme Corp beats quarterly software revenue estimates",
+            "Capitalism debates dominate tech conference",
+            "FedEx updates holiday shipping deadlines",
+            "Optimism grows around regional tourism rebound",
+        ] {
+            assert_eq!(
+                classify_headline_impact(title, "MarketWatch"),
+                None,
+                "expected None for: {title}"
+            );
+        }
+
+        // Convenience method on NewsItem.
+        let item = NewsItem {
+            title: "CPI comes in hot".to_string(),
+            url: "https://example.com/cpi".to_string(),
+            source: "CNBC".to_string(),
+            timestamp_utc: None,
+        };
+        assert_eq!(item.impact(), Some(EventImpact::High));
     }
 }
