@@ -7311,6 +7311,11 @@ impl BajangApp {
                             }
                         }
                     }
+                    drill::DrillAction::ToggleDemarkers => {
+                        if this.chart.toggle_drill_demarkers() {
+                            cx.notify();
+                        }
+                    }
                     drill::DrillAction::PinHL => {
                         if this.chart.pin_drill_hl() {
                             this.save_chart_state();

@@ -48,6 +48,7 @@ pub fn lower_timeframes(tf: Timeframe) -> &'static [Timeframe] {
 pub enum DrillAction {
     Back,
     SwitchTf(Timeframe),
+    ToggleDemarkers,
     PinHL,
     Clear,
 }
@@ -65,6 +66,7 @@ pub struct DrillContext {
     pub prev_visible_count: usize,
     pub prev_offset_from_end: usize,
     pub pinned: bool,
+    pub show_demarkers: bool,
 }
 
 impl DrillContext {
@@ -93,6 +95,7 @@ impl DrillContext {
             prev_visible_count,
             prev_offset_from_end,
             pinned: false,
+            show_demarkers: true,
         })
     }
 
@@ -235,6 +238,127 @@ pub fn band_x_span(
     Some((band_left, band_right, ray_start_x))
 }
 
+/// A single vertical boundary demarker for a surrounding `source_tf` candle.
+/// Intentionally carries no horizontal High/Low prices: horizontal rays stay
+/// strictly on the selected drill candle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HtfBoundaryDemarker {
+    /// Visible bar index where the new `source_tf` period begins.
+    pub bar_idx: usize,
+    /// Aligned `source_tf` bucket start timestamp (UTC seconds).
+    pub bucket_ts: i64,
+    /// Actual timestamp of the first visible bar in this period.
+    pub bar_ts: i64,
+    /// Pixel x-coordinate of the vertical boundary line inside the plot.
+    pub x: f32,
+}
+
+/// Align a UTC timestamp down to its `source_tf` candle bucket start, matching
+/// `bajang_data::fortress::resample_bars`.
+pub fn htf_bucket_start(ts: i64, source_tf: Timeframe) -> i64 {
+    let secs = timeframe_secs(source_tf).max(1);
+    ts.div_euclid(secs) * secs
+}
+
+/// Compact muted header label for a surrounding `source_tf` boundary demarker.
+/// Uses `Nov 19` style for `1D` and `08:00` style for intraday timeframes.
+pub fn format_demarker_label(ts: i64, source_tf: Timeframe) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    let (_year, month, day) = crate::chart::civil_from_days(days);
+    let hour = secs / 3600;
+    let min = (secs % 3600) / 60;
+    match source_tf {
+        Timeframe::D1 => {
+            let mon = MONTHS
+                .get(month.saturating_sub(1) as usize)
+                .copied()
+                .unwrap_or("???");
+            format!("{mon} {day}")
+        }
+        Timeframe::H4 | Timeframe::H1 | Timeframe::M15 | Timeframe::M5 => {
+            format!("{hour:02}:{min:02}")
+        }
+    }
+}
+
+/// Compute visible vertical boundary demarkers for surrounding `source_tf`
+/// candles before and after the selected drill window `[source_open_ts, source_close_ts)`.
+///
+/// Period transitions are detected on actual loaded bar timestamps using
+/// `source_tf` bucket alignment so weekend/holiday gaps land cleanly on the
+/// first bar of the new period without panicking or producing duplicate lines.
+/// The selected candle's own left/right edges are skipped so they keep their
+/// accented highlight border.
+pub fn htf_boundary_demarkers(
+    visible_bars: &[Bar],
+    source_tf: Timeframe,
+    source_open_ts: i64,
+    source_close_ts: i64,
+    plot_left: f32,
+    plot_width: f32,
+) -> Vec<HtfBoundaryDemarker> {
+    if visible_bars.is_empty()
+        || !plot_left.is_finite()
+        || !plot_width.is_finite()
+        || plot_width < 20.0
+    {
+        return Vec::new();
+    }
+    let n = visible_bars.len();
+    let slot_w = plot_width / n as f32;
+    let plot_right = plot_left + plot_width;
+    let selected_open_bucket = htf_bucket_start(source_open_ts, source_tf);
+    let selected_close_bucket = htf_bucket_start(source_close_ts, source_tf);
+    let selected_band = band_x_span(
+        visible_bars,
+        source_open_ts,
+        source_close_ts,
+        plot_left,
+        plot_width,
+    );
+
+    let mut out = Vec::new();
+    let mut prev_bucket: Option<i64> = None;
+
+    for (idx, bar) in visible_bars.iter().enumerate() {
+        let bucket = htf_bucket_start(bar.timestamp, source_tf);
+        let is_transition = match prev_bucket {
+            None => false,
+            Some(prev) => bucket != prev,
+        };
+        prev_bucket = Some(bucket);
+        if !is_transition {
+            continue;
+        }
+        // Skip the selected candle's own left/right bucket edges.
+        if bucket == selected_open_bucket || bucket == selected_close_bucket {
+            continue;
+        }
+        let x = (plot_left + idx as f32 * slot_w).clamp(plot_left, plot_right);
+        // Skip if a weekend/holiday gap pushed the next bar's bucket past
+        // selected_close_bucket while still aligning with the highlighted band edge.
+        if let Some((band_left, band_right, _)) = selected_band {
+            if (x - band_left).abs() < 0.5 || (x - band_right).abs() < 0.5 {
+                continue;
+            }
+        }
+        if x <= plot_left + 0.5 || x >= plot_right - 0.5 {
+            continue;
+        }
+        out.push(HtfBoundaryDemarker {
+            bar_idx: idx,
+            bucket_ts: bucket,
+            bar_ts: bar.timestamp,
+            x,
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,11 +490,111 @@ mod tests {
     fn matches_chart_checks_symbol_and_lower_tf() {
         let bar = mk_bars(1_000, 300, 1)[0];
         let ctx = DrillContext::from_bar("XAUUSD", Timeframe::H4, bar, 100, 0).unwrap();
+        assert!(ctx.show_demarkers);
         assert!(ctx.matches_chart("XAUUSD", Timeframe::M5));
         assert!(ctx.matches_chart("XAUUSD", Timeframe::M15));
         assert!(ctx.matches_chart("XAUUSD", Timeframe::H1));
         assert!(!ctx.matches_chart("XAUUSD", Timeframe::H4));
         assert!(!ctx.matches_chart("XAUUSD", Timeframe::D1));
         assert!(!ctx.matches_chart("US500", Timeframe::M5));
+    }
+
+    #[test]
+    fn boundary_demarkers_detect_before_and_after_across_lower_tfs() {
+        // UTC midnight-aligned start: 2024-11-18T00:00:00Z
+        let midnight = 1_731_888_000_i64;
+        // 4H drill candle at 08:00..12:00 UTC surrounded by 00:00, 04:00, 12:00, 16:00, 20:00.
+        let selected_open = midnight + 8 * 3600;
+        let selected_close = midnight + 12 * 3600;
+
+        for (ltf, step) in [
+            (Timeframe::M5, 300),
+            (Timeframe::M15, 900),
+            (Timeframe::H1, 3_600),
+        ] {
+            let count = (24 * 3600 / step) as usize;
+            let bars = mk_bars(midnight, step, count);
+            let demarkers = htf_boundary_demarkers(
+                &bars,
+                Timeframe::H4,
+                selected_open,
+                selected_close,
+                0.0,
+                1000.0,
+            );
+            // Expect transitions at 04:00 (before), 16:00 and 20:00 (after).
+            // 00:00 is left edge; 08:00 and 12:00 are the selected candle's own edges.
+            let expected_buckets = vec![
+                midnight + 4 * 3600,
+                midnight + 16 * 3600,
+                midnight + 20 * 3600,
+            ];
+            let actual_buckets: Vec<i64> = demarkers.iter().map(|d| d.bucket_ts).collect();
+            assert_eq!(actual_buckets, expected_buckets, "failed for {ltf:?}");
+            // Verify x positions are strictly increasing and inside the plot.
+            for w in demarkers.windows(2) {
+                assert!(w[0].x < w[1].x);
+            }
+            for d in &demarkers {
+                assert!(d.x > 0.0 && d.x < 1000.0);
+            }
+        }
+    }
+
+    #[test]
+    fn boundary_demarkers_skip_selected_edges_and_handle_gaps() {
+        // Friday 2024-11-15T00:00:00Z = 1_731_628_800
+        let thu = 1_731_542_400_i64; // 2024-11-14
+        let fri = thu + 86_400; // 2024-11-15 (selected D1 candle)
+        let mon = thu + 4 * 86_400; // 2024-11-18 (weekend gap)
+        let tue = thu + 5 * 86_400; // 2024-11-19
+        let wed = thu + 6 * 86_400; // 2024-11-20
+
+        let mut bars = Vec::new();
+        // Sparse H1 bars: Thu (from 12:00), Fri (full), weekend gap, Mon (opens late at 03:00), Tue, Wed.
+        bars.extend(mk_bars(thu + 12 * 3600, 3_600, 12));
+        bars.extend(mk_bars(fri, 3_600, 24));
+        bars.extend(mk_bars(mon + 3 * 3600, 3_600, 21));
+        bars.extend(mk_bars(tue, 3_600, 24));
+        bars.extend(mk_bars(wed, 3_600, 12));
+
+        let demarkers =
+            htf_boundary_demarkers(&bars, Timeframe::D1, fri, fri + 86_400, 20.0, 900.0);
+        // Selected Fri's left edge (fri) and right edge (mon opening after gap)
+        // must both be skipped so only Tue and Wed remain.
+        let buckets: Vec<i64> = demarkers.iter().map(|d| d.bucket_ts).collect();
+        assert_eq!(buckets, vec![tue, wed]);
+        assert_eq!(format_demarker_label(tue, Timeframe::D1), "Nov 19");
+        assert_eq!(format_demarker_label(wed, Timeframe::D1), "Nov 20");
+        assert_eq!(format_demarker_label(thu + 8 * 3600, Timeframe::H4), "08:00");
+        assert_eq!(format_demarker_label(thu + 16 * 3600, Timeframe::H4), "16:00");
+
+        // Tiny plot / empty bars produce no demarkers and never panic.
+        assert!(htf_boundary_demarkers(&bars, Timeframe::D1, fri, fri + 86_400, 0.0, 10.0).is_empty());
+        assert!(htf_boundary_demarkers(&[], Timeframe::D1, fri, fri + 86_400, 0.0, 500.0).is_empty());
+    }
+
+    #[test]
+    fn boundary_demarkers_only_produce_vertical_positions() {
+        // Structural guarantee: HtfBoundaryDemarker carries only vertical
+        // bar/timestamp/x coordinates and no horizontal price levels.
+        let midnight = 1_731_888_000_i64;
+        let bars = mk_bars(midnight, 3_600, 24);
+        let demarkers = htf_boundary_demarkers(
+            &bars,
+            Timeframe::H4,
+            midnight + 4 * 3600,
+            midnight + 8 * 3600,
+            0.0,
+            800.0,
+        );
+        assert!(!demarkers.is_empty());
+        // None of the demarkers duplicate the selected candle's open/close buckets.
+        for d in &demarkers {
+            assert_ne!(d.bucket_ts, midnight + 4 * 3600);
+            assert_ne!(d.bucket_ts, midnight + 8 * 3600);
+            assert!(d.bar_idx < bars.len());
+            assert_eq!(bars[d.bar_idx].timestamp, d.bar_ts);
+        }
     }
 }

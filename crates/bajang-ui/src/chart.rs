@@ -30,8 +30,9 @@ use gpui::*;
 
 use crate::drawings::{Drawing, DrawingStore, DrawingTool};
 use crate::drill::{
-    band_x_span, can_drill_from, format_drill_tooltip, frame_viewport_for_drill, lower_timeframes,
-    pin_hl_to_store, timeframe_badge, DrillAction, DrillContext,
+    band_x_span, can_drill_from, format_demarker_label, format_drill_tooltip,
+    frame_viewport_for_drill, htf_boundary_demarkers, lower_timeframes, pin_hl_to_store,
+    timeframe_badge, DrillAction, DrillContext,
 };
 use crate::extra_studies::{
     ib_study_status, paint_gap_fill, paint_ib_quadrants_and_ext, paint_midnight_open,
@@ -703,7 +704,7 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146097 + doe as i64 - 719468
 }
 
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = (z - era * 146097) as u64;
@@ -1379,6 +1380,16 @@ impl ChartState {
             return false;
         };
         pin_hl_to_store(&mut self.drawings, ctx)
+    }
+
+    /// Toggle subtle vertical boundary demarkers for surrounding HTF candles
+    /// while in drill-down view. Returns `true` if a drill context is active.
+    pub fn toggle_drill_demarkers(&mut self) -> bool {
+        let Some(ctx) = self.drill_context.as_mut() else {
+            return false;
+        };
+        ctx.show_demarkers = !ctx.show_demarkers;
+        true
     }
 
     pub fn resample_cached(&mut self, tf: Timeframe) -> bool {
@@ -4870,15 +4881,75 @@ pub fn render_chart_panel<V: 'static>(
                 slot_w,
             );
 
-            // HTF Drill-down reference band (behind candles)
+            // HTF Drill-down reference band (behind candles) and surrounding vertical boundary demarkers
             if let Some(ref d) = drill_for_canvas {
-                if let Some((band_left, band_right, _)) = band_x_span(
+                let selected_band = band_x_span(
                     &visible_bars,
                     d.source_open_ts,
                     d.source_close_ts,
                     plot_left,
                     plot_width,
-                ) {
+                );
+                if d.show_demarkers {
+                    let plot_right = plot_left + plot_width;
+                    let demarkers = htf_boundary_demarkers(
+                        &visible_bars,
+                        d.source_tf,
+                        d.source_open_ts,
+                        d.source_close_ts,
+                        plot_left,
+                        plot_width,
+                    );
+                    let mut last_label_right = f32::NEG_INFINITY;
+                    let label_y = plot_top + 4.0;
+                    for dm in demarkers {
+                        for yy in (plot_top as i32..(plot_top + price_area_h) as i32).step_by(10) {
+                            let seg_h =
+                                4.0_f32.min(plot_top + price_area_h - yy as f32).max(1.0);
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(px(dm.x), px(yy as f32)),
+                                    size(px(1.0), px(seg_h)),
+                                ),
+                                with_alpha(MUTED, 0.28),
+                            ));
+                        }
+                        let label_shared =
+                            SharedString::from(format_demarker_label(dm.bucket_ts, d.source_tf));
+                        let run = TextRun {
+                            len: label_shared.len(),
+                            font: font("sans-serif"),
+                            color: with_alpha(MUTED, 0.72).into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped = window
+                            .text_system()
+                            .shape_line(label_shared, px(9.5), &[run], None);
+                        let lw = f32::from(shaped.width());
+                        let lx = dm.x + 4.0;
+                        let lr = lx + lw;
+                        let overlaps_selected = selected_band.is_some_and(|(bl, br, _)| {
+                            lr + 2.0 > bl - 2.0 && lx - 2.0 < br + 2.0
+                        });
+                        if !overlaps_selected
+                            && lx > last_label_right + 6.0
+                            && lr < plot_right - 4.0
+                        {
+                            let _ = shaped.paint(
+                                point(px(lx), px(label_y)),
+                                px(11.0),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            last_label_right = lr;
+                        }
+                    }
+                }
+                if let Some((band_left, band_right, _)) = selected_band {
                     window.paint_quad(fill(
                         Bounds::new(
                             point(px(band_left), px(plot_top)),
@@ -5270,7 +5341,9 @@ pub fn render_chart_panel<V: 'static>(
             let src_badge = timeframe_badge(d.source_tf);
             let range_text = d.range_label();
             let pinned = d.pinned;
+            let show_demarkers = d.show_demarkers;
             let back_cb = on_drill_action.clone();
+            let toggle_demarkers_cb = on_drill_action.clone();
             let pin_cb = on_drill_action.clone();
             let clear_cb = on_drill_action.clone();
 
@@ -5297,6 +5370,31 @@ pub fn render_chart_panel<V: 'static>(
                         })),
                 );
             }
+
+            let boundaries_btn = div()
+                .id("drill-boundaries-toggle")
+                .px_2()
+                .py(px(2.))
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .border_1()
+                .border_color(if show_demarkers {
+                    with_alpha(ACCENT, 0.45)
+                } else {
+                    BORDER
+                })
+                .bg(if show_demarkers {
+                    with_alpha(ACCENT, 0.16)
+                } else {
+                    CARD
+                })
+                .text_color(if show_demarkers { ACCENT } else { MUTED })
+                .hover(|e| e.text_color(TEXT))
+                .child("Boundaries")
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    toggle_demarkers_cb(this, DrillAction::ToggleDemarkers, cx);
+                }));
 
             let mut pin_btn = div()
                 .id("drill-pin-hl")
@@ -5365,6 +5463,7 @@ pub fn render_chart_panel<V: 'static>(
                         .items_center()
                         .gap_2()
                         .child(tf_pills)
+                        .child(boundaries_btn)
                         .child(pin_btn)
                         .child(
                             div()
@@ -6722,11 +6821,18 @@ mod tests {
         assert_eq!(ctx.prev_visible_count, saved_vis);
         assert_eq!(ctx.prev_offset_from_end, saved_off);
 
-        // Switching to another lower TF keeps drill_context active.
+        // Switching to another lower TF keeps drill_context and show_demarkers intact.
+        assert!(chart.drill_context.as_ref().unwrap().show_demarkers);
+        assert!(chart.toggle_drill_demarkers());
+        assert!(!chart.drill_context.as_ref().unwrap().show_demarkers);
         assert!(chart.switch_timeframe(Timeframe::M15));
         assert!(chart.drill_context.is_some());
+        assert!(!chart.drill_context.as_ref().unwrap().show_demarkers);
         assert!(chart.switch_timeframe(Timeframe::H1));
         assert!(chart.drill_context.is_some());
+        assert!(!chart.drill_context.as_ref().unwrap().show_demarkers);
+        assert!(chart.toggle_drill_demarkers());
+        assert!(chart.drill_context.as_ref().unwrap().show_demarkers);
 
         // Pin H/L writes UTC-anchored lines into DrawingStore and prevents duplicates.
         assert!(chart.pin_drill_hl());
