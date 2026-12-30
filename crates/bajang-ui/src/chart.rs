@@ -893,6 +893,18 @@ pub enum TemplateAction {
     Delete(usize),
 }
 
+/// Ephemeral crosshair ruler measurement state (never persisted to `DrawingStore`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RulerState {
+    pub start: crate::drawings::DrawingPoint,
+    pub end: crate::drawings::DrawingPoint,
+    /// True while a mouse drag is actively updating `end`.
+    pub dragging: bool,
+    /// True for Middle-Drag and Alt+Drag so release clears the ruler automatically.
+    /// False for the sticky left-rail `Ruler` tool so the measurement stays visible until Esc/Clear/new drag.
+    pub ephemeral: bool,
+}
+
 pub struct ChartState {
     pub raw_m5: Option<Vec<Bar>>,
     pub show_volume: bool,
@@ -929,6 +941,7 @@ pub struct ChartState {
     pub templates: Vec<ChartTemplate>,
     pub drawings: DrawingStore,
     pub drill_context: Option<DrillContext>,
+    pub ruler: Option<RulerState>,
     /// Revision for bar inputs used by render-time derived data.
     data_revision: u64,
     render_cache: RefCell<ChartRenderCache>,
@@ -1291,6 +1304,7 @@ impl ChartState {
         self.timeframe = tf;
         self.viewport.reset();
         self.hovered_bar_idx = None;
+        self.clear_ruler();
         self.resample_cached(tf)
     }
 
@@ -1299,11 +1313,75 @@ impl ChartState {
         self.drill_context = None;
     }
 
+    /// Begin a crosshair ruler measurement without mutating `DrawingStore`.
+    pub fn start_ruler(&mut self, point: crate::drawings::DrawingPoint, ephemeral: bool) {
+        if !point.price.is_finite() {
+            return;
+        }
+        self.ruler = Some(RulerState {
+            start: point,
+            end: point,
+            dragging: true,
+            ephemeral,
+        });
+    }
+
+    /// Update the active ruler endpoint while dragging.
+    pub fn update_ruler(&mut self, point: crate::drawings::DrawingPoint) {
+        if !point.price.is_finite() {
+            return;
+        }
+        if let Some(ref mut ruler) = self.ruler {
+            if ruler.dragging {
+                ruler.end = point;
+            }
+        }
+    }
+
+    /// Finish the current ruler drag. Ephemeral triggers (middle-drag / Alt+drag)
+    /// clear immediately on release; the sticky `Ruler` tool keeps the overlay visible.
+    pub fn finish_ruler_drag(&mut self) -> bool {
+        let Some(ref mut ruler) = self.ruler else {
+            return false;
+        };
+        if !ruler.dragging {
+            return false;
+        }
+        if ruler.ephemeral {
+            self.ruler = None;
+        } else {
+            ruler.dragging = false;
+        }
+        true
+    }
+
+    /// Clear any active ephemeral ruler overlay without touching saved drawings.
+    pub fn clear_ruler(&mut self) {
+        self.ruler = None;
+    }
+
+    /// Cancel an active ruler overlay and exit `Ruler` mode back to `Pointer`.
+    /// Returns `true` if any visible ruler state or active tool changed.
+    pub fn cancel_ruler(&mut self) -> bool {
+        let mut changed = self.ruler.take().is_some();
+        let key = DrawingStore::key(self.active_symbol());
+        if let Some(d) = self.drawings.by_key.get_mut(&key) {
+            if d.tool == DrawingTool::Measure {
+                d.tool = DrawingTool::None;
+                d.pending = None;
+                d.measured = None;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Put the Manual Chart into price-only Clean mode, or restore saved drawings if already hidden.
     ///
     /// Returns `true` when entering clean mode (so the caller can also clear strategy overlays)
     /// and `false` when restoring `show_drawings = true`.
     pub fn clean_chart(&mut self) -> bool {
+        self.clear_ruler();
         if !self.show_drawings {
             self.show_drawings = true;
             return false;
@@ -1334,8 +1412,14 @@ impl ChartState {
 
     /// Select a drawing tool on the active symbol, re-enabling drawing visibility for drawing tools.
     pub fn select_drawing_tool(&mut self, tool: DrawingTool) {
-        if !matches!(tool, DrawingTool::None | DrawingTool::Drill) {
+        if !matches!(
+            tool,
+            DrawingTool::None | DrawingTool::Drill | DrawingTool::Measure
+        ) {
             self.show_drawings = true;
+        }
+        if tool != DrawingTool::Measure {
+            self.clear_ruler();
         }
         let key = DrawingStore::key(self.active_symbol());
         let state = self.drawings.by_key.entry(key).or_default();
@@ -1514,6 +1598,7 @@ impl ChartState {
             templates: Vec::new(),
             drawings: DrawingStore::default(),
             drill_context: None,
+            ruler: None,
             data_revision: 0,
             render_cache: RefCell::default(),
             stashed_live: None,
@@ -1850,8 +1935,10 @@ pub fn render_chart_panel<V: 'static>(
     on_clean: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_scroll_zoom: impl Fn(&mut V, f32, &mut Context<V>) + 'static,
     on_pointer_move: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
-    on_pointer_down: impl Fn(&mut V, Point<Pixels>, bool, &mut Context<V>) + 'static,
+    on_pointer_down: impl Fn(&mut V, Point<Pixels>, bool, bool, &mut Context<V>) + 'static,
     on_pointer_up: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_middle_down: impl Fn(&mut V, Point<Pixels>, &mut Context<V>) + 'static,
+    on_middle_up: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_indicators_panel: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_indicator: impl Fn(&mut V, IndicatorAction, &mut Context<V>) + 'static + Clone,
     on_drawing_tool: impl Fn(&mut V, DrawingTool, &mut Context<V>) + 'static + Clone,
@@ -3339,6 +3426,7 @@ pub fn render_chart_panel<V: 'static>(
     let extra_canvas: Option<(ExtraStudy, Rc<ExtraStudyData>)> = active_extra.zip(extra_data);
     let drawings_for_canvas = state.drawings.active(symbol);
     let show_drawings_for_canvas = state.show_drawings;
+    let ruler_for_canvas = state.ruler;
     let drill_for_canvas = state
         .drill_context
         .as_ref()
@@ -3771,76 +3859,133 @@ pub fn render_chart_panel<V: 'static>(
                     }
                 }
             }
+            }
 
-            if drawings_for_canvas.tool == DrawingTool::Measure {
-                let measure = drawings_for_canvas.measured.or_else(|| {
-                    drawings_for_canvas.pending.and_then(|p1| {
-                        hovered_vis_idx.and_then(|vi| {
-                            visible_bars.get(vi).map(|b| {
-                                (
-                                    p1,
-                                    crate::drawings::DrawingPoint {
-                                        timestamp: b.timestamp,
-                                        price: hover_y
-                                            .map(|y| scale.y_to_price(y))
-                                            .unwrap_or(b.close),
-                                    },
-                                )
-                            })
-                        })
-                    })
-                });
-                if let Some((p1, p2)) = measure {
+            // Ephemeral Crosshair Ruler / Measure overlay (always visible even in Clean mode).
+            if let Some(ruler) = ruler_for_canvas {
+                let p1 = ruler.start;
+                let p2 = ruler.end;
+                let valid = plot_width >= 8.0
+                    && price_area_h >= 8.0
+                    && p1.price.is_finite()
+                    && p2.price.is_finite()
+                    && (scale.max - scale.min).abs() > 0.0;
+                if valid {
                     if let (Some(x1), Some(x2)) = (drawing_x(p1.timestamp), drawing_x(p2.timestamp))
                     {
                         let y1 = scale.price_to_y(p1.price);
                         let y2 = scale.price_to_y(p2.price);
-                        let left = x1.min(x2);
-                        let top = y1.min(y2);
-                        let w = (x2 - x1).abs().max(1.0);
-                        let h = (y2 - y1).abs().max(1.0);
-                        window.paint_quad(fill(
-                            Bounds::new(point(px(left), px(top)), size(px(w), px(h))),
-                            with_alpha(ACCENT, 0.12),
-                        ));
-                        paint_segment(window, left, top, left + w, top, ACCENT);
-                        paint_segment(window, left, top + h, left + w, top + h, ACCENT);
-                        let bi = visible_bars
-                            .iter()
-                            .position(|b| b.timestamp == p1.timestamp)
-                            .unwrap_or(0) as isize;
-                        let bj = visible_bars
-                            .iter()
-                            .position(|b| b.timestamp == p2.timestamp)
-                            .unwrap_or(0) as isize;
-                        let label = SharedString::from(crate::drawings::measure_summary(
-                            symbol,
-                            p1,
-                            p2,
-                            bj - bi,
-                        ));
-                        let run = TextRun {
-                            len: label.len(),
-                            font: font("sans-serif"),
-                            color: TEXT.into(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        };
-                        let line = window
-                            .text_system()
-                            .shape_line(label, px(11.0), &[run], None);
-                        let _ = line.paint(
-                            point(px(left), px((top - 16.0).max(plot_top))),
-                            px(14.0),
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
+                        if x1.is_finite() && x2.is_finite() && y1.is_finite() && y2.is_finite() {
+                            let is_up = p2.price >= p1.price;
+                            let (bg_tok, fg_tok) = if is_up {
+                                (UP_BG, UP_FG)
+                            } else {
+                                (DOWN_BG, DOWN_FG)
+                            };
+                            let left = x1.min(x2);
+                            let top = y1.min(y2);
+                            let w = (x2 - x1).abs().max(1.0);
+                            let h = (y2 - y1).abs().max(1.0);
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(left), px(top)), size(px(w), px(h))),
+                                with_alpha(bg_tok, 0.45),
+                            ));
+                            let border_color = with_alpha(fg_tok, 0.85);
+                            paint_segment(window, left, top, left + w, top, border_color);
+                            paint_segment(window, left, top + h, left + w, top + h, border_color);
+                            paint_segment(window, left, top, left, top + h, border_color);
+                            paint_segment(window, left + w, top, left + w, top + h, border_color);
+                            paint_segment(window, x1, y1, x2, y2, with_alpha(fg_tok, 0.55));
+                            for (dx, dy) in [(x1, y1), (x2, y2)] {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(px(dx - 3.0), px(dy - 3.0)),
+                                        size(px(6.0), px(6.0)),
+                                    ),
+                                    fg_tok,
+                                ));
+                            }
+                            let bi = visible_bars
+                                .iter()
+                                .position(|b| b.timestamp == p1.timestamp);
+                            let bj = visible_bars
+                                .iter()
+                                .position(|b| b.timestamp == p2.timestamp);
+                            let bar_delta = match (bi, bj) {
+                                (Some(i), Some(j)) => j as isize - i as isize,
+                                _ => 0,
+                            };
+                            let [line1_str, line2_str] =
+                                crate::drawings::format_ruler_lines(symbol, p1, p2, bar_delta);
+                            let label1 = SharedString::from(line1_str);
+                            let label2 = SharedString::from(line2_str);
+                            let run1 = TextRun {
+                                len: label1.len(),
+                                font: font("sans-serif"),
+                                color: fg_tok.into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let run2 = TextRun {
+                                len: label2.len(),
+                                font: font("sans-serif"),
+                                color: TEXT.into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let shaped1 = window.text_system().shape_line(
+                                label1,
+                                px(11.0),
+                                &[run1],
+                                None,
+                            );
+                            let shaped2 = window.text_system().shape_line(
+                                label2,
+                                px(10.5),
+                                &[run2],
+                                None,
+                            );
+                            let badge_w = f32::from(shaped1.width).max(f32::from(shaped2.width)) + 16.0;
+                            let badge_h = 34.0_f32;
+                            let (bx, by) = crate::drawings::clamp_ruler_badge(
+                                x2,
+                                y2,
+                                badge_w,
+                                badge_h,
+                                plot_left,
+                                plot_top,
+                                plot_width,
+                                price_area_h,
+                            );
+                            let badge_bounds =
+                                Bounds::new(point(px(bx), px(by)), size(px(badge_w), px(badge_h)));
+                            window.paint_quad(fill(badge_bounds, with_alpha(CARD, 0.94)));
+                            window.paint_quad(
+                                fill(badge_bounds, with_alpha(CARD, 0.0))
+                                    .border_color(with_alpha(fg_tok, 0.75))
+                                    .border_widths(px(1.0)),
+                            );
+                            let _ = shaped1.paint(
+                                point(px(bx + 8.0), px(by + 3.0)),
+                                px(14.0),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            let _ = shaped2.paint(
+                                point(px(bx + 8.0), px(by + 18.0)),
+                                px(14.0),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
                     }
                 }
-            }
             }
 
             // Horizontal grid lines + right-side price axis labels
@@ -5273,13 +5418,25 @@ pub fn render_chart_panel<V: 'static>(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                on_pointer_down(this, ev.position, ev.modifiers.shift, cx);
+                on_pointer_down(this, ev.position, ev.modifiers.shift, ev.modifiers.alt, cx);
             }),
         )
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(move |this, _: &MouseUpEvent, _, cx| {
                 on_pointer_up(this, cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Middle,
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                on_middle_down(this, ev.position, cx);
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Middle,
+            cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                on_middle_up(this, cx);
             }),
         )
         .on_scroll(cx.listener(move |this, ev: &ScrollEvent, _, cx| {
@@ -5297,7 +5454,7 @@ pub fn render_chart_panel<V: 'static>(
         (DrawingTool::Trendline, "Trend"),
         (DrawingTool::VLine, "VLine"),
         (DrawingTool::HLine, "HLine"),
-        (DrawingTool::Measure, "Measure"),
+        (DrawingTool::Measure, "Ruler"),
     ]
     .into_iter()
     .fold(
@@ -5313,6 +5470,7 @@ pub fn render_chart_panel<V: 'static>(
             .border_color(BORDER),
         |col, (tool, label)| {
             let is_drill = tool == DrawingTool::Drill;
+            let is_ruler = tool == DrawingTool::Measure;
             let disabled = is_drill && !drill_enabled;
             let is_active = active_drawing.tool == tool && !disabled;
             let cb = on_drawing_tool.clone();
@@ -5320,6 +5478,8 @@ pub fn render_chart_panel<V: 'static>(
                 "Drill (switch to 15m+)"
             } else if is_drill {
                 "Drill candle to 5m (or Shift+Click)"
+            } else if is_ruler {
+                "Ruler — drag, Alt+Drag, or Middle-Drag (Esc to exit)"
             } else {
                 label
             };
@@ -5334,7 +5494,7 @@ pub fn render_chart_panel<V: 'static>(
                 .bg(if is_active { ACCENT } else { ROW_ALT })
                 .tooltip(move |_, cx| cx.new(|_| DrawingTooltip(tip_text)).into())
                 .child(drawing_rail_icon(tool));
-            if is_drill {
+            if is_drill || is_ruler {
                 btn = btn.py(px(3.)).child(
                     div()
                         .text_size(px(8.5))
@@ -5345,7 +5505,7 @@ pub fn render_chart_panel<V: 'static>(
                         } else {
                             MUTED
                         })
-                        .child("Drill"),
+                        .child(if is_ruler { "Ruler" } else { "Drill" }),
                 );
             } else {
                 btn = btn.h(px(30.));
@@ -7175,5 +7335,52 @@ mod tests {
         chart.select_drawing_tool(DrawingTool::Box);
         assert!(chart.show_drawings);
         assert_eq!(chart.drawings.active(&sym).tool, DrawingTool::Box);
+    }
+
+    #[::core::prelude::v1::test]
+    fn ruler_ephemeral_drag_lifecycle_and_clean_mode() {
+        let study = bajang_core::studies::august_london_study();
+        let mut chart = ChartState::new(&study);
+        let sym = chart.active_symbol().to_string();
+        let p1 = crate::drawings::DrawingPoint {
+            timestamp: 1000,
+            price: 2000.0,
+        };
+        let p2 = crate::drawings::DrawingPoint {
+            timestamp: 2800,
+            price: 2012.5,
+        };
+
+        // Enter Clean mode: selecting Ruler keeps show_drawings == false.
+        assert!(chart.clean_chart());
+        assert!(!chart.show_drawings);
+        chart.select_drawing_tool(DrawingTool::Measure);
+        assert!(!chart.show_drawings);
+        assert_eq!(chart.drawings.active(&sym).tool, DrawingTool::Measure);
+
+        // Ephemeral drag (Middle-Drag / Alt+Drag): start -> update -> release clears it.
+        chart.start_ruler(p1, true);
+        assert!(chart.ruler.is_some());
+        chart.update_ruler(p2);
+        assert_eq!(chart.ruler.unwrap().end, p2);
+        assert!(chart.finish_ruler_drag());
+        assert!(chart.ruler.is_none());
+
+        // Never mutates DrawingStore items.
+        assert!(chart.drawings.active(&sym).items.is_empty());
+
+        // Sticky Ruler tool drag: release keeps overlay visible until Esc.
+        chart.start_ruler(p1, false);
+        chart.update_ruler(p2);
+        assert!(chart.finish_ruler_drag());
+        let sticky = chart.ruler.expect("sticky ruler stays visible after mouse up");
+        assert!(!sticky.dragging);
+        assert_eq!(sticky.end, p2);
+
+        // Esc cancels ruler overlay and exits Ruler mode back to Pointer.
+        assert!(chart.cancel_ruler());
+        assert!(chart.ruler.is_none());
+        assert_eq!(chart.drawings.active(&sym).tool, DrawingTool::None);
+        assert!(!chart.cancel_ruler());
     }
 }

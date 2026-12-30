@@ -6860,6 +6860,7 @@ impl BajangApp {
                         drawings.selected = None;
                     }
                     this.drawing_drag = None;
+                    this.chart.clear_ruler();
                     this.chart.symbol_index = idx;
                     this.chart.clear_drill_context();
                     this.chart.clear_raw_m5();
@@ -6963,6 +6964,26 @@ impl BajangApp {
                 let px_x = f32::from(pos.x);
                 let px_y = f32::from(pos.y);
 
+                if this.chart.ruler.is_some_and(|r| r.dragging) {
+                    if let Some(scale) = this.chart.drawing_scale.get() {
+                        let range = this.chart.viewport.visible_range(this.chart.bars.len());
+                        if let Some(vi) = index_from_x(px_x, geo.origin_x, geo.width, range.len()) {
+                            if let Some(bar) = this.chart.bars.get(range.start + vi) {
+                                let clamped_y = px_y.clamp(scale.top, scale.top + scale.height);
+                                let pt = drawings::DrawingPoint {
+                                    timestamp: bar.timestamp,
+                                    price: scale.y_to_price(clamped_y),
+                                };
+                                this.chart.update_ruler(pt);
+                                this.chart.hovered_bar_idx = Some(range.start + vi);
+                                this.chart.hover_y = Some(clamped_y);
+                                cx.notify();
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 if let Some((idx, handle, from)) = this.drawing_drag {
                     let Some(scale) = this.chart.drawing_scale.get() else {
                         return;
@@ -7029,7 +7050,7 @@ impl BajangApp {
                     cx.notify();
                 }
             },
-            |this, pos, shift, cx| {
+            |this, pos, shift, alt, cx| {
                 this.chart.demarkers_open = false;
                 this.chart.indicators_open = false;
                 this.session_pair_open = false;
@@ -7046,6 +7067,30 @@ impl BajangApp {
                     .get(&key)
                     .map(|d| d.tool)
                     .unwrap_or(DrawingTool::None);
+                // Alt+Drag or active Ruler tool starts the Crosshair Ruler (works even in Clean mode).
+                if alt || tool == DrawingTool::Measure {
+                    if let (Some(geo), Some(scale)) =
+                        (this.chart.plot_geo.get(), this.chart.drawing_scale.get())
+                    {
+                        let x = f32::from(pos.x);
+                        let y = f32::from(pos.y);
+                        if y >= scale.top && y <= scale.top + scale.height {
+                            let range = this.chart.viewport.visible_range(this.chart.bars.len());
+                            if let Some(vi) = index_from_x(x, geo.origin_x, geo.width, range.len())
+                            {
+                                let pt = drawings::DrawingPoint {
+                                    timestamp: this.chart.bars[range.start + vi].timestamp,
+                                    price: scale.y_to_price(y),
+                                };
+                                this.drawing_drag = None;
+                                this.chart.drag_anchor_x = None;
+                                this.chart.start_ruler(pt, alt);
+                                cx.notify();
+                            }
+                        }
+                    }
+                    return;
+                }
                 // Drill mode click or Shift+Click in pointer mode triggers HTF candle drill-down.
                 if tool == DrawingTool::Drill || (tool == DrawingTool::None && shift) {
                     if drill::can_drill_from(this.chart.timeframe) {
@@ -7172,6 +7217,10 @@ impl BajangApp {
                 cx.notify();
             },
             |this, cx| {
+                if this.chart.finish_ruler_drag() {
+                    cx.notify();
+                    return;
+                }
                 if this.drawing_drag.take().is_some() {
                     if let Some((sym, before)) = this.drawing_drag_snapshot.take() {
                         if this.chart.drawings.active(&sym).items != before {
@@ -7184,6 +7233,34 @@ impl BajangApp {
                     this.drawing_drag_snapshot = None;
                 }
                 if this.chart.drag_anchor_x.take().is_some() {
+                    cx.notify();
+                }
+            },
+            |this, pos, cx| {
+                // Middle-mouse hold + drag activates the ephemeral Crosshair Ruler without panning.
+                if let (Some(geo), Some(scale)) =
+                    (this.chart.plot_geo.get(), this.chart.drawing_scale.get())
+                {
+                    let x = f32::from(pos.x);
+                    let y = f32::from(pos.y);
+                    if y >= scale.top && y <= scale.top + scale.height {
+                        let range = this.chart.viewport.visible_range(this.chart.bars.len());
+                        if let Some(vi) = index_from_x(x, geo.origin_x, geo.width, range.len()) {
+                            let pt = drawings::DrawingPoint {
+                                timestamp: this.chart.bars[range.start + vi].timestamp,
+                                price: scale.y_to_price(y),
+                            };
+                            this.drawing_drag = None;
+                            this.chart.drag_anchor_x = None;
+                            this.chart.start_ruler(pt, true);
+                            cx.notify();
+                        }
+                    }
+                }
+            },
+            |this, cx| {
+                if this.chart.ruler.is_some() {
+                    this.chart.clear_ruler();
                     cx.notify();
                 }
             },
@@ -7740,6 +7817,10 @@ impl Render for BajangApp {
                         this.drawing_drag = None;
                         this.drawing_drag_snapshot = None;
                         this.save_chart_state();
+                        cx.notify();
+                    }
+                } else if key == "escape" {
+                    if this.chart.cancel_ruler() {
                         cx.notify();
                     }
                 } else if key == "delete" || key == "backspace" {

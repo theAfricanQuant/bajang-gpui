@@ -250,6 +250,7 @@ impl DrawingState {
     }
 }
 
+#[cfg(test)]
 pub fn tick_size_and_unit(symbol: &str) -> (f64, &'static str) {
     let s = symbol.to_ascii_uppercase();
     if s.starts_with("GC=") {
@@ -263,6 +264,7 @@ pub fn tick_size_and_unit(symbol: &str) -> (f64, &'static str) {
     }
 }
 
+#[cfg(test)]
 pub fn measure_summary(
     symbol: &str,
     p1: DrawingPoint,
@@ -291,6 +293,120 @@ pub fn measure_summary(
         "{delta:+.4} · {count:+.1} {unit} · {pct:+.2}% · {} bars · {duration}",
         bar_delta.unsigned_abs()
     )
+}
+
+/// Format an elapsed duration in seconds cleanly across minutes, hours, and days.
+pub fn format_duration(seconds: u64) -> String {
+    if seconds >= 86_400 {
+        let days = seconds / 86_400;
+        let hours = (seconds % 86_400) / 3_600;
+        if hours == 0 {
+            format!("{days}d")
+        } else {
+            format!("{days}d {hours}h")
+        }
+    } else if seconds >= 3_600 {
+        let hours = seconds / 3_600;
+        let mins = (seconds % 3_600) / 60;
+        if mins == 0 {
+            format!("{hours}h")
+        } else {
+            format!("{hours}h {mins}m")
+        }
+    } else {
+        format!("{}m", seconds / 60)
+    }
+}
+
+/// Returns `(step_size, unit_label, price_decimals)` for the Crosshair Ruler readout.
+///
+/// - JPY FX pairs (e.g. `USDJPY`, `EURJPY`, `GBPJPY`, `USDJPY=X`): `(0.01, "pips", 3)`
+/// - Non-JPY 6-letter FX pairs (e.g. `EURUSD`, `GBPUSD`, `AUDUSD`, `EURUSD=X`): `(0.0001, "pips", 5)`
+/// - Metals, indices, crypto, commodities, and unknown symbols: `(1.0, "pts", 2)`
+pub fn ruler_unit_for_symbol(symbol: &str) -> (f64, &'static str, usize) {
+    const FX_CODES: [&str; 21] = [
+        "EUR", "USD", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF", "SEK", "NOK", "DKK", "SGD", "HKD",
+        "MXN", "ZAR", "TRY", "PLN", "HUF", "CZK", "CNH", "CNY",
+    ];
+    let upper = symbol.trim().to_ascii_uppercase();
+    let is_yahoo_fx = upper.ends_with("=X");
+    let base = upper.strip_suffix("=X").unwrap_or(&upper);
+    let is_fx_pair = is_yahoo_fx
+        || (base.len() == 6
+            && base.is_ascii()
+            && FX_CODES.contains(&&base[0..3])
+            && FX_CODES.contains(&&base[3..6]));
+    if is_fx_pair {
+        if base.contains("JPY") {
+            (0.01, "pips", 3)
+        } else {
+            (0.0001, "pips", 5)
+        }
+    } else {
+        (1.0, "pts", 2)
+    }
+}
+
+/// Format the two-line readout displayed in the floating ruler badge pill.
+pub fn format_ruler_lines(
+    symbol: &str,
+    p1: DrawingPoint,
+    p2: DrawingPoint,
+    bar_delta: isize,
+) -> [String; 2] {
+    let (step, unit, decimals) = ruler_unit_for_symbol(symbol);
+    let (delta, pct, units) = if p1.price.is_finite() && p2.price.is_finite() {
+        let d = p2.price - p1.price;
+        let p = if p1.price == 0.0 {
+            0.0
+        } else {
+            d / p1.price * 100.0
+        };
+        let u = if step > 0.0 { d / step } else { 0.0 };
+        (d, p, u)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let bars = bar_delta.unsigned_abs();
+    let bar_word = if bars == 1 { "bar" } else { "bars" };
+    let duration = format_duration(p1.timestamp.abs_diff(p2.timestamp));
+    [
+        format!("{delta:+.decimals$}  ({pct:+.2}%)"),
+        format!("{units:+.1} {unit} · {bars} {bar_word} · {duration}"),
+    ]
+}
+
+/// Position a floating ruler badge near the cursor, flipping and clamping so it
+/// never clips outside the plot area bounds (including tiny plots).
+#[allow(clippy::too_many_arguments)]
+pub fn clamp_ruler_badge(
+    cursor_x: f32,
+    cursor_y: f32,
+    badge_w: f32,
+    badge_h: f32,
+    plot_left: f32,
+    plot_top: f32,
+    plot_width: f32,
+    plot_height: f32,
+) -> (f32, f32) {
+    const PAD: f32 = 4.0;
+    const OFFSET_X: f32 = 12.0;
+    const OFFSET_Y: f32 = 10.0;
+    let right = plot_left + plot_width - PAD;
+    let top = plot_top + PAD;
+    let mut x = cursor_x + OFFSET_X;
+    if x + badge_w > right {
+        x = cursor_x - badge_w - OFFSET_X;
+    }
+    let mut y = cursor_y - badge_h - OFFSET_Y;
+    if y < top {
+        y = cursor_y + OFFSET_Y;
+    }
+    let min_x = plot_left + PAD;
+    let max_x = (plot_left + plot_width - badge_w - PAD).max(min_x);
+    let min_y = plot_top + PAD;
+    let max_y = (plot_top + plot_height - badge_h - PAD).max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawingAction {
@@ -850,6 +966,83 @@ mod tests {
         assert!(measure_summary("SPY", p(f64::NAN), p(1.), 3).contains("+0.00%"));
         assert_eq!(tick_size_and_unit("GCO"), (0.01, "ticks"));
     }
+    #[test]
+    fn ruler_unit_for_symbol_handles_fx_metals_and_indices() {
+        assert_eq!(ruler_unit_for_symbol("USDJPY"), (0.01, "pips", 3));
+        assert_eq!(ruler_unit_for_symbol("EURJPY"), (0.01, "pips", 3));
+        assert_eq!(ruler_unit_for_symbol("GBPJPY"), (0.01, "pips", 3));
+        assert_eq!(ruler_unit_for_symbol("USDJPY=X"), (0.01, "pips", 3));
+
+        assert_eq!(ruler_unit_for_symbol("EURUSD"), (0.0001, "pips", 5));
+        assert_eq!(ruler_unit_for_symbol("GBPUSD"), (0.0001, "pips", 5));
+        assert_eq!(ruler_unit_for_symbol("AUDUSD"), (0.0001, "pips", 5));
+        assert_eq!(ruler_unit_for_symbol("USDCAD"), (0.0001, "pips", 5));
+        assert_eq!(ruler_unit_for_symbol("EURUSD=X"), (0.0001, "pips", 5));
+
+        assert_eq!(ruler_unit_for_symbol("XAUUSD"), (1.0, "pts", 2));
+        assert_eq!(ruler_unit_for_symbol("XAGUSD"), (1.0, "pts", 2));
+        assert_eq!(ruler_unit_for_symbol("US500"), (1.0, "pts", 2));
+        assert_eq!(ruler_unit_for_symbol("JP225"), (1.0, "pts", 2));
+        assert_eq!(ruler_unit_for_symbol("BTCUSD"), (1.0, "pts", 2));
+        assert_eq!(ruler_unit_for_symbol("UNKNOWN"), (1.0, "pts", 2));
+    }
+
+    #[test]
+    fn format_duration_formats_m_h_d() {
+        assert_eq!(format_duration(0), "0m");
+        assert_eq!(format_duration(45), "0m");
+        assert_eq!(format_duration(45 * 60), "45m");
+        assert_eq!(format_duration(3_600), "1h");
+        assert_eq!(format_duration(3_600 + 30 * 60), "1h 30m");
+        assert_eq!(format_duration(86_400), "1d");
+        assert_eq!(format_duration(2 * 86_400 + 4 * 3_600), "2d 4h");
+    }
+
+    #[test]
+    fn format_ruler_lines_is_ticker_aware_and_nan_safe() {
+        let p = |ts, price| DrawingPoint {
+            timestamp: ts,
+            price,
+        };
+        let jpy = format_ruler_lines("USDJPY", p(0, 150.000), p(5_400, 150.443), 18);
+        assert_eq!(jpy[0], "+0.443  (+0.30%)");
+        assert_eq!(jpy[1], "+44.3 pips · 18 bars · 1h 30m");
+
+        let eur = format_ruler_lines("EURUSD", p(0, 1.10000), p(300, 1.09675), -1);
+        assert_eq!(eur[0], "-0.00325  (-0.30%)");
+        assert_eq!(eur[1], "-32.5 pips · 1 bar · 5m");
+
+        let gold = format_ruler_lines("XAUUSD", p(0, 2000.00), p(0, 2044.30), 0);
+        assert_eq!(gold[0], "+44.30  (+2.21%)");
+        assert_eq!(gold[1], "+44.3 pts · 0 bars · 0m");
+
+        let nan = format_ruler_lines("US500", p(0, f64::NAN), p(600, 5000.0), 2);
+        assert_eq!(nan[0], "+0.00  (+0.00%)");
+        assert_eq!(nan[1], "+0.0 pts · 2 bars · 10m");
+    }
+
+    #[test]
+    fn clamp_ruler_badge_stays_inside_plot_bounds() {
+        // Right edge: flips left and stays within plot
+        let (x, y) = clamp_ruler_badge(490.0, 200.0, 160.0, 36.0, 0.0, 0.0, 500.0, 300.0);
+        assert!(x >= 4.0 && x + 160.0 <= 496.0, "x={x}");
+        assert!(y >= 4.0 && y + 36.0 <= 296.0, "y={y}");
+
+        // Top edge: flips below cursor
+        let (x, y) = clamp_ruler_badge(200.0, 10.0, 160.0, 36.0, 0.0, 0.0, 500.0, 300.0);
+        assert!(x >= 4.0 && x + 160.0 <= 496.0, "x={x}");
+        assert!(y >= 4.0 && y + 36.0 <= 296.0, "y={y}");
+
+        // Bottom edge: clamped up inside plot
+        let (x, y) = clamp_ruler_badge(200.0, 295.0, 160.0, 36.0, 0.0, 0.0, 500.0, 300.0);
+        assert!(x >= 4.0 && x + 160.0 <= 496.0, "x={x}");
+        assert!(y >= 4.0 && y + 36.0 <= 296.0, "y={y}");
+
+        // Tiny plot: gracefully pinned to min corner
+        let (x, y) = clamp_ruler_badge(20.0, 20.0, 160.0, 36.0, 10.0, 10.0, 40.0, 20.0);
+        assert_eq!((x, y), (14.0, 14.0));
+    }
+
     #[test]
     fn legacy_hline_without_start_ts_deserializes() {
         let json = r#"{"HLine":{"price":2512.5}}"#;
