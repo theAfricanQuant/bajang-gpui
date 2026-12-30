@@ -145,6 +145,8 @@ pub struct FormationOrderOutcomeStats {
     pub first_date_key: Option<i64>,
     pub last_date_key: Option<i64>,
     pub latest: Option<IbLatestSession>,
+    /// Up to 5 most recent filtered sessions in chronological order (oldest → newest).
+    pub recent_sessions: Vec<IbLatestSession>,
 }
 impl Default for FormationOrderOutcomeStats {
     fn default() -> Self {
@@ -157,6 +159,7 @@ impl Default for FormationOrderOutcomeStats {
             first_date_key: None,
             last_date_key: None,
             latest: None,
+            recent_sessions: Vec::new(),
         }
     }
 }
@@ -192,6 +195,20 @@ pub fn compute_formation_order_stats(
     report: &IbStatsReport,
     break_rule: BreakRule,
 ) -> FormationOrderOutcomeStats {
+    let mut recent_sessions = report
+        .days
+        .iter()
+        .take(5)
+        .map(|d| IbLatestSession {
+            date_key: d.date_key,
+            formation_order: d.formation_order,
+            ib_high: d.ib_high,
+            ib_low: d.ib_low,
+            ib_range: d.ib_range,
+            outcome: d.outcome,
+        })
+        .collect::<Vec<_>>();
+    recent_sessions.reverse();
     let mut out = FormationOrderOutcomeStats {
         break_rule,
         overall_total: report.days.len(),
@@ -205,6 +222,7 @@ pub fn compute_formation_order_stats(
             ib_range: d.ib_range,
             outcome: d.outcome,
         }),
+        recent_sessions,
         ..Default::default()
     };
     for day in &report.days {
@@ -576,6 +594,255 @@ pub fn compute_ib_retest_extension_report_for_weekdays(
     }
     out
 }
+/// Ordered 0.5R cumulative extension levels for the IB Levels histogram.
+/// Indices 0..8 are downside (`-4.0R..-0.5R`); indices 8..16 are upside (`+0.5R..+4.0R`).
+pub const IB_LEVEL_MULTIPLIERS: [f64; 16] = [
+    -4.0, -3.5, -3.0, -2.5, -2.0, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0,
+];
+
+/// Conditional continuation counts for one opening-candle direction bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ContinuationBucket {
+    pub total: usize,
+    pub continued: usize,
+    pub reversed: usize,
+    pub flat: usize,
+}
+
+impl ContinuationBucket {
+    fn pct(count: usize, total: usize) -> f64 {
+        if total == 0 {
+            0.0
+        } else {
+            count as f64 * 100.0 / total as f64
+        }
+    }
+
+    pub fn continued_pct(self) -> f64 {
+        Self::pct(self.continued, self.total)
+    }
+
+    pub fn reversed_pct(self) -> f64 {
+        Self::pct(self.reversed, self.total)
+    }
+
+    pub fn flat_pct(self) -> f64 {
+        Self::pct(self.flat, self.total)
+    }
+}
+
+/// Opening Candle Continuation report keyed by IB candle direction.
+/// For `flat_open` (`ib_close == ib_open`) there is no opening direction to continue
+/// or reverse, so all flat-open sessions are counted under `flat`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IbContinuationReport {
+    pub bullish_open: ContinuationBucket,
+    pub bearish_open: ContinuationBucket,
+    pub flat_open: ContinuationBucket,
+    pub overall_total: usize,
+    pub first_date_key: Option<i64>,
+    pub last_date_key: Option<i64>,
+}
+
+/// Computes Opening Candle Continuation stats using the selected IB window
+/// as the opening candle and respecting the active `[Mon..Fri]` weekday mask.
+pub fn compute_ib_continuation_report_for_weekdays(
+    bars: &[OhlcvBar],
+    session: IbSession,
+    ib_bars: usize,
+    weekdays: &[bool; 5],
+) -> IbContinuationReport {
+    let mut rows = bars
+        .iter()
+        .copied()
+        .filter(|b| {
+            b.open.is_finite() && b.high.is_finite() && b.low.is_finite() && b.close.is_finite()
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|b| b.timestamp);
+    let n = ib_bars.clamp(1, 25);
+    let (start, end) = match session {
+        IbSession::Asian => (0, 9 * 3600),
+        IbSession::London => (8 * 3600, 16 * 3600 + 1800),
+        IbSession::NewYork => (9 * 3600 + 1800, 16 * 3600),
+    };
+    let mut out = IbContinuationReport::default();
+    let mut i = 0;
+    while i < rows.len() {
+        let (d, t, _) = local_day(rows[i].timestamp, session);
+        if t < start || t >= end {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < rows.len() && local_day(rows[j].timestamp, session).0 == d {
+            j += 1;
+        }
+        let session_bars = rows[i..j]
+            .iter()
+            .filter(|b| {
+                let t = local_day(b.timestamp, session).1;
+                t >= start && t < end
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        if session_bars.len() >= n {
+            if let Some(day_weekday) = wd(d) {
+                if weekdays[weekday_index(day_weekday)] {
+                    let ib_open = session_bars[0].open;
+                    let ib_close = session_bars[n - 1].close;
+                    let session_open = session_bars[0].open;
+                    let session_close = session_bars[session_bars.len() - 1].close;
+
+                    let (bucket, dir) = if ib_close > ib_open {
+                        (&mut out.bullish_open, 1i8)
+                    } else if ib_close < ib_open {
+                        (&mut out.bearish_open, -1i8)
+                    } else {
+                        (&mut out.flat_open, 0i8)
+                    };
+                    bucket.total += 1;
+                    if dir == 0 || session_close == session_open {
+                        bucket.flat += 1;
+                    } else if (dir > 0 && session_close > session_open)
+                        || (dir < 0 && session_close < session_open)
+                    {
+                        bucket.continued += 1;
+                    } else {
+                        bucket.reversed += 1;
+                    }
+
+                    out.overall_total += 1;
+                    out.first_date_key = Some(out.first_date_key.map_or(d, |cur| cur.min(d)));
+                    out.last_date_key = Some(out.last_date_key.map_or(d, |cur| cur.max(d)));
+                }
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+/// Cumulative hit count and percentage for one `0.5R` IB extension level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IbLevelHit {
+    pub multiple: f64,
+    pub count: usize,
+    pub pct: f64,
+}
+
+/// Symmetric `-4.0R..+4.0R` post-IB extension histogram report.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IbLevelsReport {
+    pub total_sessions: usize,
+    pub levels: [IbLevelHit; 16],
+    pub first_date_key: Option<i64>,
+    pub last_date_key: Option<i64>,
+}
+
+impl Default for IbLevelsReport {
+    fn default() -> Self {
+        Self {
+            total_sessions: 0,
+            levels: IB_LEVEL_MULTIPLIERS.map(|multiple| IbLevelHit {
+                multiple,
+                count: 0,
+                pct: 0.0,
+            }),
+            first_date_key: None,
+            last_date_key: None,
+        }
+    }
+}
+
+/// Computes cumulative post-IB extension hit rates across `-4.0R..+4.0R` in `0.5R` steps.
+/// Scans strictly bars after the IB closes (`t > ib_end_t && t < end`) — zero look-ahead.
+pub fn compute_ib_levels_report_for_weekdays(
+    bars: &[OhlcvBar],
+    session: IbSession,
+    ib_bars: usize,
+    weekdays: &[bool; 5],
+) -> IbLevelsReport {
+    let mut rows = bars
+        .iter()
+        .copied()
+        .filter(|b| {
+            b.open.is_finite() && b.high.is_finite() && b.low.is_finite() && b.close.is_finite()
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|b| b.timestamp);
+    let n = ib_bars.clamp(1, 25);
+    let (start, end) = match session {
+        IbSession::Asian => (0, 9 * 3600),
+        IbSession::London => (8 * 3600, 16 * 3600 + 1800),
+        IbSession::NewYork => (9 * 3600 + 1800, 16 * 3600),
+    };
+    let mut out = IbLevelsReport::default();
+    let mut i = 0;
+    while i < rows.len() {
+        let (d, t, _) = local_day(rows[i].timestamp, session);
+        if t < start || t >= end {
+            i += 1;
+            continue;
+        }
+        let mut j = i + 1;
+        while j < rows.len() && local_day(rows[j].timestamp, session).0 == d {
+            j += 1;
+        }
+        let selected = &rows[i..j];
+        let ib = selected
+            .iter()
+            .filter(|b| {
+                let t = local_day(b.timestamp, session).1;
+                t >= start && t < end
+            })
+            .take(n)
+            .copied()
+            .collect::<Vec<_>>();
+        if ib.len() == n {
+            if let Some(day_weekday) = wd(d) {
+                if weekdays[weekday_index(day_weekday)] {
+                    let hi = ib.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max);
+                    let lo = ib.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+                    let range = hi - lo;
+                    if range.is_finite() && range > 0.0 {
+                        let ib_end_t = local_day(ib[n - 1].timestamp, session).1;
+                        let post = selected
+                            .iter()
+                            .filter(|b| {
+                                let t = local_day(b.timestamp, session).1;
+                                t > ib_end_t && t < end
+                            })
+                            .collect::<Vec<_>>();
+                        out.total_sessions += 1;
+                        out.first_date_key = Some(out.first_date_key.map_or(d, |cur| cur.min(d)));
+                        out.last_date_key = Some(out.last_date_key.map_or(d, |cur| cur.max(d)));
+                        for hit in &mut out.levels {
+                            let touched = if hit.multiple < 0.0 {
+                                let target = lo + hit.multiple * range;
+                                post.iter().any(|b| b.low <= target)
+                            } else {
+                                let target = hi + hit.multiple * range;
+                                post.iter().any(|b| b.high >= target)
+                            };
+                            if touched {
+                                hit.count += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = j;
+    }
+    if out.total_sessions > 0 {
+        for hit in &mut out.levels {
+            hit.pct = hit.count as f64 * 100.0 / out.total_sessions as f64;
+        }
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IbSizeBucket {
     Small,
@@ -1776,5 +2043,180 @@ mod tests {
                 assert!(!pct.is_nan());
             }
         }
+    }
+
+    fn bo(t: i64, o: f64, h: f64, l: f64, c: f64) -> OhlcvBar {
+        OhlcvBar {
+            timestamp: t,
+            open: o,
+            high: h,
+            low: l,
+            close: c,
+            volume: 0.0,
+        }
+    }
+
+    #[test]
+    fn continuation_buckets_bullish_bearish_flat_and_weekday_filter() {
+        let bars = vec![
+            // Mon 2026-01-05: Bullish IB (10 -> 11), session continues bullish (10 -> 12)
+            bo(ts(2026, 1, 5, 14, 30), 10.0, 11.0, 9.5, 10.5),
+            bo(ts(2026, 1, 5, 14, 35), 10.5, 11.5, 10.0, 11.0),
+            bo(ts(2026, 1, 5, 14, 40), 11.0, 12.5, 10.5, 12.0),
+            // Tue 2026-01-06: Bullish IB (10 -> 11), session reverses bearish (10 -> 9)
+            bo(ts(2026, 1, 6, 14, 30), 10.0, 11.0, 9.5, 10.5),
+            bo(ts(2026, 1, 6, 14, 35), 10.5, 11.5, 10.0, 11.0),
+            bo(ts(2026, 1, 6, 14, 40), 11.0, 11.2, 8.8, 9.0),
+            // Wed 2026-01-07: Bullish IB (10 -> 11), session ends flat (10 -> 10)
+            bo(ts(2026, 1, 7, 14, 30), 10.0, 11.0, 9.5, 10.5),
+            bo(ts(2026, 1, 7, 14, 35), 10.5, 11.5, 10.0, 11.0),
+            bo(ts(2026, 1, 7, 14, 40), 11.0, 11.2, 9.8, 10.0),
+            // Thu 2026-01-08: Bearish IB (10 -> 9), session continues bearish (10 -> 8)
+            bo(ts(2026, 1, 8, 14, 30), 10.0, 10.5, 9.2, 9.5),
+            bo(ts(2026, 1, 8, 14, 35), 9.5, 9.8, 8.8, 9.0),
+            bo(ts(2026, 1, 8, 14, 40), 9.0, 9.2, 7.8, 8.0),
+            // Fri 2026-01-09: Flat IB (10 -> 10), session flat (10 -> 10)
+            bo(ts(2026, 1, 9, 14, 30), 10.0, 10.5, 9.5, 10.2),
+            bo(ts(2026, 1, 9, 14, 35), 10.2, 10.4, 9.6, 10.0),
+            bo(ts(2026, 1, 9, 14, 40), 10.0, 10.3, 9.7, 10.0),
+        ];
+
+        let all =
+            compute_ib_continuation_report_for_weekdays(&bars, IbSession::NewYork, 2, &[true; 5]);
+        assert_eq!(all.overall_total, 5);
+        assert_eq!(all.bullish_open.total, 3);
+        assert_eq!(all.bullish_open.continued, 1);
+        assert_eq!(all.bullish_open.reversed, 1);
+        assert_eq!(all.bullish_open.flat, 1);
+        assert!((all.bullish_open.continued_pct() - 100.0 / 3.0).abs() < 1e-9);
+        assert_eq!(all.bearish_open.total, 1);
+        assert_eq!(all.bearish_open.continued, 1);
+        assert_eq!(all.bearish_open.reversed, 0);
+        assert_eq!(all.bearish_open.flat, 0);
+        assert!((all.bearish_open.continued_pct() - 100.0).abs() < 1e-9);
+        assert_eq!(all.flat_open.total, 1);
+        assert_eq!(all.flat_open.flat, 1);
+
+        // Weekday filter: Monday only -> Bearish & Flat buckets empty -> 0.0% (no NaN)
+        let mon_only = compute_ib_continuation_report_for_weekdays(
+            &bars,
+            IbSession::NewYork,
+            2,
+            &[true, false, false, false, false],
+        );
+        assert_eq!(mon_only.overall_total, 1);
+        assert_eq!(mon_only.bullish_open.continued, 1);
+        assert_eq!(mon_only.bearish_open.total, 0);
+        assert_eq!(mon_only.bearish_open.continued_pct(), 0.0);
+        assert!(!mon_only.bearish_open.continued_pct().is_nan());
+        assert_eq!(mon_only.flat_open.flat_pct(), 0.0);
+        assert!(!mon_only.flat_open.flat_pct().is_nan());
+
+        // Empty input
+        let empty =
+            compute_ib_continuation_report_for_weekdays(&[], IbSession::NewYork, 12, &[true; 5]);
+        assert_eq!(empty.overall_total, 0);
+        assert_eq!(empty.bullish_open.continued_pct(), 0.0);
+        assert!(!empty.bullish_open.continued_pct().is_nan());
+    }
+
+    #[test]
+    fn levels_report_exact_hits_no_lookahead_and_empty_safe() {
+        // IB = [9.0, 11.0], range = 2.0
+        // Downside: -0.5=8.0, -1.0=7.0, ..., -4.0=1.0
+        // Upside:   +0.5=12.0, +1.0=13.0, ..., +4.0=19.0
+        let bars = vec![
+            // Mon: post hits up to +4.0R (19.0) and down to -1.5R (6.0)
+            b(ts(2026, 1, 5, 14, 30), 10.5, 9.0, 10.0),
+            b(ts(2026, 1, 5, 14, 35), 11.0, 9.5, 10.5),
+            b(ts(2026, 1, 5, 14, 40), 19.0, 6.0, 12.0),
+            // Tue: post hits down to -4.0R (1.0) and up to +0.5R (12.0)
+            b(ts(2026, 1, 6, 14, 30), 10.5, 9.0, 10.0),
+            b(ts(2026, 1, 6, 14, 35), 11.0, 9.5, 10.5),
+            b(ts(2026, 1, 6, 14, 40), 12.0, 1.0, 8.0),
+        ];
+
+        let r = compute_ib_levels_report_for_weekdays(&bars, IbSession::NewYork, 2, &[true; 5]);
+        assert_eq!(r.total_sessions, 2);
+        // -4.0R (idx 0): 1/2 = 50%
+        assert_eq!(r.levels[0].multiple, -4.0);
+        assert_eq!(r.levels[0].count, 1);
+        assert!((r.levels[0].pct - 50.0).abs() < 1e-9);
+        // -1.5R (idx 5): 2/2 = 100%
+        assert_eq!(r.levels[5].multiple, -1.5);
+        assert_eq!(r.levels[5].count, 2);
+        assert!((r.levels[5].pct - 100.0).abs() < 1e-9);
+        // -0.5R (idx 7): 2/2 = 100%
+        assert_eq!(r.levels[7].multiple, -0.5);
+        assert_eq!(r.levels[7].count, 2);
+        // +0.5R (idx 8): 2/2 = 100%
+        assert_eq!(r.levels[8].multiple, 0.5);
+        assert_eq!(r.levels[8].count, 2);
+        // +1.0R (idx 9): 1/2 = 50%
+        assert_eq!(r.levels[9].multiple, 1.0);
+        assert_eq!(r.levels[9].count, 1);
+        // +4.0R (idx 15): 1/2 = 50%
+        assert_eq!(r.levels[15].multiple, 4.0);
+        assert_eq!(r.levels[15].count, 1);
+
+        // Strict no-lookahead: if there are no bars after IB closes, every level is 0.
+        let ib_only = vec![
+            b(ts(2026, 1, 5, 14, 30), 100.0, 1.0, 10.0),
+            b(ts(2026, 1, 5, 14, 35), 100.0, 1.0, 10.0),
+        ];
+        let no_post =
+            compute_ib_levels_report_for_weekdays(&ib_only, IbSession::NewYork, 2, &[true; 5]);
+        assert_eq!(no_post.total_sessions, 1);
+        assert!(no_post.levels.iter().all(|h| h.count == 0 && h.pct == 0.0));
+
+        // Empty input: 0.0% without NaN
+        let empty = compute_ib_levels_report_for_weekdays(&[], IbSession::NewYork, 12, &[true; 5]);
+        assert_eq!(empty.total_sessions, 0);
+        assert!(empty
+            .levels
+            .iter()
+            .all(|h| h.count == 0 && h.pct == 0.0 && !h.pct.is_nan()));
+    }
+
+    #[test]
+    fn formation_order_recent_sessions_keeps_at_most_five_chronological() {
+        // 7 sessions across two weeks (Mon..Fri Jan 5..9, Mon..Tue Jan 12..13)
+        let dates = [
+            (2026, 1, 5),
+            (2026, 1, 6),
+            (2026, 1, 7),
+            (2026, 1, 8),
+            (2026, 1, 9),
+            (2026, 1, 12),
+            (2026, 1, 13),
+        ];
+        let mut bars = Vec::new();
+        for (y, m, d) in dates {
+            bars.push(b(ts(y, m, d, 14, 30), 10.5, 9.0, 10.0));
+            bars.push(b(ts(y, m, d, 14, 35), 11.0, 9.5, 10.5));
+            bars.push(b(ts(y, m, d, 14, 40), 12.0, 9.5, 11.5));
+        }
+
+        let stats = compute_ib_formation_report_for_weekdays(
+            &bars,
+            IbSession::NewYork,
+            2,
+            BreakRule::ByClose,
+            &[true; 5],
+        );
+        assert_eq!(stats.overall_total, 7);
+        assert_eq!(stats.recent_sessions.len(), 5);
+        let keys: Vec<i64> = stats.recent_sessions.iter().map(|s| s.date_key).collect();
+        assert_eq!(
+            keys,
+            vec![
+                days_from_civil(2026, 1, 7),
+                days_from_civil(2026, 1, 8),
+                days_from_civil(2026, 1, 9),
+                days_from_civil(2026, 1, 12),
+                days_from_civil(2026, 1, 13),
+            ]
+        );
+        assert_eq!(stats.latest.map(|s| s.date_key), keys.last().copied());
     }
 }

@@ -7,9 +7,11 @@
 use std::sync::Arc;
 
 use bajang_core::ib_stats::{
-    compute_ib_formation_report_for_weekdays, compute_ib_retest_extension_report_for_weekdays,
-    format_date_key, BreakRule, BreakSide, FormationOrderBucket, FormationOrderOutcomeStats,
-    IbFormationOrder, IbOutcome, IbRetestExtensionReport, IbSession, RetestExtensionBucket,
+    compute_ib_continuation_report_for_weekdays, compute_ib_formation_report_for_weekdays,
+    compute_ib_levels_report_for_weekdays, compute_ib_retest_extension_report_for_weekdays,
+    format_date_key, BreakRule, BreakSide, ContinuationBucket, FormationOrderBucket,
+    FormationOrderOutcomeStats, IbContinuationReport, IbFormationOrder, IbLatestSession,
+    IbLevelsReport, IbOutcome, IbRetestExtensionReport, IbSession, RetestExtensionBucket,
 };
 use bajang_core::indicators::OhlcvBar;
 use bajang_data::fortress::{StatsWindow, FORTRESS_ASSETS};
@@ -26,15 +28,24 @@ pub enum IbReportTab {
     #[default]
     FormationOrder,
     RetestAndExtensions,
+    Continuation,
+    Levels,
 }
 
 impl IbReportTab {
-    pub const ALL: &'static [Self] = &[Self::FormationOrder, Self::RetestAndExtensions];
+    pub const ALL: &'static [Self] = &[
+        Self::FormationOrder,
+        Self::RetestAndExtensions,
+        Self::Continuation,
+        Self::Levels,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::FormationOrder => "Formation Order",
             Self::RetestAndExtensions => "Retest & Extensions",
+            Self::Continuation => "Continuation",
+            Self::Levels => "Levels",
         }
     }
 }
@@ -209,8 +220,99 @@ pub fn format_bar_value(pct: f64, count: usize) -> String {
 /// Minimum segment height percentage required to display an inline `%` label.
 pub const INLINE_PCT_THRESHOLD: f64 = 10.0;
 
+/// Builds the 4 ordered segments for a Continuation stacked bar:
+/// `Continued` → `Reversed` → `Flat` (+ unused 4th slot so it reuses `compute_segment_heights`).
+pub fn build_continuation_segments(
+    bucket: ContinuationBucket,
+    is_bullish: bool,
+) -> [SegmentSpec; 4] {
+    let continued_color = if is_bullish { UP_FG } else { DOWN_FG };
+    [
+        SegmentSpec {
+            label: "Continued",
+            count: bucket.continued,
+            pct: bucket.continued_pct(),
+            color: continued_color,
+        },
+        SegmentSpec {
+            label: "Reversed",
+            count: bucket.reversed,
+            pct: bucket.reversed_pct(),
+            color: MUTED,
+        },
+        SegmentSpec {
+            label: "Flat",
+            count: bucket.flat,
+            pct: bucket.flat_pct(),
+            color: NEUTRAL_FG,
+        },
+        SegmentSpec {
+            label: "",
+            count: 0,
+            pct: 0.0,
+            color: NEUTRAL_FG,
+        },
+    ]
+}
+
+/// Formats an IB extension multiple label (e.g. `-4.0` → `"-4.0"`, `0.5` → `"+0.5"`).
+pub fn format_level_label(multiple: f64) -> String {
+    if multiple >= 0.0 {
+        format!("+{multiple:.1}")
+    } else {
+        format!("{multiple:.1}")
+    }
+}
+
+/// Formats a civil day key compactly as `MM-DD` for the `Last 5 Sessions` pill strip.
+pub fn format_short_date(date_key: i64) -> String {
+    let full = format_date_key(date_key);
+    if full.len() >= 10 {
+        full[5..10].to_string()
+    } else {
+        full
+    }
+}
+
+/// Formats the `Settings` footer for the `Continuation` tab.
+pub fn format_continuation_settings_footer(
+    ib_bars: usize,
+    session: IbSession,
+    weekdays: &[bool; 5],
+    report: &IbContinuationReport,
+) -> String {
+    let range = format_date_range(report.first_date_key, report.last_date_key);
+    let days = format_active_days(weekdays);
+    format!(
+        "{} · {} · Days: {days} · {range} · {} sessions",
+        format_ib_duration(ib_bars),
+        session.label(),
+        report.overall_total
+    )
+}
+
+/// Formats the `Settings` footer for the `Levels` (`-4.0R..+4.0R`) tab.
+pub fn format_levels_settings_footer(
+    ib_bars: usize,
+    session: IbSession,
+    weekdays: &[bool; 5],
+    report: &IbLevelsReport,
+) -> String {
+    let range = format_date_range(report.first_date_key, report.last_date_key);
+    let days = format_active_days(weekdays);
+    format!(
+        "{} · {} · Days: {days} · {range} · {} sessions · Cumulative hit rate after IB close",
+        format_ib_duration(ib_bars),
+        session.label(),
+        report.total_sessions
+    )
+}
+
 /// Fixed vertical bar height in pixels for the 100%-stacked formation-order chart.
 const BAR_HEIGHT_PX: f32 = 240.0;
+
+/// Maximum bar height in pixels for the symmetric `-4.0R..+4.0R` histogram.
+const HISTOGRAM_HEIGHT_PX: f32 = 200.0;
 
 /// Fixed window options shown in the compact report control row.
 pub const REPORT_WINDOWS: &[StatsWindow] = &[
@@ -413,6 +515,10 @@ pub struct IbReportState {
     pub report: Option<FormationOrderOutcomeStats>,
     /// Cached Report #2 matching `(loaded_key, session, ib_bars, break_rule, weekdays)`.
     pub retest_report: Option<IbRetestExtensionReport>,
+    /// Cached `Continuation` report matching `(loaded_key, session, ib_bars, weekdays)`.
+    pub continuation_report: Option<IbContinuationReport>,
+    /// Cached `Levels` report matching `(loaded_key, session, ib_bars, weekdays)`.
+    pub levels_report: Option<IbLevelsReport>,
     pub report_key: Option<(usize, StatsWindow, IbSession, usize, BreakRule, [bool; 5])>,
     pub fetch_gen: u64,
 }
@@ -436,6 +542,8 @@ impl Default for IbReportState {
             bars: None,
             report: None,
             retest_report: None,
+            continuation_report: None,
+            levels_report: None,
             report_key: None,
             fetch_gen: 0,
         }
@@ -481,6 +589,8 @@ impl IbReportState {
         if self.report_key == Some(target_key)
             && self.report.is_some()
             && self.retest_report.is_some()
+            && self.continuation_report.is_some()
+            && self.levels_report.is_some()
         {
             return;
         }
@@ -499,11 +609,23 @@ impl IbReportState {
                 self.break_rule,
                 &self.weekdays,
             ));
+            self.continuation_report = Some(compute_ib_continuation_report_for_weekdays(
+                bars,
+                self.session,
+                clamped_bars,
+                &self.weekdays,
+            ));
+            self.levels_report = Some(compute_ib_levels_report_for_weekdays(
+                bars,
+                self.session,
+                clamped_bars,
+                &self.weekdays,
+            ));
             self.report_key = Some(target_key);
         }
     }
 
-    /// Stores newly fetched bars and immediately computes both reports.
+    /// Stores newly fetched bars and immediately computes all reports.
     pub fn apply_loaded_bars(
         &mut self,
         asset_idx: usize,
@@ -525,6 +647,8 @@ impl IbReportState {
                 self.loaded_key = None;
                 self.report = None;
                 self.retest_report = None;
+                self.continuation_report = None;
+                self.levels_report = None;
                 self.report_key = None;
             }
         }
@@ -564,6 +688,14 @@ pub fn render_ib_report_panel(
         IbReportTab::RetestAndExtensions => (
             "Initial Balance Report #2 · Post-Break Retest & Extensions",
             "Strictly after the first break bar, how often does price pull back to IB quadrants (100% / 75% / 50% / 25%) or reach extensions (+0.5R to +2.0R)?",
+        ),
+        IbReportTab::Continuation => (
+            "Initial Balance · Opening Candle Continuation",
+            "When the IB opening candle closes bullish vs bearish, how often does the session close in the same direction (Continued) or reverse?",
+        ),
+        IbReportTab::Levels => (
+            "Initial Balance · Levels (-4.0R to +4.0R)",
+            "Cumulative hit rate across 16 symmetric 0.5R extension levels scanned strictly after the IB closes.",
         ),
     };
 
@@ -789,6 +921,94 @@ pub fn render_ib_report_panel(
                 &state.weekdays,
                 report,
                 on_pick_scenario,
+            ))
+        }
+        IbReportTab::Continuation => {
+            let Some(report) = &state.continuation_report else {
+                return root.child(
+                    div()
+                        .px_3()
+                        .py_6()
+                        .rounded_md()
+                        .bg(BG)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_sm()
+                        .text_color(MUTED)
+                        .child("Click Run Report to compute Opening Candle Continuation stats from local Fortress data."),
+                );
+            };
+
+            if report.overall_total == 0 {
+                return root.child(
+                    div()
+                        .px_3()
+                        .py_6()
+                        .rounded_md()
+                        .bg(BG)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_sm()
+                        .text_color(MUTED)
+                        .child("No completed sessions matched this window and session filter."),
+                );
+            }
+
+            let charts_panel = render_continuation_charts_panel(
+                clamped_bars,
+                state.session,
+                &state.weekdays,
+                report,
+            );
+            let insights_panel = render_continuation_insights_panel(report);
+
+            root.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_start()
+                    .gap_3()
+                    .child(charts_panel)
+                    .child(insights_panel),
+            )
+        }
+        IbReportTab::Levels => {
+            let Some(report) = &state.levels_report else {
+                return root.child(
+                    div()
+                        .px_3()
+                        .py_6()
+                        .rounded_md()
+                        .bg(BG)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_sm()
+                        .text_color(MUTED)
+                        .child("Click Run Report to compute -4.0R to +4.0R extension hit rates from local Fortress data."),
+                );
+            };
+
+            if report.total_sessions == 0 {
+                return root.child(
+                    div()
+                        .px_3()
+                        .py_6()
+                        .rounded_md()
+                        .bg(BG)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_sm()
+                        .text_color(MUTED)
+                        .child("No completed Initial Balance sessions matched this window and session filter."),
+                );
+            }
+
+            root.child(render_levels_histogram_panel(
+                clamped_bars,
+                state.session,
+                &state.weekdays,
+                report,
             ))
         }
     }
@@ -1295,6 +1515,10 @@ fn render_charts_panel(
         );
     }
 
+    if !stats.recent_sessions.is_empty() {
+        panel = panel.child(render_last_5_sessions_strip(&stats.recent_sessions));
+    }
+
     panel.child(
         div()
             .id("ib-report-settings-footer")
@@ -1311,6 +1535,58 @@ fn render_charts_panel(
                 stats,
             )),
     )
+}
+
+fn render_last_5_sessions_strip(sessions: &[IbLatestSession]) -> gpui::Stateful<Div> {
+    let pills = sessions.iter().copied().fold(
+        div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap_2(),
+        |row, s| {
+            let (bg, fg) = match s.outcome {
+                IbOutcome::SingleUp => (UP_BG, UP_FG),
+                IbOutcome::SingleDown => (DOWN_BG, DOWN_FG),
+                IbOutcome::DoubleBreak => (WARN_BG, WARN_FG),
+                IbOutcome::NoBreak => (NEUTRAL_BG, NEUTRAL_FG),
+            };
+            row.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(MUTED)
+                            .child(format_short_date(s.date_key)),
+                    )
+                    .child(pill_badge(s.outcome.label().to_string(), bg, fg)),
+            )
+        },
+    );
+
+    div()
+        .id("ib-report-last-5-sessions")
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .pt_2()
+        .border_t_1()
+        .border_color(BORDER)
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(MUTED)
+                .text_center()
+                .child("Last 5 Sessions"),
+        )
+        .child(pills)
 }
 
 fn render_stacked_bar_column(
@@ -1798,6 +2074,471 @@ fn render_horizontal_bar_panel(
     panel
 }
 
+fn render_continuation_charts_panel(
+    ib_bars: usize,
+    session: IbSession,
+    weekdays: &[bool; 5],
+    report: &IbContinuationReport,
+) -> gpui::Stateful<Div> {
+    let bullish_col = render_continuation_bar_column(
+        "Bullish Open",
+        "IB Close > IB Open",
+        report.bullish_open,
+        true,
+    );
+    let bearish_col = render_continuation_bar_column(
+        "Bearish Open",
+        "IB Close < IB Open",
+        report.bearish_open,
+        false,
+    );
+
+    let legend = div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .justify_center()
+        .gap_4()
+        .pt_2()
+        .child(legend_item("Continued (Bull)", UP_FG))
+        .child(legend_item("Continued (Bear)", DOWN_FG))
+        .child(legend_item("Reversed", MUTED))
+        .child(legend_item("Flat", NEUTRAL_FG));
+
+    let mut panel = div()
+        .id("ib-continuation-charts-panel")
+        .flex_1()
+        .min_w(px(320.0))
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_3()
+        .rounded_md()
+        .bg(BG)
+        .border_1()
+        .border_color(BORDER)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child("Charts"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(MUTED)
+                        .child("100% stacked continuation distribution"),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_end()
+                .justify_center()
+                .gap_8()
+                .py_2()
+                .child(bullish_col)
+                .child(bearish_col),
+        )
+        .child(legend);
+
+    if report.flat_open.total > 0 {
+        panel = panel.child(
+            div()
+                .text_xs()
+                .text_color(MUTED)
+                .text_center()
+                .child(format!("Flat opens: {}", report.flat_open.total)),
+        );
+    }
+
+    panel.child(
+        div()
+            .id("ib-continuation-settings-footer")
+            .pt_2()
+            .border_t_1()
+            .border_color(BORDER)
+            .text_xs()
+            .text_color(MUTED)
+            .child(format_continuation_settings_footer(
+                ib_bars, session, weekdays, report,
+            )),
+    )
+}
+
+fn render_continuation_bar_column(
+    title: &str,
+    subtitle: &str,
+    bucket: ContinuationBucket,
+    is_bullish: bool,
+) -> Div {
+    let mut bar = div()
+        .w(px(118.0))
+        .h(px(BAR_HEIGHT_PX))
+        .rounded_md()
+        .overflow_hidden()
+        .border_1()
+        .border_color(BORDER)
+        .bg(ROW_ALT)
+        .flex()
+        .flex_col();
+
+    if bucket.total == 0 {
+        bar = bar.items_center().justify_center().child(
+            div()
+                .text_xs()
+                .text_color(MUTED)
+                .child("No sessions"),
+        );
+    } else {
+        let segments = build_continuation_segments(bucket, is_bullish);
+        let heights = compute_segment_heights(&segments, BAR_HEIGHT_PX);
+        for (seg, h) in segments.into_iter().zip(heights) {
+            if seg.count == 0 || h <= 0.0 {
+                continue;
+            }
+            let mut seg_div = div()
+                .w_full()
+                .h(px(h))
+                .bg(seg.color)
+                .flex()
+                .items_center()
+                .justify_center();
+            if should_show_inline_pct(seg.pct) {
+                seg_div = seg_div.child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(ACCENT_DARK)
+                        .child(format_pct(seg.pct)),
+                );
+            }
+            bar = bar.child(seg_div);
+        }
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .child(bar)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(MUTED)
+                        .child(format!("{subtitle} · n={}", bucket.total)),
+                ),
+        )
+}
+
+fn render_continuation_insights_panel(report: &IbContinuationReport) -> gpui::Stateful<Div> {
+    let mut table = div()
+        .id("ib-continuation-insights-panel")
+        .flex_1()
+        .min_w(px(320.0))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .p_3()
+        .rounded_md()
+        .bg(BG)
+        .border_1()
+        .border_color(BORDER)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child("Insights"),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(MUTED)
+                        .child("Conditional session close frequency"),
+                ),
+        )
+        .child(insights_header_row())
+        .child(render_continuation_insights_group(
+            "Bullish Open (IB Close > IB Open)",
+            report.bullish_open,
+            true,
+            UP_FG,
+        ))
+        .child(render_continuation_insights_group(
+            "Bearish Open (IB Close < IB Open)",
+            report.bearish_open,
+            false,
+            DOWN_FG,
+        ));
+
+    if report.flat_open.total > 0 {
+        table = table.child(render_continuation_insights_group(
+            "Flat Open (IB Close == IB Open)",
+            report.flat_open,
+            true,
+            NEUTRAL_FG,
+        ));
+    }
+
+    table
+}
+
+fn render_continuation_insights_group(
+    title: &str,
+    bucket: ContinuationBucket,
+    is_bullish: bool,
+    title_fg: Rgba,
+) -> Div {
+    let mut group = div()
+        .flex()
+        .flex_col()
+        .rounded_md()
+        .border_1()
+        .border_color(BORDER)
+        .overflow_hidden()
+        .child(
+            div()
+                .px_2()
+                .py_1p5()
+                .bg(ROW_ALT)
+                .border_b_1()
+                .border_color(BORDER)
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(title_fg)
+                .child(title.to_string()),
+        );
+
+    let segments = build_continuation_segments(bucket, is_bullish);
+    for (idx, seg) in segments.into_iter().take(3).enumerate() {
+        let row_bg = if idx % 2 == 1 { ROW_ALT } else { CARD };
+        group = group.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .px_2()
+                .py_1p5()
+                .bg(row_bg)
+                .border_b_1()
+                .border_color(BORDER)
+                .text_xs()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .text_color(TEXT)
+                        .child(div().w(px(8.0)).h(px(8.0)).rounded_sm().bg(seg.color))
+                        .child(seg.label),
+                )
+                .child(
+                    div()
+                        .w(px(80.0))
+                        .text_right()
+                        .text_color(TEXT)
+                        .child(seg.count.to_string()),
+                )
+                .child(
+                    div()
+                        .w(px(84.0))
+                        .text_right()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(seg.color)
+                        .child(format_pct(seg.pct)),
+                ),
+        );
+    }
+
+    group.child(
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .px_2()
+            .py_1p5()
+            .bg(ROW_ALT)
+            .text_xs()
+            .font_weight(FontWeight::BOLD)
+            .child(div().flex_1().text_color(TEXT).child("Total"))
+            .child(
+                div()
+                    .w(px(80.0))
+                    .text_right()
+                    .text_color(TEXT)
+                    .child(bucket.total.to_string()),
+            )
+            .child(
+                div()
+                    .w(px(84.0))
+                    .text_right()
+                    .text_color(MUTED)
+                    .child(if bucket.total > 0 { "100.0%" } else { "0.0%" }),
+            ),
+    )
+}
+
+fn render_levels_histogram_panel(
+    ib_bars: usize,
+    session: IbSession,
+    weekdays: &[bool; 5],
+    report: &IbLevelsReport,
+) -> gpui::Stateful<Div> {
+    let mut bars_row = div()
+        .flex()
+        .flex_row()
+        .items_end()
+        .justify_between()
+        .gap_1p5()
+        .w_full()
+        .pt_4()
+        .pb_2();
+
+    for (idx, hit) in report.levels.iter().enumerate() {
+        if idx == 8 {
+            bars_row = bars_row.child(
+                div()
+                    .w(px(1.0))
+                    .h(px(HISTOGRAM_HEIGHT_PX + 28.0))
+                    .mx_1()
+                    .bg(BORDER),
+            );
+        }
+        let color = if hit.multiple < 0.0 { DOWN_FG } else { UP_FG };
+        let pct_clamped = if hit.pct.is_finite() {
+            hit.pct.clamp(0.0, 100.0) as f32
+        } else {
+            0.0
+        };
+        let bar_h = if hit.count > 0 {
+            (HISTOGRAM_HEIGHT_PX * (pct_clamped / 100.0)).max(2.0)
+        } else {
+            0.0
+        };
+
+        bars_row = bars_row.child(
+            div()
+                .flex_1()
+                .min_w(px(30.0))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_end()
+                .gap_1()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(if hit.count > 0 { color } else { MUTED })
+                        .whitespace_nowrap()
+                        .child(format_pct(hit.pct)),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(HISTOGRAM_HEIGHT_PX))
+                        .rounded_sm()
+                        .bg(ROW_ALT)
+                        .border_1()
+                        .border_color(BORDER)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .justify_end()
+                        .child(div().w_full().h(px(bar_h)).bg(color)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(MUTED)
+                        .whitespace_nowrap()
+                        .child(format_level_label(hit.multiple)),
+                ),
+        );
+    }
+
+    div()
+        .id("ib-levels-histogram-panel")
+        .flex()
+        .flex_col()
+        .gap_3()
+        .p_3()
+        .rounded_md()
+        .bg(BG)
+        .border_1()
+        .border_color(BORDER)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .child("Extension Hit Rate Histogram (-4.0R to +4.0R)"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_4()
+                        .child(legend_item("Downside (-4.0R..-0.5R)", DOWN_FG))
+                        .child(legend_item("Upside (+0.5R..+4.0R)", UP_FG)),
+                ),
+        )
+        .child(bars_row)
+        .child(
+            div()
+                .id("ib-levels-settings-footer")
+                .pt_2()
+                .border_t_1()
+                .border_color(BORDER)
+                .text_xs()
+                .text_color(MUTED)
+                .child(format_levels_settings_footer(
+                    ib_bars, session, weekdays, report,
+                )),
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2063,5 +2804,76 @@ mod tests {
         assert!(heights[2] >= MIN_SEG_HEIGHT_PX);
         assert!(heights[3] >= MIN_SEG_HEIGHT_PX);
         assert_eq!(heights[0], BAR_HEIGHT_PX - (heights[1] + heights[2] + heights[3]));
+    }
+
+    #[test]
+    fn new_tabs_level_labels_continuation_segments_and_short_dates() {
+        assert_eq!(
+            IbReportTab::ALL,
+            &[
+                IbReportTab::FormationOrder,
+                IbReportTab::RetestAndExtensions,
+                IbReportTab::Continuation,
+                IbReportTab::Levels,
+            ]
+        );
+        assert_eq!(IbReportTab::Continuation.label(), "Continuation");
+        assert_eq!(IbReportTab::Levels.label(), "Levels");
+
+        assert_eq!(format_level_label(-4.0), "-4.0");
+        assert_eq!(format_level_label(-0.5), "-0.5");
+        assert_eq!(format_level_label(0.5), "+0.5");
+        assert_eq!(format_level_label(4.0), "+4.0");
+
+        // 2026-01-05 -> 01-05
+        assert_eq!(format_short_date(20458), "01-05");
+
+        let cont = ContinuationBucket {
+            total: 10,
+            continued: 6,
+            reversed: 3,
+            flat: 1,
+        };
+        let bull_segs = build_continuation_segments(cont, true);
+        assert_eq!(bull_segs[0].label, "Continued");
+        assert_eq!(bull_segs[0].color, UP_FG);
+        assert_eq!(bull_segs[1].label, "Reversed");
+        assert_eq!(bull_segs[1].color, MUTED);
+        assert_eq!(bull_segs[2].label, "Flat");
+        assert_eq!(bull_segs[2].color, NEUTRAL_FG);
+        let heights = compute_segment_heights(&bull_segs, BAR_HEIGHT_PX);
+        let sum: f32 = heights.iter().sum();
+        assert!((sum - BAR_HEIGHT_PX).abs() < 1e-4);
+
+        let bear_segs = build_continuation_segments(cont, false);
+        assert_eq!(bear_segs[0].color, DOWN_FG);
+
+        let cont_report = IbContinuationReport {
+            bullish_open: cont,
+            overall_total: 10,
+            first_date_key: Some(20089),
+            last_date_key: Some(20454),
+            ..Default::default()
+        };
+        let cont_footer = format_continuation_settings_footer(
+            12,
+            IbSession::NewYork,
+            &[true; 5],
+            &cont_report,
+        );
+        assert!(cont_footer.contains("IB12 · 60m"));
+        assert!(cont_footer.contains("New York"));
+        assert!(cont_footer.contains("10 sessions"));
+
+        let levels_report = IbLevelsReport {
+            total_sessions: 25,
+            first_date_key: Some(20089),
+            last_date_key: Some(20454),
+            ..Default::default()
+        };
+        let levels_footer =
+            format_levels_settings_footer(12, IbSession::NewYork, &[true; 5], &levels_report);
+        assert!(levels_footer.contains("25 sessions"));
+        assert!(levels_footer.contains("Cumulative hit rate after IB close"));
     }
 }
