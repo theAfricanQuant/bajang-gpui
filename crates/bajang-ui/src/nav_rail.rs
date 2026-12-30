@@ -6,7 +6,7 @@ pub enum AppView {
     #[default]
     Home,
     Chart,
-    Stats,
+    News,
 }
 
 #[cfg(test)]

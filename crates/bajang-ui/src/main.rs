@@ -7,6 +7,7 @@ mod ib_report;
 mod indicator_ui;
 mod macdv_pane;
 mod nav_rail;
+mod news_view;
 mod overlays;
 mod persist;
 mod quant_overlays;
@@ -188,7 +189,7 @@ fn navigate_to_tab(
 
 fn default_sidebars_for_view(view: AppView) -> (bool, bool) {
     match view {
-        AppView::Home | AppView::Stats => (false, false),
+        AppView::Home | AppView::News => (false, false),
         AppView::Chart => (true, false),
     }
 }
@@ -343,12 +344,14 @@ fn base_anchor_name(anchor: ReferenceAnchor) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 fn study_is_ib(study: stats_view::StatsStudy) -> bool {
     matches!(
         study,
         stats_view::StatsStudy::Ib | stats_view::StatsStudy::VolatilityBreakout
     )
 }
+#[allow(dead_code)]
 fn study_is_vb(study: stats_view::StatsStudy) -> bool {
     study == stats_view::StatsStudy::VolatilityBreakout
 }
@@ -481,6 +484,7 @@ struct BajangApp {
     drawing_drag_snapshot: Option<(String, Vec<drawings::Drawing>)>,
     focus_handle: FocusHandle,
     stats_state: stats_view::StatsState,
+    news_state: news_view::NewsViewState,
     ib_report: ib_report::IbReportState,
     scanner_loading: Vec<(usize, StatsWindow)>,
     quant_sidecar: QuantSidecar,
@@ -589,6 +593,7 @@ impl BajangApp {
         }
         let mut stats_state = stats_view::StatsState::default();
         stats_state.session = default_session_for_symbol("XAUUSD");
+        let news_state = news_view::NewsViewState::new(saved_chart.news_prefs);
         let quant_sidecar = QuantSidecar::discover();
         let default_ticker = nav_rail::safe_asset(chart.symbol_index).map(|asset| asset.symbol);
         let strategies_home = StrategiesHomeState::new(quant_sidecar.is_available(), default_ticker);
@@ -629,6 +634,7 @@ impl BajangApp {
             drawing_drag_snapshot: None,
             focus_handle: cx.focus_handle(),
             stats_state,
+            news_state,
             ib_report: ib_report::IbReportState::default(),
             scanner_loading: Vec::new(),
             quant_sidecar,
@@ -658,6 +664,7 @@ impl BajangApp {
             show_volume: self.chart.show_volume,
             show_session_demarcators: self.chart.show_session_demarcators,
             templates: self.chart.templates.clone(),
+            news_prefs: self.news_state.prefs,
         };
         if let Err(err) = persist::save_if_ready(path, &state, self.chart_storage_ready) {
             self.chart.status_message = Some(format!("Chart state save failed: {err}"));
@@ -2234,7 +2241,7 @@ impl BajangApp {
         let body = match self.center_view {
             AppView::Home => self.render_home(cx),
             AppView::Chart => self.render_chart(cx),
-            AppView::Stats => self.render_stats_view(cx),
+            AppView::News => self.render_news_tab(cx),
         };
         div()
             .flex_1()
@@ -2244,7 +2251,7 @@ impl BajangApp {
             .gap_3()
             .p_4()
             .overflow_hidden()
-            .when(self.center_view != AppView::Home, |el| {
+            .when(self.center_view == AppView::Chart, |el| {
                 el.child(strategy_bar)
             })
             .child(body)
@@ -5843,7 +5850,7 @@ impl BajangApp {
         for (view, label, id) in [
             (AppView::Home, "Strategies", "nav-home"),
             (AppView::Chart, "Chart", "nav-chart"),
-            (AppView::Stats, "Stats", "nav-stats"),
+            (AppView::News, "News", "nav-news"),
         ] {
             let active = self.backtest_viewer.is_none() && self.center_view == view;
             let listener = cx.listener(
@@ -5863,9 +5870,15 @@ impl BajangApp {
                     this.symbol_dropdown_open = false;
                     this.chart.indicators_open = false;
                     this.chart.demarkers_open = false;
+                    this.news_state.tz_dropdown_open = false;
+                    this.news_state.search_focused = false;
                     this.status = None;
                     if view == AppView::Home {
                         this.ensure_strategies_loaded(cx);
+                    } else if view == AppView::News {
+                        this.news_state.now_utc = news_view::unix_now_utc();
+                        this.ensure_news_loaded(cx);
+                        this.start_news_ticker(cx);
                     }
                     cx.notify();
                 },
@@ -5899,20 +5912,19 @@ impl BajangApp {
                         },
                     ))
                     .into_any_element(),
-                AppView::Stats => div()
+                AppView::News => div()
                     .w(px(20.))
-                    .h(px(20.))
+                    .h(px(16.))
                     .flex()
                     .flex_col()
-                    .items_center()
-                    .justify_end()
-                    .gap_0p5()
-                    .child(div().flex().items_end().gap_0p5().children(
-                        [5., 10., 16., 10., 5.].into_iter().map(|height| {
-                            div().w(px(3.)).h(px(height)).rounded_sm().bg(icon_color)
-                        }),
-                    ))
-                    .child(div().w(px(20.)).h(px(1.)).bg(icon_color))
+                    .justify_between()
+                    .p(px(2.5))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(icon_color)
+                    .child(div().w(px(10.)).h(px(1.5)).bg(icon_color))
+                    .child(div().w_full().h(px(1.5)).bg(icon_color))
+                    .child(div().w(px(12.)).h(px(1.5)).bg(icon_color))
                     .into_any_element(),
             };
             rail = rail.child(
@@ -5944,6 +5956,162 @@ impl BajangApp {
         rail
     }
 
+    fn ensure_news_loaded(&mut self, cx: &mut Context<Self>) {
+        let group = self.news_state.active_group;
+        if let Some(cached) = self.news_state.cache.get(group) {
+            self.news_state.loading = false;
+            self.news_state.error_message = if cached.items.is_empty()
+                && !cached.failed_sources.is_empty()
+            {
+                Some(
+                    "Unable to load news feeds (offline or unreachable). Click Refresh to retry."
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            self.news_state.snapshot = Some(cached);
+            return;
+        }
+        let already_loaded = self
+            .news_state
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.group == group);
+        if !already_loaded && !self.news_state.loading {
+            self.trigger_news_fetch(false, cx);
+        }
+    }
+
+    fn trigger_news_fetch(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        let group = self.news_state.active_group;
+        if force_refresh {
+            self.news_state.cache.clear();
+        } else if let Some(cached) = self.news_state.cache.get(group) {
+            self.news_state.loading = false;
+            self.news_state.snapshot = Some(cached);
+            cx.notify();
+            return;
+        }
+        self.news_state.fetch_gen = self.news_state.fetch_gen.wrapping_add(1);
+        let gen = self.news_state.fetch_gen;
+        let cache = Arc::clone(&self.news_state.cache);
+        self.news_state.loading = true;
+        self.news_state.error_message = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let snapshot = cx
+                .background_executor()
+                .spawn(async move {
+                    if force_refresh {
+                        let snap = bajang_data::news_feed::fetch_group(
+                            group,
+                            bajang_data::news_feed::DEFAULT_TIMEOUT_MS,
+                        );
+                        cache.insert(snap.clone());
+                        snap
+                    } else {
+                        cache.get_or_fetch(group, bajang_data::news_feed::DEFAULT_TIMEOUT_MS)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.news_state.apply_snapshot(gen, snapshot);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_news_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.news_state.ticker_running {
+            return;
+        }
+        self.news_state.ticker_running = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.center_view != AppView::News {
+                            app.news_state.ticker_running = false;
+                            return false;
+                        }
+                        app.news_state.now_utc = news_view::unix_now_utc();
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn render_news_tab(&mut self, cx: &mut Context<Self>) -> Div {
+        let entity = cx.entity();
+        news_view::render_news_view(&self.news_state, move |action, _window, cx| {
+            entity.update(cx, |this, cx| match action {
+                news_view::NewsAction::SetClockMode(mode) => {
+                    this.news_state.prefs.clock_mode = mode;
+                    this.news_state.tz_dropdown_open = false;
+                    this.save_chart_state();
+                    cx.notify();
+                }
+                news_view::NewsAction::ToggleTzDropdown => {
+                    this.news_state.tz_dropdown_open = !this.news_state.tz_dropdown_open;
+                    this.news_state.search_focused = false;
+                    cx.notify();
+                }
+                news_view::NewsAction::SelectDisplayTz(tz) => {
+                    this.news_state.prefs.display_tz = tz;
+                    this.news_state.tz_dropdown_open = false;
+                    this.save_chart_state();
+                    cx.notify();
+                }
+                news_view::NewsAction::ToggleLagos => {
+                    this.news_state.prefs.show_lagos = !this.news_state.prefs.show_lagos;
+                    this.save_chart_state();
+                    cx.notify();
+                }
+                news_view::NewsAction::ToggleBerlin => {
+                    this.news_state.prefs.show_berlin = !this.news_state.prefs.show_berlin;
+                    this.save_chart_state();
+                    cx.notify();
+                }
+                news_view::NewsAction::SelectGroup(group) => {
+                    this.news_state.active_group = group;
+                    this.news_state.tz_dropdown_open = false;
+                    this.ensure_news_loaded(cx);
+                    cx.notify();
+                }
+                news_view::NewsAction::Refresh => {
+                    this.news_state.tz_dropdown_open = false;
+                    this.trigger_news_fetch(true, cx);
+                }
+                news_view::NewsAction::FocusSearch => {
+                    this.news_state.search_focused = true;
+                    this.news_state.tz_dropdown_open = false;
+                    cx.notify();
+                }
+                news_view::NewsAction::ClearSearch => {
+                    this.news_state.search_query.clear();
+                    cx.notify();
+                }
+                news_view::NewsAction::OpenUrl(url) => {
+                    if url.starts_with("http://") || url.starts_with("https://") {
+                        cx.open_url(&url);
+                    }
+                }
+            });
+        })
+    }
+
+    #[allow(dead_code)]
     fn render_stats_view(&mut self, cx: &mut Context<Self>) -> Div {
         let asset_idx = self.stats_state.asset_idx;
         let window = self.stats_state.window;
@@ -7803,6 +7971,53 @@ impl Render for BajangApp {
                 let primary =
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
                 let shift = event.keystroke.modifiers.shift;
+                let alt = event.keystroke.modifiers.alt;
+                if this.center_view == AppView::News && this.news_state.search_focused {
+                    if key == "escape" {
+                        if !this.news_state.search_query.is_empty() {
+                            this.news_state.search_query.clear();
+                        }
+                        this.news_state.search_focused = false;
+                        cx.notify();
+                        return;
+                    } else if key == "enter" {
+                        this.news_state.search_focused = false;
+                        cx.notify();
+                        return;
+                    } else if key == "backspace" {
+                        if this.news_state.pop_search_char() {
+                            cx.notify();
+                        }
+                        return;
+                    } else if !primary && !alt {
+                        if let Some(kc) = event.keystroke.key_char.as_deref() {
+                            let mut changed = false;
+                            for ch in kc.chars() {
+                                if !ch.is_control() {
+                                    this.news_state.push_search_char(ch);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                cx.notify();
+                                return;
+                            }
+                        } else if key == "space" {
+                            this.news_state.push_search_char(' ');
+                            cx.notify();
+                            return;
+                        } else if key.chars().count() == 1 {
+                            if let Some(mut ch) = key.chars().next() {
+                                if shift {
+                                    ch = ch.to_ascii_uppercase();
+                                }
+                                this.news_state.push_search_char(ch);
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                }
                 if primary && key == "z" && !shift {
                     let sym = this.chart.active_symbol().to_string();
                     if this.chart.drawings.undo(&sym) {
@@ -8008,7 +8223,7 @@ mod scanner_tests {
     fn default_sidebars_match_each_view() {
         assert_eq!(default_sidebars_for_view(AppView::Home), (false, false));
         assert_eq!(default_sidebars_for_view(AppView::Chart), (true, false));
-        assert_eq!(default_sidebars_for_view(AppView::Stats), (false, false));
+        assert_eq!(default_sidebars_for_view(AppView::News), (false, false));
     }
 
     #[test]
@@ -8117,9 +8332,9 @@ mod scanner_tests {
 
         let viewer: Option<BacktestChartState> = None;
         assert!(viewer.is_none());
-        // Left-rail tabs only contain Home, Chart, Stats (no BacktestChartViewer tab).
-        for view in [AppView::Home, AppView::Chart, AppView::Stats] {
-            let is_viewer = matches!(view, AppView::Home | AppView::Chart | AppView::Stats);
+        // Left-rail tabs only contain Home, Chart, News (no BacktestChartViewer tab).
+        for view in [AppView::Home, AppView::Chart, AppView::News] {
+            let is_viewer = matches!(view, AppView::Home | AppView::Chart | AppView::News);
             assert!(is_viewer);
         }
     }

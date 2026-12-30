@@ -1,6 +1,7 @@
 //! Durable chart state with guarded reads and atomic replacement.
 use crate::drawings::{Drawing, DrawingStore};
 use crate::indicator_ui::{IndicatorInstance, IndicatorListState};
+use crate::news_view::NewsPrefs;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -19,6 +20,8 @@ pub struct ChartPersistState {
     pub show_session_demarcators: bool,
     #[serde(default)]
     pub templates: Vec<ChartTemplate>,
+    #[serde(default)]
+    pub news_prefs: NewsPrefs,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -41,6 +44,7 @@ impl Default for ChartPersistState {
             show_volume: true,
             show_session_demarcators: false,
             templates: Vec::new(),
+            news_prefs: NewsPrefs::default(),
         }
     }
 }
