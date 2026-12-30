@@ -1483,9 +1483,9 @@ impl BajangApp {
             && self.defs[self.active_study].study.is_some())
         .then(|| {
             let specs = [
-                ("Q1 (25%)", 0),
-                ("Q2 (50% Mid)", 1),
-                ("Q3 (75%)", 2),
+                ("0.25", 0),
+                ("0.50", 1),
+                ("0.75", 2),
                 ("0.5x Ext", 3),
                 ("1.0x Ext", 4),
                 ("1.5x Ext", 5),

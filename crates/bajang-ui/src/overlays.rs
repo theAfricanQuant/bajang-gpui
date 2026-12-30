@@ -13,7 +13,7 @@ use bajang_core::studies::{measure_ib12, Outcome, SessionRow, Study, IB_BARS};
 use bajang_data::{Bar, Timeframe};
 use gpui::*;
 
-use crate::theme::{c, DOWN_FG, UP_FG};
+use crate::theme::{c, DOWN_FG, MAROON, NEUTRAL_FG, UP_FG};
 
 pub const MIN_IB_BARS: usize = 1;
 pub const MAX_IB_BARS: usize = 25;
@@ -1060,36 +1060,81 @@ pub fn visible_overlay_levels(
     levels
 }
 
-/// Returns only selected quadrant and extension prices for an IB overlay.
-pub fn selected_overlay_prices(ov: &IbOverlay, levels: OverlayLevels) -> Vec<f64> {
+/// Kind of an optional IB overlay level used for consistent coloring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayLevelKind {
+    Quadrant,
+    BullExt,
+    BearExt,
+}
+
+/// A labeled, color-classified IB quadrant or extension level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OverlayLevelEntry {
+    pub label: &'static str,
+    pub price: f64,
+    pub kind: OverlayLevelKind,
+}
+
+/// Returns only selected quadrant and extension entries for an IB overlay,
+/// with quadrants anchored strictly from `IBL = 0` up to `IBH = 1`.
+pub fn selected_overlay_entries(ov: &IbOverlay, levels: OverlayLevels) -> Vec<OverlayLevelEntry> {
     let width = ov.ib_high - ov.ib_low;
-    let mut prices = Vec::with_capacity(levels.active_count() * 2);
-    for (enabled, fraction) in [
-        (levels.quad_25, 0.25),
-        (levels.quad_50, 0.5),
-        (levels.quad_75, 0.75),
+    let mut entries = Vec::with_capacity(levels.active_count() * 2);
+    for (enabled, label, fraction) in [
+        (levels.quad_25, "0.25", 0.25),
+        (levels.quad_50, "0.50", 0.50),
+        (levels.quad_75, "0.75", 0.75),
     ] {
         if enabled {
-            prices.push(ov.ib_low + width * fraction);
+            entries.push(OverlayLevelEntry {
+                label,
+                price: ov.ib_low + width * fraction,
+                kind: OverlayLevelKind::Quadrant,
+            });
         }
     }
-    for (enabled, multiple) in [
-        (levels.ext_05, 0.5),
-        (levels.ext_10, 1.0),
-        (levels.ext_15, 1.5),
-        (levels.ext_20, 2.0),
+    for (enabled, up_label, down_label, multiple) in [
+        (levels.ext_05, "+0.5R", "-0.5R", 0.5),
+        (levels.ext_10, "+1.0R", "-1.0R", 1.0),
+        (levels.ext_15, "+1.5R", "-1.5R", 1.5),
+        (levels.ext_20, "+2.0R", "-2.0R", 2.0),
     ] {
         if enabled {
             if multiple == 0.5 {
-                prices.push(ov.half_ext_up);
-                prices.push(ov.half_ext_down);
+                entries.push(OverlayLevelEntry {
+                    label: up_label,
+                    price: ov.half_ext_up,
+                    kind: OverlayLevelKind::BullExt,
+                });
+                entries.push(OverlayLevelEntry {
+                    label: down_label,
+                    price: ov.half_ext_down,
+                    kind: OverlayLevelKind::BearExt,
+                });
             } else {
-                prices.push(ov.ib_high + width * multiple);
-                prices.push(ov.ib_low - width * multiple);
+                entries.push(OverlayLevelEntry {
+                    label: up_label,
+                    price: ov.ib_high + width * multiple,
+                    kind: OverlayLevelKind::BullExt,
+                });
+                entries.push(OverlayLevelEntry {
+                    label: down_label,
+                    price: ov.ib_low - width * multiple,
+                    kind: OverlayLevelKind::BearExt,
+                });
             }
         }
     }
-    prices
+    entries
+}
+
+/// Returns only selected quadrant and extension prices for an IB overlay.
+pub fn selected_overlay_prices(ov: &IbOverlay, levels: OverlayLevels) -> Vec<f64> {
+    selected_overlay_entries(ov, levels)
+        .into_iter()
+        .map(|entry| entry.price)
+        .collect()
 }
 
 /// Paints a horizontal dashed line inside `[x_start, x_end]`.
@@ -1285,7 +1330,7 @@ pub fn paint_overlay_lines_and_markers(
     if toggles.ib_levels {
         if let Some(ov) = latest_visible {
             let ov_style = style_for_overlay(style, ov.study_label);
-            for (tag, price) in [("H", ov.ib_high), ("L", ov.ib_low)] {
+            for (tag, price) in [("IBH", ov.ib_high), ("IBL", ov.ib_low)] {
                 let y = price_to_y(price);
                 if y < plot_top || y > plot_bottom {
                     continue;
@@ -1327,10 +1372,12 @@ pub fn paint_overlay_lines_and_markers(
     }
 }
 
-/// Paints individually selected quadrants and IB width extensions.
+/// Paints individually selected quadrants and IB width extensions with
+/// universal `0.75 / 0.50 / 0.25` labels and Green/Maroon extension colors.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_selected_overlay_levels(
     window: &mut Window,
+    cx: &mut App,
     overlays: &[IbOverlay],
     visible_range: &std::ops::Range<usize>,
     levels: OverlayLevels,
@@ -1339,6 +1386,7 @@ pub fn paint_selected_overlay_levels(
     plot_width: f32,
     plot_top: f32,
     price_area_h: f32,
+    price_axis_width: f32,
     slot_w: f32,
     price_to_y: impl Fn(f64) -> f32,
 ) {
@@ -1347,10 +1395,12 @@ pub fn paint_selected_overlay_levels(
     }
     let right = plot_left + plot_width;
     let bottom = plot_top + price_area_h;
+    let mut latest_visible: Option<&IbOverlay> = None;
     for ov in overlays {
         if ov.session_end_idx <= visible_range.start || ov.ib_start_idx >= visible_range.end {
             continue;
         }
+        latest_visible = Some(ov);
         let start = ov.ib_start_idx.saturating_sub(visible_range.start);
         let end = ov
             .session_end_idx
@@ -1362,25 +1412,62 @@ pub fn paint_selected_overlay_levels(
             continue;
         }
         let ov_style = style_for_overlay(style, ov.study_label);
-        let prices = selected_overlay_prices(ov, levels);
-        for (index, price) in prices.into_iter().enumerate() {
-            let y = price_to_y(price);
+        for entry in selected_overlay_entries(ov, levels) {
+            let y = price_to_y(entry.price);
             if y >= plot_top && y <= bottom {
-                let extension = index
-                    >= usize::from(levels.quad_25)
-                        + usize::from(levels.quad_50)
-                        + usize::from(levels.quad_75);
-                paint_dashed_hline(
-                    window,
-                    x1,
-                    x2,
-                    y,
-                    1.0,
-                    if extension { 6.0 } else { 3.0 },
-                    4.0,
-                    with_alpha(ov_style.ext_color, if extension { 0.60 } else { 0.35 }),
-                );
+                let (dash, color) = match entry.kind {
+                    OverlayLevelKind::Quadrant => (3.0, with_alpha(ov_style.ext_color, 0.40)),
+                    OverlayLevelKind::BullExt => (6.0, with_alpha(UP_FG, 0.75)),
+                    OverlayLevelKind::BearExt => (6.0, with_alpha(MAROON, 0.85)),
+                };
+                paint_dashed_hline(window, x1, x2, y, 1.0, dash, 4.0, color);
             }
+        }
+    }
+
+    if let Some(ov) = latest_visible {
+        for entry in selected_overlay_entries(ov, levels) {
+            let y = price_to_y(entry.price);
+            if y < plot_top || y > bottom {
+                continue;
+            }
+            let fg = match entry.kind {
+                OverlayLevelKind::Quadrant => NEUTRAL_FG,
+                OverlayLevelKind::BullExt => UP_FG,
+                OverlayLevelKind::BearExt => MAROON,
+            };
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(right + 1.0), px(y - 6.5)),
+                    size(px(price_axis_width - 2.0), px(13.0)),
+                ),
+                with_alpha(c(0x171b24), 0.90),
+            ));
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(right + 1.0), px(y - 6.5)),
+                    size(px(2.0), px(13.0)),
+                ),
+                fg,
+            ));
+            let text = SharedString::from(entry.label);
+            let run = TextRun {
+                len: text.len(),
+                font: font("sans-serif"),
+                color: fg.into(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let line = window.text_system().shape_line(text, px(9.5), &[run], None);
+            let _ = line.paint(
+                point(px(right + 6.0), px(y - 5.0)),
+                px(11.0),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
     }
 }
@@ -1515,6 +1602,55 @@ mod tests {
         let applied = draft; // OK commits the draft.
         assert!(applied.quad_50);
         assert_eq!(applied.active_count(), 1);
+    }
+
+    #[::core::prelude::v1::test]
+    fn selected_overlay_entries_use_universal_ibl_anchored_labels_and_kinds() {
+        let ov = IbOverlay {
+            date: "2026-08-03".into(),
+            study_label: "London",
+            is_fixture: false,
+            ib_start_idx: 0,
+            ib_end_idx: 12,
+            session_end_idx: 36,
+            session_end_ts: 3600,
+            ib_high: 110.0,
+            ib_low: 100.0,
+            half_ext_up: 115.0,
+            half_ext_down: 95.0,
+            outcome: Outcome::SingleUp,
+            reached_half_ib_ext: true,
+            first_break_up_idx: Some(12),
+            first_break_down_idx: None,
+        };
+        let levels = OverlayLevels {
+            quad_25: true,
+            quad_50: true,
+            quad_75: true,
+            ext_05: true,
+            ext_10: true,
+            ext_15: true,
+            ext_20: true,
+        };
+        let entries = selected_overlay_entries(&ov, levels);
+        let labels: Vec<&str> = entries.iter().map(|e| e.label).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "0.25", "0.50", "0.75", "+0.5R", "-0.5R", "+1.0R", "-1.0R", "+1.5R", "-1.5R",
+                "+2.0R", "-2.0R",
+            ]
+        );
+        assert_eq!(entries[0].price, 102.5);
+        assert_eq!(entries[0].kind, OverlayLevelKind::Quadrant);
+        assert_eq!(entries[1].price, 105.0);
+        assert_eq!(entries[2].price, 107.5);
+        assert_eq!(entries[3].price, 115.0);
+        assert_eq!(entries[3].kind, OverlayLevelKind::BullExt);
+        assert_eq!(entries[4].price, 95.0);
+        assert_eq!(entries[4].kind, OverlayLevelKind::BearExt);
+        assert_eq!(entries[9].price, 130.0);
+        assert_eq!(entries[10].price, 80.0);
     }
 
     #[::core::prelude::v1::test]
