@@ -7113,10 +7113,18 @@ impl BajangApp {
                     };
                     let key = drawings::DrawingStore::key(this.chart.active_symbol());
                     let hit = this.chart.drawings.by_key.get(&key).and_then(|s| {
-                        drawings::hit_test(
+                        drawings::hit_test_with_hline_anchor(
                             &s.items,
                             (f32::from(pos.x), f32::from(pos.y)),
                             map,
+                            |ts| {
+                                drawings::hline_ray_start_x(
+                                    Some(ts),
+                                    &anchors,
+                                    geo.origin_x,
+                                    geo.width,
+                                )
+                            },
                             |price| Some(scale.price_to_y(price)),
                             (geo.origin_x, geo.origin_x + geo.width),
                             6.,

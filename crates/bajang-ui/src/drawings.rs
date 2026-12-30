@@ -104,6 +104,7 @@ impl DrawingState {
 }
 
 /// Finds the topmost drawing under a pixel point. `map` converts drawing anchors to pixels.
+#[cfg(test)]
 pub fn hit_test<F, P>(
     drawings: &[Drawing],
     target: (f32, f32),
@@ -114,6 +115,41 @@ pub fn hit_test<F, P>(
 ) -> Option<(usize, DragHandle)>
 where
     F: Fn(DrawingPoint) -> Option<(f32, f32)>,
+    P: Fn(f64) -> Option<f32>,
+{
+    let map_hline = |ts: i64| {
+        map(DrawingPoint {
+            timestamp: ts,
+            price: 0.0,
+        })
+        .map(|p| p.0)
+    };
+    hit_test_with_hline_anchor(
+        drawings,
+        target,
+        &map,
+        map_hline,
+        &price_y,
+        x_bounds,
+        threshold_px,
+    )
+}
+
+/// Variant of `hit_test` that uses a dedicated resolver for anchored `HLine`
+/// start X positions so out-of-range future anchors return `None` (matching
+/// the renderer) without affecting other drawing types.
+pub fn hit_test_with_hline_anchor<F, H, P>(
+    drawings: &[Drawing],
+    target: (f32, f32),
+    map: F,
+    hline_start_x: H,
+    price_y: P,
+    x_bounds: (f32, f32),
+    threshold_px: f32,
+) -> Option<(usize, DragHandle)>
+where
+    F: Fn(DrawingPoint) -> Option<(f32, f32)>,
+    H: Fn(i64) -> Option<f32>,
     P: Fn(f64) -> Option<f32>,
 {
     let near = |a: (f32, f32), b: (f32, f32), t: f32| (a.0 - b.0).hypot(a.1 - b.1) <= t;
@@ -154,16 +190,20 @@ where
             }
             Drawing::HLine { price, start_ts } => {
                 let Some(y) = price_y(*price) else { continue };
-                let left = start_ts
-                    .and_then(|ts| {
-                        map(DrawingPoint {
-                            timestamp: ts,
-                            price: *price,
-                        })
-                        .map(|p| p.0.max(x_bounds.0))
-                    })
-                    .unwrap_or(x_bounds.0);
-                if target.0 >= left && target.0 <= x_bounds.1 && (target.1 - y).abs() <= 6.0 {
+                let left = match start_ts {
+                    None => x_bounds.0,
+                    Some(ts) => {
+                        let Some(x) = hline_start_x(*ts) else {
+                            continue;
+                        };
+                        x.max(x_bounds.0)
+                    }
+                };
+                if left <= x_bounds.1
+                    && target.0 >= left
+                    && target.0 <= x_bounds.1
+                    && (target.1 - y).abs() <= 6.0
+                {
                     return Some((i, DragHandle::Body));
                 }
             }
@@ -337,6 +377,37 @@ pub fn timestamp_x(timestamp: i64, bars: &[(i64, f64)], left: f32, width: f32) -
     }
     let idx = timestamp_to_bar_index(timestamp, bars)?;
     Some(left + (idx as f32 + 0.5) * width / bars.len() as f32)
+}
+
+/// Shared start-X resolver for `HLine` rendering and hit-testing:
+/// - `start_ts == None`: full-width line starting at `left`.
+/// - `start_ts == Some(ts)` earlier than first bar: clamped to `left`.
+/// - `start_ts == Some(ts)` beyond the last visible bar (plus one step): `None`.
+/// - Otherwise: bar center X for `ts`.
+pub fn hline_ray_start_x(
+    start_ts: Option<i64>,
+    bars: &[(i64, f64)],
+    left: f32,
+    width: f32,
+) -> Option<f32> {
+    let Some(ts) = start_ts else {
+        return Some(left);
+    };
+    let (Some(&(first, _)), Some(&(last, _))) = (bars.first(), bars.last()) else {
+        return None;
+    };
+    let step = if bars.len() >= 2 {
+        (last.saturating_sub(first) / (bars.len() as i64 - 1)).max(1)
+    } else {
+        300
+    };
+    if ts < first {
+        Some(left)
+    } else if ts >= last.saturating_add(step) {
+        None
+    } else {
+        timestamp_x(ts, bars, left, width)
+    }
 }
 
 #[cfg(test)]
@@ -648,5 +719,80 @@ mod tests {
         let encoded = serde_json::to_string(&anchored).unwrap();
         let roundtrip: Drawing = serde_json::from_str(&encoded).unwrap();
         assert_eq!(roundtrip, anchored);
+    }
+    #[test]
+    fn anchored_hline_future_start_ts_returns_no_hit() {
+        let bars: Vec<(i64, f64)> = (0..10).map(|i| (1_000 + i * 300, 100.0)).collect();
+        let future_ts = 1_000 + 20 * 300;
+        let past_ts = 500;
+        let inside_ts = 1_000 + 5 * 300;
+
+        assert_eq!(hline_ray_start_x(Some(future_ts), &bars, 10.0, 200.0), None);
+        assert_eq!(
+            hline_ray_start_x(Some(past_ts), &bars, 10.0, 200.0),
+            Some(10.0)
+        );
+        let inside_x = hline_ray_start_x(Some(inside_ts), &bars, 10.0, 200.0).unwrap();
+
+        let future_hline = [Drawing::HLine {
+            price: 100.0,
+            start_ts: Some(future_ts),
+        }];
+        let map = |p: DrawingPoint| {
+            let x = timestamp_x(p.timestamp, &bars, 10.0, 200.0)?;
+            Some((x, p.price as f32))
+        };
+        let map_hline = |ts: i64| hline_ray_start_x(Some(ts), &bars, 10.0, 200.0);
+
+        // Future anchor is suppressed (no hit even at the rightmost bar).
+        assert!(hit_test_with_hline_anchor(
+            &future_hline,
+            (200.0, 100.0),
+            map,
+            map_hline,
+            |p| Some(p as f32),
+            (10.0, 210.0),
+            6.0,
+        )
+        .is_none());
+
+        // Inside anchor hits only to the right of its start X.
+        let inside_hline = [Drawing::HLine {
+            price: 100.0,
+            start_ts: Some(inside_ts),
+        }];
+        assert!(hit_test_with_hline_anchor(
+            &inside_hline,
+            (inside_x - 20.0, 100.0),
+            map,
+            map_hline,
+            |p| Some(p as f32),
+            (10.0, 210.0),
+            6.0,
+        )
+        .is_none());
+        assert_eq!(
+            hit_test_with_hline_anchor(
+                &inside_hline,
+                (inside_x + 20.0, 100.0),
+                map,
+                map_hline,
+                |p| Some(p as f32),
+                (10.0, 210.0),
+                6.0,
+            ),
+            Some((0, DragHandle::Body))
+        );
+
+        // Failed timestamp mapping does not fall back to full plot for anchored HLine.
+        assert!(hit_test(
+            &future_hline,
+            (50.0, 100.0),
+            |_| None,
+            |p| Some(p as f32),
+            (10.0, 210.0),
+            6.0,
+        )
+        .is_none());
     }
 }

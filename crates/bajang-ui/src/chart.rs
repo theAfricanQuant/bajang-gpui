@@ -3520,29 +3520,9 @@ pub fn render_chart_panel<V: 'static>(
                         }
                     }
                     Drawing::HLine { price, start_ts } if price.is_finite() => {
-                        let start_x = match start_ts {
-                            None => Some(plot_left),
-                            Some(ts) => match (visible_bars.first(), visible_bars.last()) {
-                                (Some(first), Some(last)) => {
-                                    let step = if visible_bars.len() >= 2 {
-                                        (last.timestamp.saturating_sub(first.timestamp)
-                                            / (visible_bars.len() as i64 - 1))
-                                            .max(1)
-                                    } else {
-                                        300
-                                    };
-                                    if ts < first.timestamp {
-                                        Some(plot_left)
-                                    } else if ts >= last.timestamp.saturating_add(step) {
-                                        None
-                                    } else {
-                                        drawing_x(ts)
-                                    }
-                                }
-                                _ => None,
-                            },
-                        };
-                        let Some(line_start_x) = start_x else {
+                        let Some(line_start_x) = crate::drawings::hline_ray_start_x(
+                            start_ts, &anchors, plot_left, plot_width,
+                        ) else {
                             continue;
                         };
                         let y = scale.price_to_y(price);
