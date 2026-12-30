@@ -13,6 +13,7 @@ use bajang_core::gap_fill::StudyStatus;
 use bajang_core::indicators::{
     atr, bollinger, ema, macd, rsi, sma, vwap, BollingerBands, MacdResult, MacdVariant,
 };
+use bajang_core::macdv::{compute_macdv, MacdVConfig, MacdVSeries};
 use bajang_core::patterns::CandleDirection;
 use bajang_core::power_hour::PowerHourOutcome;
 use bajang_core::profile::{compute_volume_profile, VolumeProfile};
@@ -222,6 +223,7 @@ pub enum IndicatorAction {
     ToggleVwapEnvelope,
     SetVwapAnchor(VwapAnchor),
     ToggleVolumeProfile,
+    ToggleMacdV,
 }
 
 /// Paints a session-aware line series that breaks cleanly whenever `session_keys[i]` changes.
@@ -897,6 +899,7 @@ pub struct ChartState {
     pub show_vwap_envelope: bool,
     pub vwap_anchor: VwapAnchor,
     pub show_volume_profile: bool,
+    pub show_macdv: bool,
     pub symbol_index: usize,
     pub session_pair: bajang_core::sessions::SessionPair,
     pub timeframe: Timeframe,
@@ -939,6 +942,7 @@ struct ChartRenderCache {
     breakouts: RenderCacheMap<Vec<crate::overlays::BreakoutSegment>>,
     session_vwap: Option<(String, Rc<VwapResult>)>,
     volume_profile: Option<(String, Rc<VolumeProfile>)>,
+    macdv: Option<(u64, Rc<MacdVSeries>)>,
 }
 
 const MAX_RENDER_CACHE_ENTRIES: usize = 64;
@@ -1242,6 +1246,19 @@ fn cached_volume_profile(state: &ChartState, range: &Range<usize>) -> Option<Rc<
     Some(profile)
 }
 
+fn cached_macdv(state: &ChartState) -> Rc<MacdVSeries> {
+    let key = state.data_revision;
+    if let Some((cached_key, value)) = &state.render_cache.borrow().macdv {
+        if *cached_key == key {
+            return Rc::clone(value);
+        }
+    }
+    let ohlcv = to_ohlcv_bars(&state.bars);
+    let series = Rc::new(compute_macdv(&ohlcv, MacdVConfig::default()));
+    state.render_cache.borrow_mut().macdv = Some((key, Rc::clone(&series)));
+    series
+}
+
 impl ChartState {
     /// Drop cached M5 bars before starting a new symbol fetch.
     pub fn clear_raw_m5(&mut self) {
@@ -1291,6 +1308,7 @@ impl ChartState {
             show_vwap_envelope: false,
             vwap_anchor: VwapAnchor::Auto,
             show_volume_profile: false,
+            show_macdv: false,
             symbol_index: default_symbol_idx,
             session_pair: bajang_core::sessions::default_session_pair_for_symbol("XAUUSD"),
             timeframe: tf,
@@ -1862,10 +1880,17 @@ pub fn render_chart_panel<V: 'static>(
     let ind_active_count = state.indicators.items.len()
         + usize::from(state.show_session_vwap)
         + usize::from(state.show_vwap_envelope)
-        + usize::from(state.show_volume_profile);
+        + usize::from(state.show_volume_profile)
+        + usize::from(state.show_macdv);
     let show_session_vwap_for_canvas = state.show_session_vwap;
     let show_vwap_envelope_for_canvas = state.show_vwap_envelope;
     let show_volume_profile_for_canvas = state.show_volume_profile;
+    let show_macdv_for_canvas = state.show_macdv;
+    let macdv_for_canvas = if show_macdv_for_canvas {
+        Some(cached_macdv(state))
+    } else {
+        None
+    };
     let session_vwap_data = if show_session_vwap_for_canvas || show_vwap_envelope_for_canvas {
         Some(cached_session_vwap(state))
     } else {
@@ -2147,7 +2172,33 @@ pub fn render_chart_panel<V: 'static>(
                 "+ MACD (EMA / DEMA / SMA)",
                 IndicatorAction::AddMacd,
                 "indicator-add-macd",
-            ));
+            ))
+            .child({
+                let cb = on_toggle_indicator.clone();
+                let active = state.show_macdv;
+                let label = if active {
+                    "✓ MACD-V (7-Stage Lifecycle)"
+                } else {
+                    "MACD-V (7-Stage Lifecycle)"
+                };
+                div()
+                    .id("indicator-toggle-macdv")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .bg(if active { SCREENED_BG } else { CARD })
+                    .border_1()
+                    .border_color(if active { ACCENT } else { BORDER })
+                    .text_color(if active { ACCENT } else { TEXT })
+                    .hover(|el| el.bg(ROW_ALT))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cb(this, IndicatorAction::ToggleMacdV, cx)
+                    }))
+            });
         if !state.indicators.items.is_empty() {
             row = row.child(picker(
                 "Clear All",
@@ -3106,6 +3157,13 @@ pub fn render_chart_panel<V: 'static>(
             let has_macd = visible_indicator_series
                 .iter()
                 .any(|(inst, _)| matches!(inst.kind, IndicatorType::Macd { .. }));
+            let has_macdv = show_macdv_for_canvas && macdv_for_canvas.is_some();
+            let macdv_area_h = if has_macdv {
+                (plot_height * 0.28).clamp(96.0, 148.0)
+            } else {
+                0.0
+            };
+            let macdv_gap = if has_macdv { 8.0 } else { 0.0 };
             let macd_area_h = if has_macd {
                 (plot_height * 0.22).clamp(58.0, 82.0)
             } else {
@@ -3119,7 +3177,7 @@ pub fn render_chart_panel<V: 'static>(
             };
             let rsi_gap = if has_rsi { 8.0 } else { 0.0 };
             let upper_height =
-                (plot_height - rsi_area_h - rsi_gap - macd_area_h - macd_gap).max(40.0);
+                (plot_height - rsi_area_h - rsi_gap - macd_area_h - macd_gap - macdv_area_h - macdv_gap).max(40.0);
             let vol_area_h = if has_volume {
                 (upper_height * VOL_HEIGHT_FRAC).max(20.0)
             } else {
@@ -4368,7 +4426,11 @@ pub fn render_chart_panel<V: 'static>(
                         );
                     }
                     IndicatorType::Rsi { .. } => {
-                        let rsi_bottom = plot_top + plot_height - macd_area_h - macd_gap;
+                        let rsi_bottom = plot_top + plot_height
+                            - macdv_area_h
+                            - macdv_gap
+                            - macd_area_h
+                            - macd_gap;
                         let rsi_top = rsi_bottom - rsi_area_h;
                         paint_series_line(
                             window,
@@ -4398,7 +4460,11 @@ pub fn render_chart_panel<V: 'static>(
 
             if has_rsi {
                 // Multiple RSI instances share this single oscillator sub-pane.
-                let rsi_bottom = plot_top + plot_height - macd_area_h - macd_gap;
+                let rsi_bottom = plot_top + plot_height
+                    - macdv_area_h
+                    - macdv_gap
+                    - macd_area_h
+                    - macd_gap;
                 let rsi_top = rsi_bottom - rsi_area_h;
                 let rsi_to_y =
                     |value: f64| rsi_bottom - (value.clamp(0.0, 100.0) as f32 / 100.0) * rsi_area_h;
@@ -4489,8 +4555,8 @@ pub fn render_chart_panel<V: 'static>(
             }
 
             if has_macd {
-                let top = plot_top + plot_height - macd_area_h;
-                let bottom = plot_top + plot_height;
+                let bottom = plot_top + plot_height - macdv_area_h - macdv_gap;
+                let top = bottom - macd_area_h;
                 window.paint_quad(fill(
                     Bounds::new(
                         point(px(plot_left), px(top - 4.0)),
@@ -4621,6 +4687,22 @@ pub fn render_chart_panel<V: 'static>(
                     );
                     label_x += label_width + 12.0;
                 }
+            }
+
+            if let Some(ref macdv_series) = macdv_for_canvas {
+                let bottom = plot_top + plot_height;
+                let top = bottom - macdv_area_h;
+                crate::macdv_pane::paint_macdv_pane(
+                    window,
+                    cx,
+                    macdv_series,
+                    &visible_range_for_canvas,
+                    plot_left,
+                    plot_width,
+                    top,
+                    bottom,
+                    slot_w,
+                );
             }
 
             // Bottom time axis labels
@@ -5722,6 +5804,7 @@ mod tests {
         assert!(!chart.show_session_vwap);
         assert!(!chart.show_vwap_envelope);
         assert!(!chart.show_volume_profile);
+        assert!(!chart.show_macdv);
         assert!(!chart.show_volume);
         assert_eq!(chart.vwap_anchor, VwapAnchor::Auto);
         assert!(chart.indicators.items.is_empty());
