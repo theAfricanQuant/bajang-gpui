@@ -5871,6 +5871,7 @@ impl BajangApp {
                     this.chart.indicators_open = false;
                     this.chart.demarkers_open = false;
                     this.news_state.tz_dropdown_open = false;
+                    this.news_state.sessions_dropdown_open = false;
                     this.news_state.search_focused = false;
                     this.status = None;
                     if view == AppView::Home {
@@ -5878,6 +5879,7 @@ impl BajangApp {
                     } else if view == AppView::News {
                         this.news_state.now_utc = news_view::unix_now_utc();
                         this.ensure_news_loaded(cx);
+                        this.ensure_eco_loaded(cx);
                         this.start_news_ticker(cx);
                     }
                     cx.notify();
@@ -6024,6 +6026,55 @@ impl BajangApp {
         .detach();
     }
 
+    fn ensure_eco_loaded(&mut self, cx: &mut Context<Self>) {
+        if let Some(cached) = self.news_state.eco_cache.get() {
+            self.news_state.eco_loading = false;
+            self.news_state.eco_error = None;
+            self.news_state.eco_snapshot = Some(cached);
+            return;
+        }
+        if !self.news_state.eco_loading {
+            self.trigger_eco_fetch(false, cx);
+        }
+    }
+
+    fn trigger_eco_fetch(&mut self, force_refresh: bool, cx: &mut Context<Self>) {
+        if force_refresh {
+            self.news_state.eco_cache.clear();
+        } else if let Some(cached) = self.news_state.eco_cache.get() {
+            self.news_state.apply_eco_result(Ok(cached));
+            cx.notify();
+            return;
+        }
+        let cache = Arc::clone(&self.news_state.eco_cache);
+        self.news_state.eco_loading = true;
+        self.news_state.eco_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if force_refresh {
+                        let res = bajang_data::eco_calendar::fetch_eco_calendar(
+                            bajang_data::eco_calendar::DEFAULT_TIMEOUT_MS,
+                        );
+                        if let Ok(snap) = &res {
+                            cache.insert(snap.clone());
+                        }
+                        res
+                    } else {
+                        cache.get_or_fetch(bajang_data::eco_calendar::DEFAULT_TIMEOUT_MS)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.news_state.apply_eco_result(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_news_ticker(&mut self, cx: &mut Context<Self>) {
         if self.news_state.ticker_running {
             return;
@@ -6057,30 +6108,27 @@ impl BajangApp {
         let entity = cx.entity();
         news_view::render_news_view(&self.news_state, move |action, _window, cx| {
             entity.update(cx, |this, cx| match action {
-                news_view::NewsAction::SetClockMode(mode) => {
-                    this.news_state.prefs.clock_mode = mode;
+                news_view::NewsAction::ToggleSessionsDropdown => {
+                    this.news_state.sessions_dropdown_open =
+                        !this.news_state.sessions_dropdown_open;
                     this.news_state.tz_dropdown_open = false;
+                    this.news_state.search_focused = false;
+                    cx.notify();
+                }
+                news_view::NewsAction::ToggleSession(id) => {
+                    this.news_state.prefs.toggle_session(id);
                     this.save_chart_state();
                     cx.notify();
                 }
                 news_view::NewsAction::ToggleTzDropdown => {
                     this.news_state.tz_dropdown_open = !this.news_state.tz_dropdown_open;
+                    this.news_state.sessions_dropdown_open = false;
                     this.news_state.search_focused = false;
                     cx.notify();
                 }
                 news_view::NewsAction::SelectDisplayTz(tz) => {
                     this.news_state.prefs.display_tz = tz;
                     this.news_state.tz_dropdown_open = false;
-                    this.save_chart_state();
-                    cx.notify();
-                }
-                news_view::NewsAction::ToggleLagos => {
-                    this.news_state.prefs.show_lagos = !this.news_state.prefs.show_lagos;
-                    this.save_chart_state();
-                    cx.notify();
-                }
-                news_view::NewsAction::ToggleBerlin => {
-                    this.news_state.prefs.show_berlin = !this.news_state.prefs.show_berlin;
                     this.save_chart_state();
                     cx.notify();
                 }
@@ -6091,11 +6139,14 @@ impl BajangApp {
                 }
                 news_view::NewsAction::Refresh => {
                     this.news_state.tz_dropdown_open = false;
+                    this.news_state.sessions_dropdown_open = false;
                     this.trigger_news_fetch(true, cx);
+                    this.trigger_eco_fetch(true, cx);
                 }
                 news_view::NewsAction::FocusSearch => {
                     this.news_state.search_focused = true;
                     this.news_state.tz_dropdown_open = false;
+                    this.news_state.sessions_dropdown_open = false;
                     cx.notify();
                 }
                 news_view::NewsAction::ClearSearch => {
