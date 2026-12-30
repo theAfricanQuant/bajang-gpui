@@ -169,8 +169,14 @@ pub fn pin_hl_to_store(store: &mut DrawingStore, ctx: &mut DrillContext) -> bool
         return false;
     }
     let state = store.active_mut(&ctx.symbol);
-    let h = Drawing::HLine { price: ctx.high };
-    let l = Drawing::HLine { price: ctx.low };
+    let h = Drawing::HLine {
+        price: ctx.high,
+        start_ts: Some(ctx.source_open_ts),
+    };
+    let l = Drawing::HLine {
+        price: ctx.low,
+        start_ts: Some(ctx.source_open_ts),
+    };
     if !state.items.contains(&h) {
         state.items.push(h);
     }
@@ -328,8 +334,14 @@ mod tests {
         assert_eq!(
             store.active("XAUUSD").items,
             vec![
-                Drawing::HLine { price: 3612.40 },
-                Drawing::HLine { price: 3568.10 },
+                Drawing::HLine {
+                    price: 3612.40,
+                    start_ts: Some(1_700_000_000),
+                },
+                Drawing::HLine {
+                    price: 3568.10,
+                    start_ts: Some(1_700_000_000),
+                },
             ]
         );
         // Second call is a no-op.

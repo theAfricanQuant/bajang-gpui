@@ -23,7 +23,11 @@ pub enum Drawing {
     Box { p1: DrawingPoint, p2: DrawingPoint },
     Trendline { p1: DrawingPoint, p2: DrawingPoint },
     VLine { timestamp: i64 },
-    HLine { price: f64 },
+    HLine {
+        price: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_ts: Option<i64>,
+    },
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragHandle {
@@ -58,7 +62,10 @@ impl DrawingState {
                 self.pending = None;
             }
             DrawingTool::HLine => {
-                self.items.push(Drawing::HLine { price: point.price });
+                self.items.push(Drawing::HLine {
+                    price: point.price,
+                    start_ts: None,
+                });
                 self.pending = None;
             }
             DrawingTool::Box | DrawingTool::Trendline | DrawingTool::Measure => {
@@ -145,9 +152,18 @@ where
                     return Some((i, DragHandle::Body));
                 }
             }
-            Drawing::HLine { price } => {
+            Drawing::HLine { price, start_ts } => {
                 let Some(y) = price_y(*price) else { continue };
-                if target.0 >= x_bounds.0 && target.0 <= x_bounds.1 && (target.1 - y).abs() <= 6.0 {
+                let left = start_ts
+                    .and_then(|ts| {
+                        map(DrawingPoint {
+                            timestamp: ts,
+                            price: *price,
+                        })
+                        .map(|p| p.0.max(x_bounds.0))
+                    })
+                    .unwrap_or(x_bounds.0);
+                if target.0 >= left && target.0 <= x_bounds.1 && (target.1 - y).abs() <= 6.0 {
                     return Some((i, DragHandle::Body));
                 }
             }
@@ -167,7 +183,7 @@ where
 
 pub fn apply_drag(drawing: &mut Drawing, handle: DragHandle, from: DrawingPoint, to: DrawingPoint) {
     match drawing {
-        Drawing::HLine { price } => *price = to.price,
+        Drawing::HLine { price, .. } => *price = to.price,
         Drawing::VLine { timestamp } => *timestamp = to.timestamp,
         Drawing::Box { p1, p2 } | Drawing::Trendline { p1, p2 } => match handle {
             DragHandle::P1 => *p1 = to,
@@ -379,9 +395,15 @@ mod tests {
     #[test]
     fn migrate_legacy_keys_merges_per_symbol_and_isolates_tickers() {
         let mut store = DrawingStore::default();
-        let hline = Drawing::HLine { price: 2500.0 };
+        let hline = Drawing::HLine {
+            price: 2500.0,
+            start_ts: None,
+        };
         let vline = Drawing::VLine { timestamp: 1_800 };
-        let us_hline = Drawing::HLine { price: 5800.0 };
+        let us_hline = Drawing::HLine {
+            price: 5800.0,
+            start_ts: None,
+        };
         store.by_key.insert(
             "XAUUSD|5m".into(),
             DrawingState {
@@ -434,7 +456,10 @@ mod tests {
     #[test]
     fn undo_clears_pending_point() {
         let mut state = DrawingState::default();
-        state.items.push(Drawing::HLine { price: 1. });
+        state.items.push(Drawing::HLine {
+            price: 1.,
+            start_ts: None,
+        });
         state.selected = Some(0);
         state.undo_last();
         assert_eq!(state.selected, None);
@@ -477,7 +502,10 @@ mod tests {
         let map = |p: DrawingPoint| Some((p.timestamp as f32 * 10., p.price as f32 * 10.));
         let mut state = DrawingState {
             items: vec![
-                Drawing::HLine { price: 2. },
+                Drawing::HLine {
+                    price: 2.,
+                    start_ts: None,
+                },
                 Drawing::VLine { timestamp: 10 },
                 Drawing::Trendline { p1: a, p2: b },
                 Drawing::Box { p1: a, p2: b },
@@ -528,7 +556,10 @@ mod tests {
         .is_none());
         assert_eq!(
             hit_test(
-                &[Drawing::HLine { price: 2. }],
+                &[Drawing::HLine {
+                    price: 2.,
+                    start_ts: None,
+                }],
                 (140., 20.),
                 |_| None,
                 |p| Some(p as f32 * 10.),
@@ -546,7 +577,13 @@ mod tests {
                 price: 7.,
             },
         );
-        assert_eq!(state.items[0], Drawing::HLine { price: 7. });
+        assert_eq!(
+            state.items[0],
+            Drawing::HLine {
+                price: 7.,
+                start_ts: None,
+            }
+        );
         apply_drag(
             &mut state.items[1],
             DragHandle::Body,
@@ -592,5 +629,24 @@ mod tests {
         assert!(measure_summary("SPY", p(0.), p(1.), 3).contains("+0.00%"));
         assert!(measure_summary("SPY", p(f64::NAN), p(1.), 3).contains("+0.00%"));
         assert_eq!(tick_size_and_unit("GCO"), (0.01, "ticks"));
+    }
+    #[test]
+    fn legacy_hline_without_start_ts_deserializes() {
+        let json = r#"{"HLine":{"price":2512.5}}"#;
+        let parsed: Drawing = serde_json::from_str(json).expect("legacy HLine deserializes");
+        assert_eq!(
+            parsed,
+            Drawing::HLine {
+                price: 2512.5,
+                start_ts: None,
+            }
+        );
+        let anchored = Drawing::HLine {
+            price: 2512.5,
+            start_ts: Some(1_700_000_000),
+        };
+        let encoded = serde_json::to_string(&anchored).unwrap();
+        let roundtrip: Drawing = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(roundtrip, anchored);
     }
 }

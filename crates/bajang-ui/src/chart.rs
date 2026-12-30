@@ -3519,9 +3519,34 @@ pub fn render_chart_panel<V: 'static>(
                             }
                         }
                     }
-                    Drawing::HLine { price } if price.is_finite() => {
+                    Drawing::HLine { price, start_ts } if price.is_finite() => {
+                        let start_x = match start_ts {
+                            None => Some(plot_left),
+                            Some(ts) => match (visible_bars.first(), visible_bars.last()) {
+                                (Some(first), Some(last)) => {
+                                    let step = if visible_bars.len() >= 2 {
+                                        (last.timestamp.saturating_sub(first.timestamp)
+                                            / (visible_bars.len() as i64 - 1))
+                                            .max(1)
+                                    } else {
+                                        300
+                                    };
+                                    if ts < first.timestamp {
+                                        Some(plot_left)
+                                    } else if ts >= last.timestamp.saturating_add(step) {
+                                        None
+                                    } else {
+                                        drawing_x(ts)
+                                    }
+                                }
+                                _ => None,
+                            },
+                        };
+                        let Some(line_start_x) = start_x else {
+                            continue;
+                        };
                         let y = scale.price_to_y(price);
-                        for xx in (plot_left as i32..(plot_left + plot_width) as i32).step_by(9) {
+                        for xx in (line_start_x as i32..(plot_left + plot_width) as i32).step_by(9) {
                             window.paint_quad(fill(
                                 Bounds::new(point(px(xx as f32), px(y)), size(px(5.0), px(1.5))),
                                 drawing_color,
@@ -3539,7 +3564,7 @@ pub fn render_chart_panel<V: 'static>(
                             TEXT,
                         );
                         if drawings_for_canvas.selected == Some(drawing_idx) {
-                            let x = plot_left + plot_width / 2.;
+                            let x = (line_start_x + plot_left + plot_width) / 2.;
                             window.paint_quad(fill(
                                 Bounds::new(point(px(x - 3.), px(y - 3.)), size(px(6.), px(6.))),
                                 c(0xffffff),
@@ -6723,9 +6748,21 @@ mod tests {
         assert!(chart.switch_timeframe(Timeframe::H1));
         assert!(chart.drill_context.is_some());
 
-        // Pin H/L writes into DrawingStore and prevents duplicates.
+        // Pin H/L writes UTC-anchored lines into DrawingStore and prevents duplicates.
         assert!(chart.pin_drill_hl());
-        assert_eq!(chart.drawings.active(&sym).items.len(), 2);
+        assert_eq!(
+            chart.drawings.active(&sym).items,
+            vec![
+                Drawing::HLine {
+                    price: target_bar.high,
+                    start_ts: Some(target_bar.timestamp),
+                },
+                Drawing::HLine {
+                    price: target_bar.low,
+                    start_ts: Some(target_bar.timestamp),
+                },
+            ]
+        );
         assert!(!chart.pin_drill_hl());
         assert_eq!(chart.drawings.active(&sym).items.len(), 2);
 
