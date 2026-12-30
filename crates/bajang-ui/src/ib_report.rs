@@ -94,36 +94,61 @@ pub struct HorizontalBarSpec {
     pub color: Rgba,
 }
 
-/// Builds the 5 ordered post-break retest bars for Report #2.
+/// Builds the 6 ordered post-break retest bars for Report #2.
 ///
-/// Labels are strictly anchored from `IBL = 0` up to `IBH = 1`:
-/// - `BreakSide::Up`:   `No Retest`, `IBH`, `0.75`, `0.50`, `0.25`
-/// - `BreakSide::Down`: `No Retest`, `IBL`, `0.25`, `0.50`, `0.75`
+/// The top-to-bottom spatial order is strictly fixed across ALL 4 scenarios:
+/// `No Retest`, `IBH`, `0.75`, `0.50`, `0.25`, `IBL`.
+///
+/// The broken edge is highlighted: `IBH` in Green (`UP_FG`) on `BreakSide::Up`,
+/// `IBL` in Maroon (`MAROON`) on `BreakSide::Down`.
 pub fn build_retest_bars(
     bucket: RetestExtensionBucket,
     break_side: BreakSide,
-) -> [HorizontalBarSpec; 5] {
-    let (edge_label, shallow_label, deep_label) = match break_side {
-        BreakSide::Up => ("IBH", "0.75", "0.25"),
-        BreakSide::Down => ("IBL", "0.25", "0.75"),
-    };
+) -> [HorizontalBarSpec; 6] {
+    let (ibh_count, ibh_pct, ibh_color, q75_count, q75_pct, q25_count, q25_pct, ibl_count, ibl_pct, ibl_color) =
+        match break_side {
+            BreakSide::Up => (
+                bucket.retest_100,
+                bucket.retest_100_pct(),
+                UP_FG,
+                bucket.retest_75,
+                bucket.retest_75_pct(),
+                bucket.retest_25,
+                bucket.retest_25_pct(),
+                bucket.retest_opposite,
+                bucket.retest_opposite_pct(),
+                MUTED,
+            ),
+            BreakSide::Down => (
+                bucket.retest_opposite,
+                bucket.retest_opposite_pct(),
+                MUTED,
+                bucket.retest_25,
+                bucket.retest_25_pct(),
+                bucket.retest_75,
+                bucket.retest_75_pct(),
+                bucket.retest_100,
+                bucket.retest_100_pct(),
+                MAROON,
+            ),
+        };
     [
         HorizontalBarSpec {
             label: "No Retest",
             count: bucket.no_retest,
             pct: bucket.no_retest_pct(),
-            color: UP_FG,
+            color: MUTED,
         },
         HorizontalBarSpec {
-            label: edge_label,
-            count: bucket.retest_100,
-            pct: bucket.retest_100_pct(),
-            color: ACCENT,
+            label: "IBH",
+            count: ibh_count,
+            pct: ibh_pct,
+            color: ibh_color,
         },
         HorizontalBarSpec {
-            label: shallow_label,
-            count: bucket.retest_75,
-            pct: bucket.retest_75_pct(),
+            label: "0.75",
+            count: q75_count,
+            pct: q75_pct,
             color: SCREENED_FG,
         },
         HorizontalBarSpec {
@@ -133,10 +158,16 @@ pub fn build_retest_bars(
             color: WARN_FG,
         },
         HorizontalBarSpec {
-            label: deep_label,
-            count: bucket.retest_25,
-            pct: bucket.retest_25_pct(),
+            label: "0.25",
+            count: q25_count,
+            pct: q25_pct,
             color: DOWN_FG,
+        },
+        HorizontalBarSpec {
+            label: "IBL",
+            count: ibl_count,
+            pct: ibl_pct,
+            color: ibl_color,
         },
     ]
 }
@@ -1857,6 +1888,11 @@ fn render_retest_extension_view(
         "Cumulative hit rate after break bar",
         &retest_bars,
         bucket.total,
+        Some(match selected_scenario.break_side() {
+            BreakSide::Up => "IBH",
+            BreakSide::Down => "IBL",
+        }),
+        true,
     );
     let right_panel = render_horizontal_bar_panel(
         "ib-retest-right-panel",
@@ -1864,6 +1900,8 @@ fn render_retest_extension_view(
         "Cumulative hit rate after break bar",
         &ext_bars,
         bucket.total,
+        None,
+        false,
     );
 
     div()
@@ -1931,6 +1969,8 @@ fn render_horizontal_bar_panel(
     subtitle: &'static str,
     bars: &[HorizontalBarSpec],
     total: usize,
+    highlight_label: Option<&'static str>,
+    separate_first_row: bool,
 ) -> gpui::Stateful<Div> {
     let mut panel = div()
         .id(id)
@@ -1975,7 +2015,9 @@ fn render_horizontal_bar_panel(
         );
     }
 
-    for spec in bars {
+    for (idx, spec) in bars.iter().enumerate() {
+        let is_highlighted = highlight_label == Some(spec.label);
+        let is_summary = separate_first_row && idx == 0;
         let clamped_pct = if spec.pct.is_finite() {
             spec.pct.clamp(0.0, 100.0) as f32
         } else {
@@ -2000,7 +2042,18 @@ fn render_horizontal_bar_panel(
                                 .flex_row()
                                 .items_center()
                                 .gap_1p5()
-                                .text_color(TEXT)
+                                .font_weight(if is_highlighted {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_highlighted {
+                                    spec.color
+                                } else if is_summary {
+                                    MUTED
+                                } else {
+                                    TEXT
+                                })
                                 .child(div().w(px(8.0)).h(px(8.0)).rounded_sm().bg(spec.color))
                                 .child(spec.label),
                         )
@@ -2032,6 +2085,9 @@ fn render_horizontal_bar_panel(
                         ),
                 ),
         );
+        if is_summary {
+            panel = panel.child(div().w_full().h(px(1.0)).my_0p5().bg(BORDER));
+        }
     }
 
     panel
@@ -2696,17 +2752,27 @@ mod tests {
             retest_75: 6,
             retest_50: 4,
             retest_25: 1,
+            retest_opposite: 1,
             ext_05: 7,
             ext_10: 5,
             ext_15: 3,
             ext_20: 1,
         };
+        let expected_labels = ["No Retest", "IBH", "0.75", "0.50", "0.25", "IBL"];
+        for scenario in RetestScenario::ALL {
+            let rows = build_retest_bars(bucket, scenario.break_side());
+            assert_eq!(rows.map(|b| b.label), expected_labels);
+        }
+
         let retest_up = build_retest_bars(bucket, BreakSide::Up);
-        assert_eq!(
-            retest_up.map(|b| b.label),
-            ["No Retest", "IBH", "0.75", "0.50", "0.25"]
-        );
-        assert_eq!(retest_up[0].color, UP_FG);
+        assert_eq!(retest_up[0].color, MUTED);
+        assert_eq!(retest_up[1].color, UP_FG);
+        assert_eq!(retest_up[1].count, 8);
+        assert_eq!(retest_up[2].count, 6);
+        assert_eq!(retest_up[3].count, 4);
+        assert_eq!(retest_up[4].count, 1);
+        assert_eq!(retest_up[5].count, 1);
+        assert_eq!(retest_up[5].color, MUTED);
         assert_eq!(
             format_bar_value(retest_up[0].pct, retest_up[0].count),
             "20.0% (2)"
@@ -2724,11 +2790,14 @@ mod tests {
         );
 
         let retest_down = build_retest_bars(bucket, BreakSide::Down);
-        assert_eq!(
-            retest_down.map(|b| b.label),
-            ["No Retest", "IBL", "0.25", "0.50", "0.75"]
-        );
-        assert_eq!(retest_down[0].color, UP_FG);
+        assert_eq!(retest_down[0].color, MUTED);
+        assert_eq!(retest_down[1].color, MUTED);
+        assert_eq!(retest_down[1].count, 1);
+        assert_eq!(retest_down[2].count, 1);
+        assert_eq!(retest_down[3].count, 4);
+        assert_eq!(retest_down[4].count, 6);
+        assert_eq!(retest_down[5].count, 8);
+        assert_eq!(retest_down[5].color, MAROON);
 
         let exts_down = build_extension_bars(bucket, BreakSide::Down);
         assert_eq!(
@@ -2886,13 +2955,74 @@ mod tests {
         let b = report.bucket(IbFormationOrder::HighFirst, BreakSide::Down);
         assert_eq!(b.total, 1);
         let retest = build_retest_bars(b, BreakSide::Down);
-        assert_eq!(retest[1].label, "IBL");
-        assert_eq!(retest[1].count, 1);
-        assert_eq!(retest[2].label, "0.25");
-        assert_eq!(retest[2].count, 1);
-        assert_eq!(retest[3].label, "0.50");
-        assert_eq!(retest[3].count, 0);
-        assert_eq!(retest[4].label, "0.75");
-        assert_eq!(retest[4].count, 0);
+        assert_eq!(
+            retest.map(|r| r.label),
+            ["No Retest", "IBH", "0.75", "0.50", "0.25", "IBL"]
+        );
+        assert_eq!(retest[1].count, 0); // IBH opposite edge not touched
+        assert_eq!(retest[2].count, 0); // 0.75 (107.5) not touched
+        assert_eq!(retest[3].count, 0); // 0.50 (105.0) not touched
+        assert_eq!(retest[4].count, 1); // 0.25 (102.5) touched
+        assert_eq!(retest[5].count, 1); // IBL (100.0) broken edge touched
+    }
+
+    #[test]
+    fn fixed_spatial_rows_populate_exact_opposite_edge_wick_touches() {
+        let day_ts = |y: i64, m: i64, d: i64, h: i64, mi: i64| -> i64 {
+            let y = if m <= 2 { y - 1 } else { y };
+            let era = (if y >= 0 { y } else { y - 399 }) / 400;
+            let yoe = y - era * 400;
+            let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            (era * 146097 + doe - 719468) * 86_400 + h * 3600 + mi * 60
+        };
+        let bar = |t: i64, h: f64, l: f64, c: f64| OhlcvBar {
+            timestamp: t,
+            open: c,
+            high: h,
+            low: l,
+            close: c,
+            volume: 0.0,
+        };
+        // Mon (Up Break, LowFirst): IB = [100, 110], breaks up (close=112),
+        // then wicks down to 99.5 (below IBL=100) while closing at 104 (NOT a ByClose double break).
+        // Tue (Down Break, HighFirst): IB = [100, 110], breaks down (close=98),
+        // then wicks up to 110.5 (above IBH=110) while closing at 106 (NOT a ByClose double break).
+        let bars = vec![
+            bar(day_ts(2026, 1, 5, 14, 30), 106.0, 100.0, 104.0),
+            bar(day_ts(2026, 1, 5, 14, 35), 110.0, 104.0, 108.0),
+            bar(day_ts(2026, 1, 5, 14, 40), 113.0, 109.0, 112.0),
+            bar(day_ts(2026, 1, 5, 14, 45), 108.0, 99.5, 104.0),
+            bar(day_ts(2026, 1, 6, 14, 30), 110.0, 104.0, 106.0),
+            bar(day_ts(2026, 1, 6, 14, 35), 106.0, 100.0, 102.0),
+            bar(day_ts(2026, 1, 6, 14, 40), 101.0, 97.0, 98.0),
+            bar(day_ts(2026, 1, 6, 14, 45), 110.5, 101.0, 106.0),
+        ];
+        let report = compute_ib_retest_extension_report_for_weekdays(
+            &bars,
+            IbSession::NewYork,
+            2,
+            BreakRule::ByClose,
+            &[true; 5],
+        );
+
+        let expected = ["No Retest", "IBH", "0.75", "0.50", "0.25", "IBL"];
+        let up = build_retest_bars(
+            report.bucket(IbFormationOrder::LowFirst, BreakSide::Up),
+            BreakSide::Up,
+        );
+        assert_eq!(up.map(|r| r.label), expected);
+        assert_eq!(up.map(|r| r.count), [0, 1, 1, 1, 1, 1]);
+        assert_eq!(up[1].color, UP_FG);
+        assert_eq!(up[5].color, MUTED);
+
+        let down = build_retest_bars(
+            report.bucket(IbFormationOrder::HighFirst, BreakSide::Down),
+            BreakSide::Down,
+        );
+        assert_eq!(down.map(|r| r.label), expected);
+        assert_eq!(down.map(|r| r.count), [0, 1, 1, 1, 1, 1]);
+        assert_eq!(down[1].color, MUTED);
+        assert_eq!(down[5].color, MAROON);
     }
 }
