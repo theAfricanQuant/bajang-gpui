@@ -5988,8 +5988,9 @@ impl BajangApp {
         if force_refresh {
             self.news_state.cache.clear();
         } else if let Some(cached) = self.news_state.cache.get(group) {
-            self.news_state.loading = false;
-            self.news_state.snapshot = Some(cached);
+            self.news_state.fetch_gen = self.news_state.fetch_gen.wrapping_add(1);
+            let gen = self.news_state.fetch_gen;
+            self.news_state.apply_snapshot(gen, cached);
             cx.notify();
             return;
         }
@@ -6084,8 +6085,7 @@ impl BajangApp {
                     cx.notify();
                 }
                 news_view::NewsAction::SelectGroup(group) => {
-                    this.news_state.active_group = group;
-                    this.news_state.tz_dropdown_open = false;
+                    this.news_state.select_group(group);
                     this.ensure_news_loaded(cx);
                     cx.notify();
                 }

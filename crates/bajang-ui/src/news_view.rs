@@ -105,9 +105,18 @@ impl NewsViewState {
         }
     }
 
+    /// Switch the active news group, invalidating any in-flight fetch generation
+    /// and clearing `loading` so the new group can fetch immediately.
+    pub fn select_group(&mut self, group: NewsGroup) {
+        self.active_group = group;
+        self.tz_dropdown_open = false;
+        self.fetch_gen = self.fetch_gen.wrapping_add(1);
+        self.loading = false;
+    }
+
     /// Apply the result of a background fetch if its generation is still current.
     pub fn apply_snapshot(&mut self, gen: u64, snapshot: NewsSnapshot) {
-        if gen != self.fetch_gen {
+        if gen != self.fetch_gen || snapshot.group != self.active_group {
             return;
         }
         self.loading = false;
@@ -1134,5 +1143,57 @@ mod tests {
         assert_eq!(session_tz_badge(SessionId::NewYork, summer), "ET");
         assert_eq!(session_tz_badge(SessionId::Lagos, summer), "WAT");
         assert_eq!(session_tz_badge(SessionId::Berlin, summer), "CEST");
+    }
+
+    #[test]
+    fn select_group_invalidates_inflight_generation_and_drops_stale_snapshot() {
+        let mut state = NewsViewState::new(NewsPrefs::default());
+        assert_eq!(state.active_group, NewsGroup::All);
+        assert_eq!(state.fetch_gen, 0);
+
+        // Simulate starting a fetch for All.
+        state.fetch_gen = state.fetch_gen.wrapping_add(1);
+        let stale_gen = state.fetch_gen;
+        state.loading = true;
+
+        // User switches to Econ while All is still in flight.
+        state.select_group(NewsGroup::Econ);
+        assert_eq!(state.active_group, NewsGroup::Econ);
+        assert!(!state.loading, "loading guard must clear so Econ fetches immediately");
+        assert!(state.fetch_gen > stale_gen);
+
+        // Stale All snapshot arrives late and must be ignored.
+        let stale_all = NewsSnapshot {
+            group: NewsGroup::All,
+            items: vec![sample_item("Old All headline", "Bloomberg", Some(100))],
+            fetched_at_utc: 100,
+            used_fallback: false,
+            failed_sources: vec![],
+        };
+        state.apply_snapshot(stale_gen, stale_all);
+        assert!(state.snapshot.is_none());
+
+        // New Econ fetch completes and updates snapshot cleanly.
+        let econ_gen = state.fetch_gen;
+        let fresh_econ = NewsSnapshot {
+            group: NewsGroup::Econ,
+            items: vec![sample_item("CPI beats forecast", "WSJ", Some(200))],
+            fetched_at_utc: 200,
+            used_fallback: false,
+            failed_sources: vec![],
+        };
+        state.apply_snapshot(econ_gen, fresh_econ.clone());
+        assert_eq!(state.snapshot.as_ref(), Some(&fresh_econ));
+
+        // Even another stale Econ snapshot with an old generation is dropped.
+        let older_econ = NewsSnapshot {
+            group: NewsGroup::Econ,
+            items: vec![sample_item("Stale Econ headline", "CNBC", Some(50))],
+            fetched_at_utc: 50,
+            used_fallback: false,
+            failed_sources: vec![],
+        };
+        state.apply_snapshot(stale_gen, older_econ);
+        assert_eq!(state.snapshot.as_ref(), Some(&fresh_econ));
     }
 }
