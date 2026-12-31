@@ -23,11 +23,17 @@ use bajang_core::stretch::{
 };
 use bajang_core::studies::{Outcome, Study};
 use bajang_core::vwap::{compute_session_vwap, VwapAnchor, VwapResult};
-use bajang_data::catalog::{infer_asset_class, is_yahoo_allowed};
+use bajang_data::binance::{
+    default_binance_watchlist, normalize_binance_symbol, sync_binance_to_parquet,
+};
+use bajang_data::catalog::{
+    default_data_root, infer_asset_class, is_yahoo_allowed, parquet_path_for, DataProvider,
+};
 use bajang_data::fortress::{
     bars_have_volume, discover_fortress_assets, fortress_asset_stem, load_fortress_bars,
     resample_bars, resolve_fortress_parquet_path, resolve_fortress_updater_bin, StatsWindow,
 };
+use bajang_data::oanda::read_bars_parquet;
 use bajang_data::yahoo::fetch_yahoo_bars;
 use bajang_data::{Bar, Timeframe};
 use gpui::prelude::*;
@@ -144,10 +150,59 @@ pub const STARTER_YAHOO_SYMBOLS: &[(&str, &str)] = &[
     ("META", "Meta"),
 ];
 
+/// Fast initial history window for first-time Binance M5 sync (~10 days / ~2,880 bars).
+pub const BINANCE_INITIAL_LOOKBACK_MS: i64 = 10 * 86_400 * 1_000;
+/// Maximum pagination requests for initial fast Binance sync.
+pub const BINANCE_INITIAL_MAX_PAGES: usize = 3;
+/// Maximum pagination requests for explicit manual Binance sync.
+pub const BINANCE_SYNC_MAX_PAGES: usize = 10;
+/// HTTP request timeout in milliseconds for Binance public kline requests.
+pub const BINANCE_REQUEST_TIMEOUT_MS: u64 = 15_000;
+
+/// Human-readable display label for a default Binance watchlist symbol.
+pub fn binance_symbol_label(symbol: &str) -> &'static str {
+    match symbol.trim().to_ascii_uppercase().as_str() {
+        "BTCUSDT" => "Bitcoin",
+        "ETHUSDT" => "Ethereum",
+        "SOLUSDT" => "Solana",
+        "BNBUSDT" => "BNB",
+        "XRPUSDT" => "XRP",
+        "ADAUSDT" => "Cardano",
+        "DOGEUSDT" => "Dogecoin",
+        "AVAXUSDT" => "Avalanche",
+        "LINKUSDT" => "Chainlink",
+        "DOTUSDT" => "Polkadot",
+        _ => "Crypto",
+    }
+}
+
+/// Return `true` when `symbol` matches an entry in [`default_binance_watchlist`] (case-insensitive).
+pub fn is_binance_watchlist_symbol(symbol: &str) -> bool {
+    let trimmed = symbol.trim();
+    default_binance_watchlist()
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(trimmed))
+}
+
+/// Resolve the canonical local Parquet path for a Binance M5 symbol:
+/// `<data_root>/binance/m5/<symbol_lower>_m5.parquet`.
+pub fn resolve_binance_parquet_path(
+    data_root: &std::path::Path,
+    symbol: &str,
+) -> std::path::PathBuf {
+    parquet_path_for(
+        data_root,
+        DataProvider::Binance,
+        "m5",
+        &normalize_binance_symbol(symbol),
+    )
+}
+
 /// Result of resolving a symbol submitted via the Manual Chart ticker search box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TickerSubmitResult {
     Fortress { index: usize, symbol: String },
+    Binance { symbol: String },
     Yahoo { symbol: String, added: bool },
     Blocked(String),
     Empty,
@@ -159,6 +214,7 @@ pub enum TickerDropdownAction {
     FocusSearch,
     SubmitQuery,
     SelectYahoo(String),
+    SelectBinance(String),
     RemoveCustomYahoo(String),
 }
 
@@ -206,8 +262,22 @@ pub fn filter_yahoo_symbols(custom: &[String], query: &str) -> Vec<(String, Stri
     out
 }
 
+/// Filter default Binance watchlist symbols by case-insensitive substring match
+/// against ticker or display label.
+pub fn filter_binance_symbols(query: &str) -> Vec<&'static str> {
+    let q = query.trim().to_ascii_lowercase();
+    default_binance_watchlist()
+        .into_iter()
+        .filter(|&sym| {
+            q.is_empty()
+                || sym.to_ascii_lowercase().contains(&q)
+                || binance_symbol_label(sym).to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
 /// Return the uppercased query when it is non-empty and does not exactly match
-/// any Fortress preset, starter Yahoo symbol, or custom Yahoo symbol.
+/// any Fortress preset, Binance watchlist symbol, starter Yahoo symbol, or custom Yahoo symbol.
 pub fn should_show_add_yahoo_row(
     query: &str,
     fortress_presets: &[SymbolPreset],
@@ -220,13 +290,14 @@ pub fn should_show_add_yahoo_row(
     let in_fortress = fortress_presets
         .iter()
         .any(|p| p.ticker.eq_ignore_ascii_case(&sym));
+    let in_binance = is_binance_watchlist_symbol(&sym);
     let in_starters = STARTER_YAHOO_SYMBOLS
         .iter()
         .any(|(s, _)| s.eq_ignore_ascii_case(&sym));
     let in_custom = custom_yahoo_symbols
         .iter()
         .any(|s| s.eq_ignore_ascii_case(&sym));
-    if in_fortress || in_starters || in_custom {
+    if in_fortress || in_binance || in_starters || in_custom {
         None
     } else {
         Some(sym)
@@ -236,6 +307,7 @@ pub fn should_show_add_yahoo_row(
 /// Resolve a submitted ticker query from the Manual Chart dropdown.
 ///
 /// - Exact match in `fortress_presets` routes directly to Fortress.
+/// - Exact match in `default_binance_watchlist()` routes directly to Binance.
 /// - FX/Metal/CFD symbols blocked by the Yahoo guard return a clear inline error.
 /// - Valid Stock/ETF/Future/Index/Crypto symbols route to Yahoo and are appended
 ///   to `custom_yahoo_symbols` when not already in starters or custom list.
@@ -257,6 +329,9 @@ pub fn resolve_ticker_submit(
             index,
             symbol: preset.ticker.clone(),
         };
+    }
+    if is_binance_watchlist_symbol(&sym) {
+        return TickerSubmitResult::Binance { symbol: sym };
     }
     let class = infer_asset_class(&sym);
     if !is_yahoo_allowed(class) {
@@ -978,6 +1053,7 @@ pub fn fixture_bars_from_study(study: &Study, tf: Timeframe) -> Vec<Bar> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataSource {
     Fortress,
+    Binance,
     Yahoo,
     OfflineFixture,
 }
@@ -987,6 +1063,7 @@ pub fn source_badge_label(source: DataSource, has_volume: bool) -> &'static str 
     match source {
         DataSource::Fortress if has_volume => "Fortress M5 · Vol",
         DataSource::Fortress => "Fortress M5",
+        DataSource::Binance => "Binance M5 · Vol",
         DataSource::Yahoo => "Yahoo",
         DataSource::OfflineFixture => "Offline fixture",
     }
@@ -995,11 +1072,18 @@ pub fn source_badge_label(source: DataSource, has_volume: bool) -> &'static str 
 impl DataSource {
     pub fn badge_colors(self) -> (Rgba, Rgba) {
         match self {
-            DataSource::Fortress => (NEUTRAL_BG, UP_FG),
+            DataSource::Fortress | DataSource::Binance => (NEUTRAL_BG, UP_FG),
             DataSource::Yahoo => (SCREENED_BG, SCREENED_FG),
             DataSource::OfflineFixture => (WARN_BG, WARN_FG),
         }
     }
+}
+
+fn now_epoch_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 pub enum FetchOutcome {
@@ -1018,6 +1102,45 @@ pub enum FetchOutcome {
 
 /// Runs synchronously on a background thread (never on the UI thread).
 pub fn fetch_bars_task(symbol: String, tf: Timeframe, _force_refresh: bool) -> FetchOutcome {
+    if is_binance_watchlist_symbol(&symbol) {
+        let data_root = default_data_root();
+        let path = resolve_binance_parquet_path(&data_root, &symbol);
+        if !path.is_file() {
+            let start_ms = now_epoch_ms().saturating_sub(BINANCE_INITIAL_LOOKBACK_MS);
+            if let Err(err) = sync_binance_to_parquet(
+                &data_root,
+                &symbol,
+                "5m",
+                "m5",
+                Some(start_ms),
+                BINANCE_INITIAL_MAX_PAGES,
+                BINANCE_REQUEST_TIMEOUT_MS,
+            ) {
+                return FetchOutcome::Failed {
+                    message: format!("Binance sync failed for {symbol}: {err}"),
+                    rate_limited: err.contains("429"),
+                };
+            }
+        }
+        return match read_bars_parquet(&path) {
+            Ok(raw_m5) if !raw_m5.is_empty() => FetchOutcome::Bars {
+                bars: resample_bars(&raw_m5, tf),
+                raw_m5: Some(raw_m5),
+                source: DataSource::Binance,
+                note: None,
+                is_error: false,
+            },
+            Ok(_) => FetchOutcome::Failed {
+                message: format!("Binance dataset empty for {symbol}"),
+                rate_limited: false,
+            },
+            Err(err) => FetchOutcome::Failed {
+                message: format!("Binance data unavailable: {err}"),
+                rate_limited: false,
+            },
+        };
+    }
+
     let class = infer_asset_class(&symbol);
     let has_fortress = resolve_fortress_parquet_path(&symbol, None)
         .is_some_and(|p| p.is_file());
@@ -1058,7 +1181,7 @@ pub fn fetch_bars_task(symbol: String, tf: Timeframe, _force_refresh: bool) -> F
 
 /// Outcome of a non-blocking Manual Chart `Sync` action.
 pub enum SyncOutcome {
-    /// Local Fortress/Dukascopy dataset was synced; caller should reload bars.
+    /// Local Fortress/Dukascopy or Binance dataset was synced; caller should reload bars.
     Synced(String),
     /// Symbol is Yahoo-routed; caller should trigger a Yahoo refresh directly.
     RefreshYahoo,
@@ -1068,6 +1191,26 @@ pub enum SyncOutcome {
 
 /// Runs synchronously on a background thread (never on the UI thread).
 pub fn sync_symbol_task(symbol: String) -> SyncOutcome {
+    if is_binance_watchlist_symbol(&symbol) {
+        let data_root = default_data_root();
+        let start_ms = now_epoch_ms().saturating_sub(BINANCE_INITIAL_LOOKBACK_MS);
+        return match sync_binance_to_parquet(
+            &data_root,
+            &symbol,
+            "5m",
+            "m5",
+            Some(start_ms),
+            BINANCE_SYNC_MAX_PAGES,
+            BINANCE_REQUEST_TIMEOUT_MS,
+        ) {
+            Ok(summary) => SyncOutcome::Synced(format!(
+                "Synced {symbol} ({} bars)",
+                summary.total_bars
+            )),
+            Err(err) => SyncOutcome::Failed(err),
+        };
+    }
+
     let class = infer_asset_class(&symbol);
     let has_fortress = resolve_fortress_parquet_path(&symbol, None).is_some();
     if !has_fortress && is_yahoo_allowed(class) {
@@ -1152,6 +1295,7 @@ pub struct ChartState {
     pub show_drawings: bool,
     pub symbol_index: usize,
     pub active_yahoo_symbol: Option<String>,
+    pub active_binance_symbol: Option<String>,
     pub custom_yahoo_symbols: Vec<String>,
     pub ticker_search_query: String,
     pub ticker_search_focused: bool,
@@ -1812,6 +1956,7 @@ impl ChartState {
             show_drawings: true,
             symbol_index: default_symbol_idx,
             active_yahoo_symbol: None,
+            active_binance_symbol: None,
             custom_yahoo_symbols: Vec::new(),
             ticker_search_query: String::new(),
             ticker_search_focused: false,
@@ -1849,6 +1994,9 @@ impl ChartState {
     }
 
     pub fn active_symbol(&self) -> &str {
+        if let Some(sym) = self.active_binance_symbol.as_deref() {
+            return sym;
+        }
         if let Some(sym) = self.active_yahoo_symbol.as_deref() {
             return sym;
         }
@@ -1917,7 +2065,13 @@ impl ChartState {
         self.is_error = false;
         let symbol = self.active_symbol().to_string();
         let tf = self.timeframe;
-        self.status_message = Some(format!("Loading {symbol} · {}…", timeframe_label(tf)));
+        self.status_message = if self.active_binance_symbol.is_some()
+            && !resolve_binance_parquet_path(&default_data_root(), &symbol).is_file()
+        {
+            Some(format!("Syncing {symbol} from Binance…"))
+        } else {
+            Some(format!("Loading {symbol} · {}…", timeframe_label(tf)))
+        };
         (self.fetch_gen, symbol, tf)
     }
 
@@ -1977,8 +2131,15 @@ impl ChartState {
                 } else {
                     "Fetch failed"
                 };
+                let src_label = if self.active_binance_symbol.is_some() {
+                    "Binance"
+                } else if self.active_yahoo_symbol.is_some() {
+                    "Yahoo"
+                } else {
+                    "Fortress"
+                };
                 self.status_message = Some(format!(
-                    "Fortress {prefix}: {message} — showing Offline fixture built from {}.",
+                    "{src_label} {prefix}: {message} — showing Offline fixture built from {}.",
                     active_study.instrument
                 ));
             }
@@ -3316,11 +3477,12 @@ pub fn render_chart_panel<V: 'static>(
         .child(tf_pills)
         .child(controls);
 
-    // Grouped ticker dropdown: Search / + Symbol input + Fortress M5 + Stocks & ETFs (Yahoo)
+    // Grouped ticker dropdown: Search / + Symbol input + Fortress M5 + Stocks & ETFs (Yahoo) + Crypto (Binance)
     let symbol_chips = symbol_dropdown_open.then(|| {
         let query = state.ticker_search_query.clone();
         let filtered_fortress = filter_fortress_presets(&state.presets, &query);
         let filtered_yahoo = filter_yahoo_symbols(&state.custom_yahoo_symbols, &query);
+        let filtered_binance = filter_binance_symbols(&query);
         let add_row_sym =
             should_show_add_yahoo_row(&query, &state.presets, &state.custom_yahoo_symbols);
         let fortress_header = if state.source == DataSource::Fortress && has_volume {
@@ -3378,7 +3540,9 @@ pub fn render_chart_panel<V: 'static>(
                 .child(msg.clone())
         });
 
-        let no_matches = filtered_fortress.is_empty() && filtered_yahoo.is_empty();
+        let no_matches = filtered_fortress.is_empty()
+            && filtered_yahoo.is_empty()
+            && filtered_binance.is_empty();
         let on_add = on_ticker_action.clone();
         let has_add_row = add_row_sym.is_some();
         let add_row = add_row_sym.map(|sym| {
@@ -3421,7 +3585,9 @@ pub fn render_chart_panel<V: 'static>(
                     .child(fortress_header),
             );
             for (idx, preset) in filtered_fortress {
-                let active = state.active_yahoo_symbol.is_none() && idx == state.symbol_index;
+                let active = state.active_yahoo_symbol.is_none()
+                    && state.active_binance_symbol.is_none()
+                    && idx == state.symbol_index;
                 let cb = on_select_symbol.clone();
                 list = list.child(
                     div()
@@ -3461,10 +3627,11 @@ pub fn render_chart_panel<V: 'static>(
                     .child("STOCKS & ETFs · YAHOO"),
             );
             for (sym, label, is_custom) in filtered_yahoo {
-                let active = state
-                    .active_yahoo_symbol
-                    .as_deref()
-                    .is_some_and(|a| a.eq_ignore_ascii_case(&sym));
+                let active = state.active_binance_symbol.is_none()
+                    && state
+                        .active_yahoo_symbol
+                        .as_deref()
+                        .is_some_and(|a| a.eq_ignore_ascii_case(&sym));
                 let cb_select = on_ticker_action.clone();
                 let cb_remove = on_ticker_action.clone();
                 let sym_sel = sym.clone();
@@ -3532,6 +3699,55 @@ pub fn render_chart_panel<V: 'static>(
                     );
                 }
                 list = list.child(row);
+            }
+        }
+
+        if !filtered_binance.is_empty() {
+            list = list.child(
+                div()
+                    .px_2p5()
+                    .pt_2()
+                    .pb_0p5()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(MUTED)
+                    .child("CRYPTO · BINANCE"),
+            );
+            for sym in filtered_binance {
+                let active = state
+                    .active_binance_symbol
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(sym));
+                let cb_select = on_ticker_action.clone();
+                let label = binance_symbol_label(sym);
+                let sym_sel = sym.to_string();
+                list = list.child(
+                    div()
+                        .id(format!("chart-binance-{sym}"))
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .text_xs()
+                        .when(active, |el| {
+                            el.bg(ACCENT)
+                                .text_color(ACCENT_DARK)
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .when(!active, |el| {
+                            el.bg(CARD)
+                                .text_color(TEXT)
+                                .hover(|s| s.bg(ROW_ALT))
+                        })
+                        .child(format!("{sym} · {label}"))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cb_select(
+                                this,
+                                TickerDropdownAction::SelectBinance(sym_sel.clone()),
+                                cx,
+                            );
+                        })),
+                );
             }
         }
 
@@ -7292,6 +7508,18 @@ mod tests {
             source_badge_label(DataSource::Fortress, false),
             "Fortress M5"
         );
+        assert_eq!(
+            source_badge_label(DataSource::Binance, true),
+            "Binance M5 · Vol"
+        );
+        assert_eq!(
+            source_badge_label(DataSource::Binance, false),
+            "Binance M5 · Vol"
+        );
+        assert_eq!(
+            DataSource::Binance.badge_colors(),
+            DataSource::Fortress.badge_colors()
+        );
         assert_eq!(source_badge_label(DataSource::Yahoo, true), "Yahoo");
         assert_eq!(source_badge_label(DataSource::Yahoo, false), "Yahoo");
         assert_eq!(
@@ -8041,6 +8269,48 @@ mod tests {
         assert_eq!(
             should_show_add_yahoo_row(" amd ", &presets, &custom),
             Some("AMD".into())
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn binance_dropdown_filters_symbols_and_resolves_selection_and_parquet_path() {
+        // Full default watchlist is exposed when query is empty.
+        let all = filter_binance_symbols("");
+        assert_eq!(all, default_binance_watchlist());
+
+        // Case-insensitive filtering by ticker and human label.
+        assert_eq!(filter_binance_symbols("sol"), vec!["SOLUSDT"]);
+        assert_eq!(filter_binance_symbols("bitcoin"), vec!["BTCUSDT"]);
+        assert_eq!(filter_binance_symbols("LINK"), vec!["LINKUSDT"]);
+        assert!(filter_binance_symbols("does-not-exist").is_empty());
+
+        // Submitting a Binance watchlist symbol routes to Binance and suppresses Yahoo "+ Load".
+        let presets = vec![SymbolPreset {
+            ticker: "XAUUSD".into(),
+            label: "Gold".into(),
+        }];
+        let mut custom = Vec::new();
+        assert_eq!(
+            resolve_ticker_submit("  btcusdt ", &presets, &mut custom),
+            TickerSubmitResult::Binance {
+                symbol: "BTCUSDT".into(),
+            }
+        );
+        assert!(custom.is_empty());
+        assert_eq!(
+            should_show_add_yahoo_row("ethusdt", &presets, &custom),
+            None
+        );
+
+        // Canonical Parquet path resolves under <data_root>/binance/m5/<symbol>_m5.parquet.
+        let root = std::path::Path::new("/tmp/bajang-test-root");
+        assert_eq!(
+            resolve_binance_parquet_path(root, "BTCUSDT"),
+            root.join("binance").join("m5").join("btcusdt_m5.parquet")
+        );
+        assert_eq!(
+            resolve_binance_parquet_path(root, "sol-usd"),
+            root.join("binance").join("m5").join("solusdt_m5.parquet")
         );
     }
 }
