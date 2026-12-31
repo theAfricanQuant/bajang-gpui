@@ -21,6 +21,7 @@ pub enum DataProvider {
     Fortress,
     Oanda,
     Yahoo,
+    Binance,
 }
 
 impl DataProvider {
@@ -30,6 +31,7 @@ impl DataProvider {
             DataProvider::Fortress => "Fortress",
             DataProvider::Oanda => "OANDA",
             DataProvider::Yahoo => "Yahoo",
+            DataProvider::Binance => "Binance",
         }
     }
 
@@ -39,6 +41,7 @@ impl DataProvider {
             DataProvider::Fortress => "fortress",
             DataProvider::Oanda => "oanda",
             DataProvider::Yahoo => "yahoo",
+            DataProvider::Binance => "binance",
         }
     }
 }
@@ -98,13 +101,13 @@ impl DataCatalog {
 /// Route an asset class to its canonical data provider.
 ///
 /// - `Forex`, `Metal`, and `Cfd` always route to [`DataProvider::Oanda`].
-/// - `Equity`, `Future`, `Index`, and `Crypto` route to [`DataProvider::Yahoo`].
+/// - `Equity`, `Future`, and `Index` route to [`DataProvider::Yahoo`].
+/// - `Crypto` routes to [`DataProvider::Binance`].
 pub fn recommended_provider(_symbol: &str, asset_class: AssetClass) -> DataProvider {
     match asset_class {
         AssetClass::Forex | AssetClass::Metal | AssetClass::Cfd => DataProvider::Oanda,
-        AssetClass::Equity | AssetClass::Future | AssetClass::Index | AssetClass::Crypto => {
-            DataProvider::Yahoo
-        }
+        AssetClass::Equity | AssetClass::Future | AssetClass::Index => DataProvider::Yahoo,
+        AssetClass::Crypto => DataProvider::Binance,
     }
 }
 
@@ -404,7 +407,8 @@ mod tests {
         assert_eq!(recommended_provider("AAPL", AssetClass::Equity), DataProvider::Yahoo);
         assert_eq!(recommended_provider("ES=F", AssetClass::Future), DataProvider::Yahoo);
         assert_eq!(recommended_provider("^GSPC", AssetClass::Index), DataProvider::Yahoo);
-        assert_eq!(recommended_provider("BTC-USD", AssetClass::Crypto), DataProvider::Yahoo);
+        assert_eq!(recommended_provider("BTC-USD", AssetClass::Crypto), DataProvider::Binance);
+        assert_eq!(recommended_provider("BTCUSDT", AssetClass::Crypto), DataProvider::Binance);
     }
 
     #[test]
@@ -469,6 +473,8 @@ mod tests {
         assert_eq!(DataProvider::Oanda.dir_name(), "oanda");
         assert_eq!(DataProvider::Yahoo.label(), "Yahoo");
         assert_eq!(DataProvider::Yahoo.dir_name(), "yahoo");
+        assert_eq!(DataProvider::Binance.label(), "Binance");
+        assert_eq!(DataProvider::Binance.dir_name(), "binance");
     }
 
     #[test]
@@ -485,6 +491,10 @@ mod tests {
         assert_eq!(
             parquet_path_for(root, DataProvider::Fortress, "m5", "EURUSD"),
             PathBuf::from("/data/bajang/fortress/m5/eurusd_m5.parquet")
+        );
+        assert_eq!(
+            parquet_path_for(root, DataProvider::Binance, "M5", "BTCUSDT"),
+            PathBuf::from("/data/bajang/binance/m5/btcusdt_m5.parquet")
         );
     }
 
