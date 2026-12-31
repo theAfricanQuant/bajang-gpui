@@ -396,12 +396,20 @@ pub fn resolve_fortress_parquet_path(symbol: &str, dir: Option<&Path>) -> Option
         .map(|a| root.join(a.file))
 }
 
+fn fortress_updater_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "fortress-updater.exe"
+    } else {
+        "fortress-updater"
+    }
+}
+
 /// Locate the compiled Rust `fortress-updater` binary.
 ///
 /// Priority order:
 /// 1. `BAJANG_UPDATER_BIN` environment variable when set and non-empty.
-/// 2. `<root>/fortress_updater_rs/target/release/fortress-updater`
-/// 3. `<root_parent>/fortress_updater_rs/target/release/fortress-updater`
+/// 2. `<root>/fortress_updater_rs/target/release/fortress-updater[.exe]`
+/// 3. `<root_parent>/fortress_updater_rs/target/release/fortress-updater[.exe]`
 pub fn resolve_fortress_updater_bin(dir: Option<&Path>) -> Option<PathBuf> {
     if let Some(raw) = std::env::var_os("BAJANG_UPDATER_BIN").filter(|v| !v.is_empty()) {
         let candidate = PathBuf::from(raw);
@@ -411,7 +419,7 @@ pub fn resolve_fortress_updater_bin(dir: Option<&Path>) -> Option<PathBuf> {
     let rel = Path::new("fortress_updater_rs")
         .join("target")
         .join("release")
-        .join("fortress-updater");
+        .join(fortress_updater_bin_name());
     let direct = root.join(&rel);
     if direct.is_file() {
         return Some(direct);
@@ -704,7 +712,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&parquet_dir).unwrap();
         std::fs::create_dir_all(&updater_dir).unwrap();
-        let default_bin = updater_dir.join("fortress-updater");
+        let default_bin = updater_dir.join(fortress_updater_bin_name());
         let override_bin = tmp.join("custom-updater");
         std::fs::write(&default_bin, b"").unwrap();
         std::fs::write(&override_bin, b"").unwrap();
@@ -745,6 +753,17 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn fortress_updater_bin_name_matches_platform() {
+        let name = fortress_updater_bin_name();
+        if cfg!(windows) {
+            assert_eq!(name, "fortress-updater.exe");
+        } else {
+            assert_eq!(name, "fortress-updater");
+        }
+    }
+
     #[test]
     fn multi_year_parquet_returns_all_years_without_six_month_cap() {
         let tmp = std::env::temp_dir().join(format!(
