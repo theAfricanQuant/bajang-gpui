@@ -151,34 +151,31 @@ pub fn infer_asset_class(symbol: &str) -> AssetClass {
     let clean: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
     if matches!(
         clean.as_str(),
-        "XAUUSD" | "XAGUSD" | "XPTUSD" | "XPDUSD" | "XAU" | "XAG" | "GOLD" | "SILVER"
+        "XAUUSD"
+            | "XAGUSD"
+            | "XPTUSD"
+            | "XPDUSD"
+            | "XCUUSD"
+            | "XAU"
+            | "XAG"
+            | "GOLD"
+            | "SILVER"
     ) {
         return AssetClass::Metal;
     }
-    if matches!(
-        clean.as_str(),
-        "SPX500"
-            | "SPX500USD"
-            | "NAS100"
-            | "NAS100USD"
-            | "US500"
-            | "US30"
-            | "US100"
-            | "DE30"
-            | "DE30EUR"
-            | "DE40"
-            | "UK100"
-            | "UK100GBP"
-            | "JP225"
-            | "FRA40"
-            | "ESP35"
-            | "EU50"
-            | "HK50"
-            | "AUS200"
-            | "DXY"
-            | "WTI"
-            | "BRENT"
-    ) || clean.contains("IDX")
+    const CFD_BASES: &[&str] = &[
+        "SPX500", "NAS100", "US500", "US30", "US100", "USTEC", "DE30", "DE40", "UK100", "JP225",
+        "FR40", "FRA40", "ESP35", "EU50", "HK50", "HK33", "AU200", "AUS200", "SG30", "CN50",
+        "NL25", "CH20", "DXY", "WTI", "WTICO", "BRENT", "BCO", "NATGAS", "USOIL", "UKOIL", "CRUDE",
+        "XTI", "XBR", "XNG",
+    ];
+    let base_prefix = raw
+        .split(['_', '-', '/'])
+        .next()
+        .unwrap_or(clean.as_str());
+    if CFD_BASES.contains(&clean.as_str())
+        || CFD_BASES.contains(&base_prefix)
+        || clean.contains("IDX")
         || clean.contains("CMD")
     {
         return AssetClass::Cfd;
@@ -421,12 +418,25 @@ mod tests {
             "XAU_USD",
             "XAGUSD",
             "SPX500",
+            "SPX500_USD",
             "NAS100",
+            "NAS100_USD",
             "DE30",
+            "DE30_EUR",
             "DE40",
             "UK100",
+            "UK100_GBP",
+            "US30_USD",
             "US500",
+            "JP225_USD",
+            "WTICO_USD",
+            "BCO_USD",
             "USA500IDXUSD",
+            "usa30idxusd",
+            "usatechidxusd",
+            "lightcmdusd",
+            "brentcmdusd",
+            "gascmdusd",
             "DXY",
         ] {
             let class = infer_asset_class(sym);

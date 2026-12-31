@@ -774,7 +774,8 @@ impl BajangApp {
     }
 
     fn run_ib_report(&mut self, cx: &mut Context<Self>) {
-        let asset_idx = self.ib_report.asset_idx.min(FORTRESS_ASSETS.len() - 1);
+        let assets = discover_fortress_assets(None);
+        let asset_idx = self.ib_report.asset_idx.min(assets.len() - 1);
         let window = self.ib_report.window;
         if self.ib_report.loaded_key == Some((asset_idx, window)) && self.ib_report.bars.is_some() {
             self.ib_report.recompute_if_loaded();
@@ -785,13 +786,13 @@ impl BajangApp {
         let gen = self.ib_report.fetch_gen;
         self.ib_report.loading = true;
         self.ib_report.error = None;
-        let symbol = FORTRESS_ASSETS[asset_idx].symbol;
+        let symbol = assets[asset_idx].symbol.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    load_fortress_bars(symbol, window, None)
+                    load_fortress_bars(&symbol, window, None)
                         .map(|bars| {
                             bars.into_iter()
                                 .map(|b| bajang_core::indicators::OhlcvBar {
