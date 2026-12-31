@@ -82,23 +82,33 @@ pub enum StatsWindow {
 
 /// Aggregate canonical M5 bars into coarser candles without filling gaps.
 pub fn resample_bars(bars: &[Bar], tf: Timeframe) -> Vec<Bar> {
+    let already_sorted = bars.windows(2).all(|w| w[0].timestamp <= w[1].timestamp);
     let seconds = match tf {
         Timeframe::M5 => {
-            return {
+            return if already_sorted {
+                bars.to_vec()
+            } else {
                 let mut sorted = bars.to_vec();
                 sorted.sort_by_key(|bar| bar.timestamp);
                 sorted
-            }
+            };
         }
         Timeframe::M15 => 900,
         Timeframe::H1 => 3600,
         Timeframe::H4 => 14400,
         Timeframe::D1 => 86400,
     };
-    let mut sorted = bars.to_vec();
-    sorted.sort_by_key(|bar| bar.timestamp);
+    let owned;
+    let slice = if already_sorted {
+        bars
+    } else {
+        let mut sorted = bars.to_vec();
+        sorted.sort_by_key(|bar| bar.timestamp);
+        owned = sorted;
+        owned.as_slice()
+    };
     let mut out: Vec<Bar> = Vec::new();
-    for bar in sorted {
+    for bar in slice {
         let bucket = bar.timestamp.div_euclid(seconds) * seconds;
         if let Some(last) = out.last_mut().filter(|last| last.timestamp == bucket) {
             last.high = last.high.max(bar.high);
@@ -108,7 +118,7 @@ pub fn resample_bars(bars: &[Bar], tf: Timeframe) -> Vec<Bar> {
         } else {
             out.push(Bar {
                 timestamp: bucket,
-                ..bar
+                ..*bar
             });
         }
     }
@@ -735,6 +745,41 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
+    #[test]
+    fn multi_year_parquet_returns_all_years_without_six_month_cap() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bajang-fortress-multi-year-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("xauusd_m5.parquet");
+
+        // 2016-01-04 (Monday) through 2026-12-28 (Monday): 11 full years, one bar per year.
+        let bars: Vec<Bar> = (0..11)
+            .map(|year_idx| {
+                let ts = 1_451_865_600 + year_idx * 365 * 86_400 + 3600;
+                let price = 1100.0 + year_idx as f64 * 100.0;
+                bar(ts, price, price + 5.0, price - 2.0, price + 1.0)
+            })
+            .collect();
+        crate::oanda::write_bars_parquet_atomic(&path, &bars).unwrap();
+
+        let all = load_fortress_bars("XAUUSD", StatsWindow::All, Some(&tmp)).unwrap();
+        assert_eq!(all.len(), 11);
+        assert_eq!(all.first().unwrap().timestamp, bars.first().unwrap().timestamp);
+        assert_eq!(all.last().unwrap().timestamp, bars.last().unwrap().timestamp);
+        assert_eq!(resample_bars(&all, Timeframe::D1).len(), 11);
+        assert_eq!(resample_bars(&all, Timeframe::H4).len(), 11);
+        assert_eq!(resample_bars(&all, Timeframe::H1).len(), 11);
+
+        // Sanity check: SixMonths still applies the ~183-day window for stats views.
+        let six_m = load_fortress_bars("XAUUSD", StatsWindow::SixMonths, Some(&tmp)).unwrap();
+        assert_eq!(six_m.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn guarded_real_file_six_months_ordered() {
         let dir = Path::new(DEFAULT_DIR);

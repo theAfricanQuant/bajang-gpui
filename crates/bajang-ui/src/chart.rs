@@ -1023,7 +1023,7 @@ pub fn fetch_bars_task(symbol: String, tf: Timeframe, _force_refresh: bool) -> F
         .is_some_and(|p| p.is_file());
 
     if has_fortress || !is_yahoo_allowed(class) {
-        match load_fortress_bars(&symbol, StatsWindow::SixMonths, None) {
+        match load_fortress_bars(&symbol, StatsWindow::All, None) {
             Ok(raw_m5) => FetchOutcome::Bars {
                 bars: resample_bars(&raw_m5, tf),
                 raw_m5: Some(raw_m5),
