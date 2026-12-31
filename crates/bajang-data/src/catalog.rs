@@ -108,6 +108,90 @@ pub fn recommended_provider(_symbol: &str, asset_class: AssetClass) -> DataProvi
     }
 }
 
+/// Return `true` when `asset_class` is allowed to be routed through Yahoo Finance.
+///
+/// Yahoo is strictly restricted to `Equity`, `Future`, `Index`, and `Crypto`.
+/// `Forex`, `Metal`, and `Cfd` must come from Dukascopy/Fortress (or OANDA).
+pub fn is_yahoo_allowed(asset_class: AssetClass) -> bool {
+    matches!(
+        asset_class,
+        AssetClass::Equity | AssetClass::Future | AssetClass::Index | AssetClass::Crypto
+    )
+}
+
+/// Guard against routing `Forex`, `Metal`, or `Cfd` symbols through Yahoo Finance.
+pub fn ensure_yahoo_allowed(symbol: &str, asset_class: AssetClass) -> Result<(), DataError> {
+    if is_yahoo_allowed(asset_class) {
+        Ok(())
+    } else {
+        Err(DataError::Parse(format!(
+            "Yahoo routing blocked for {symbol} ({asset_class:?}): use Dukascopy/Fortress instead of Yahoo."
+        )))
+    }
+}
+
+/// Best-effort asset class inference from a ticker symbol string.
+///
+/// Used to enforce the strict Yahoo routing guard when only a raw ticker is
+/// available. Unknown bare equity-like tickers default to [`AssetClass::Equity`].
+pub fn infer_asset_class(symbol: &str) -> AssetClass {
+    let raw = symbol.trim().to_ascii_uppercase();
+    if raw.ends_with("=F") {
+        return AssetClass::Future;
+    }
+    if raw.starts_with('^') {
+        return AssetClass::Index;
+    }
+    if raw.ends_with("=X") {
+        return AssetClass::Forex;
+    }
+    if raw.ends_with("-USD") || raw.ends_with("-EUR") || raw.ends_with("-GBP") {
+        return AssetClass::Crypto;
+    }
+    let clean: String = raw.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    if matches!(
+        clean.as_str(),
+        "XAUUSD"
+            | "XAGUSD"
+            | "XPTUSD"
+            | "XPDUSD"
+            | "XCUUSD"
+            | "XAU"
+            | "XAG"
+            | "GOLD"
+            | "SILVER"
+    ) {
+        return AssetClass::Metal;
+    }
+    const CFD_BASES: &[&str] = &[
+        "SPX500", "NAS100", "US500", "US30", "US100", "USTEC", "DE30", "DE40", "UK100", "JP225",
+        "FR40", "FRA40", "ESP35", "EU50", "HK50", "HK33", "AU200", "AUS200", "SG30", "CN50",
+        "NL25", "CH20", "DXY", "WTI", "WTICO", "BRENT", "BCO", "NATGAS", "USOIL", "UKOIL", "CRUDE",
+        "XTI", "XBR", "XNG",
+    ];
+    let base_prefix = raw
+        .split(['_', '-', '/'])
+        .next()
+        .unwrap_or(clean.as_str());
+    if CFD_BASES.contains(&clean.as_str())
+        || CFD_BASES.contains(&base_prefix)
+        || clean.contains("IDX")
+        || clean.contains("CMD")
+    {
+        return AssetClass::Cfd;
+    }
+    if clean.len() == 6 {
+        const CURRENCIES: &[&str] = &[
+            "USD", "EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF", "SEK", "NOK", "SGD", "HKD",
+            "MXN", "ZAR", "TRY", "PLN", "CNH",
+        ];
+        if CURRENCIES.contains(&&clean[0..3]) && CURRENCIES.contains(&&clean[3..6]) {
+            return AssetClass::Forex;
+        }
+    }
+    AssetClass::Equity
+}
+
 /// Default root directory for synced datasets.
 ///
 /// Respects `BAJANG_DATA_DIR`, then `$XDG_DATA_HOME/bajang`, then
@@ -321,6 +405,60 @@ mod tests {
         assert_eq!(recommended_provider("ES=F", AssetClass::Future), DataProvider::Yahoo);
         assert_eq!(recommended_provider("^GSPC", AssetClass::Index), DataProvider::Yahoo);
         assert_eq!(recommended_provider("BTC-USD", AssetClass::Crypto), DataProvider::Yahoo);
+    }
+
+    #[test]
+    fn yahoo_routing_guard_blocks_fx_metal_cfd_and_allows_others() {
+        for sym in [
+            "EURUSD",
+            "EUR_USD",
+            "GBPJPY",
+            "EURUSD=X",
+            "XAUUSD",
+            "XAU_USD",
+            "XAGUSD",
+            "SPX500",
+            "SPX500_USD",
+            "NAS100",
+            "NAS100_USD",
+            "DE30",
+            "DE30_EUR",
+            "DE40",
+            "UK100",
+            "UK100_GBP",
+            "US30_USD",
+            "US500",
+            "JP225_USD",
+            "WTICO_USD",
+            "BCO_USD",
+            "USA500IDXUSD",
+            "usa30idxusd",
+            "usatechidxusd",
+            "lightcmdusd",
+            "brentcmdusd",
+            "gascmdusd",
+            "DXY",
+        ] {
+            let class = infer_asset_class(sym);
+            assert!(
+                !is_yahoo_allowed(class),
+                "expected {sym} ({class:?}) to be blocked from Yahoo"
+            );
+            let err = ensure_yahoo_allowed(sym, class).unwrap_err();
+            assert!(
+                err.to_string().contains("Dukascopy/Fortress"),
+                "expected clear error pointing to Dukascopy/Fortress, got: {err}"
+            );
+        }
+
+        for sym in ["SPY", "QQQ", "AAPL", "ES=F", "NQ=F", "^GSPC", "BTC-USD"] {
+            let class = infer_asset_class(sym);
+            assert!(
+                is_yahoo_allowed(class),
+                "expected {sym} ({class:?}) to be allowed on Yahoo"
+            );
+            assert!(ensure_yahoo_allowed(sym, class).is_ok());
+        }
     }
 
     #[test]

@@ -14,7 +14,7 @@ use bajang_core::ib_stats::{
     IbLevelsReport, IbOutcome, IbRetestExtensionReport, IbSession, RetestExtensionBucket,
 };
 use bajang_core::indicators::OhlcvBar;
-use bajang_data::fortress::{StatsWindow, FORTRESS_ASSETS};
+use bajang_data::fortress::{discover_fortress_assets, StatsWindow};
 use gpui::{deferred, div, prelude::*, px, ClickEvent, Div, FontWeight, MouseButton, Rgba};
 
 use crate::theme::{
@@ -573,8 +573,9 @@ impl Default for IbReportState {
 }
 
 impl IbReportState {
-    pub fn symbol(&self) -> &'static str {
-        FORTRESS_ASSETS[self.asset_idx.min(FORTRESS_ASSETS.len() - 1)].symbol
+    pub fn symbol(&self) -> String {
+        let assets = discover_fortress_assets(None);
+        assets[self.asset_idx.min(assets.len() - 1)].symbol.clone()
     }
 
     /// Toggles a single weekday pill (`0 = Mon .. 4 = Fri`) while keeping at
@@ -1018,7 +1019,8 @@ struct ControlsHandlers {
 }
 
 fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div {
-    let cur_asset = &FORTRESS_ASSETS[state.asset_idx.min(FORTRESS_ASSETS.len() - 1)];
+    let assets = discover_fortress_assets(None);
+    let cur_asset = &assets[state.asset_idx.min(assets.len() - 1)];
 
     let mut ticker_wrap = div().relative().child(
         div()
@@ -1060,7 +1062,7 @@ fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div
             .gap_0p5()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
 
-        for (idx, asset) in FORTRESS_ASSETS.iter().enumerate() {
+        for (idx, asset) in assets.iter().enumerate() {
             let selected = idx == state.asset_idx;
             menu = menu.child(
                 div()
@@ -1080,12 +1082,12 @@ fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(asset.symbol),
+                            .child(asset.symbol.clone()),
                     )
                     .child(
                         div()
                             .text_color(if selected { ACCENT_DARK } else { MUTED })
-                            .child(asset.label),
+                            .child(asset.label.clone()),
                     )
                     .on_click((handlers.on_pick_asset)(idx)),
             );

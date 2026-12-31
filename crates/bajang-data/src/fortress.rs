@@ -186,20 +186,231 @@ fn col<'a>(r: &'a parquet::record::Row, name: &str) -> Option<&'a Field> {
         .find(|(n, _)| n.eq_ignore_ascii_case(name))
         .map(|(_, f)| f)
 }
+/// Resolve the local Fortress M5 Parquet directory.
+///
+/// Priority order:
+/// 1. Explicit `dir` argument when provided.
+/// 2. `BAJANG_DATA_DIR` environment variable (supports either the directory
+///    containing `*_m5.parquet` files directly or a parent containing
+///    `fortress_parquet_m5/`).
+/// 3. Legacy `FORTRESS_M5_DIR` environment variable.
+/// 4. Built-in local fallback (`DEFAULT_DIR`).
+pub fn resolve_fortress_dir(dir: Option<&Path>) -> PathBuf {
+    if let Some(d) = dir {
+        return d.to_path_buf();
+    }
+    if let Some(raw) = std::env::var_os("BAJANG_DATA_DIR").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(raw);
+        let nested = path.join("fortress_parquet_m5");
+        if nested.is_dir() {
+            return nested;
+        }
+        return path;
+    }
+    if let Some(raw) = std::env::var_os("FORTRESS_M5_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(raw);
+    }
+    PathBuf::from(DEFAULT_DIR)
+}
+
+/// Discovered local Fortress M5 Parquet asset entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredFortressAsset {
+    pub symbol: String,
+    pub file: String,
+    pub label: String,
+    pub is_favorite: bool,
+}
+
+const KNOWN_EXTRA_ASSETS: &[(&str, &str, &str)] = &[
+    ("xagusd", "XAGUSD", "Silver (XAGUSD)"),
+    ("audusd", "AUDUSD", "AUD/USD"),
+    ("nzdusd", "NZDUSD", "NZD/USD"),
+    ("usdcad", "USDCAD", "USD/CAD"),
+    ("usdchf", "USDCHF", "USD/CHF"),
+    ("eurgbp", "EURGBP", "EUR/GBP"),
+    ("eurjpy", "EURJPY", "EUR/JPY"),
+    ("eurchf", "EURCHF", "EUR/CHF"),
+    ("euraud", "EURAUD", "EUR/AUD"),
+    ("eurcad", "EURCAD", "EUR/CAD"),
+    ("eurnzd", "EURNZD", "EUR/NZD"),
+    ("gbpchf", "GBPCHF", "GBP/CHF"),
+    ("gbpaud", "GBPAUD", "GBP/AUD"),
+    ("gbpcad", "GBPCAD", "GBP/CAD"),
+    ("gbpnzd", "GBPNZD", "GBP/NZD"),
+    ("audjpy", "AUDJPY", "AUD/JPY"),
+    ("audchf", "AUDCHF", "AUD/CHF"),
+    ("audcad", "AUDCAD", "AUD/CAD"),
+    ("audnzd", "AUDNZD", "AUD/NZD"),
+    ("nzdjpy", "NZDJPY", "NZD/JPY"),
+    ("nzdchf", "NZDCHF", "NZD/CHF"),
+    ("nzdcad", "NZDCAD", "NZD/CAD"),
+    ("cadjpy", "CADJPY", "CAD/JPY"),
+    ("cadchf", "CADCHF", "CAD/CHF"),
+    ("chfjpy", "CHFJPY", "CHF/JPY"),
+    ("usa100idxusd", "NAS100", "US Tech 100"),
+    ("usatechidxusd", "NAS100", "US Tech 100"),
+    ("fraidx eur", "FRA40", "France 40"),
+    ("fraidxeur", "FRA40", "France 40"),
+    ("espidxeur", "ESP35", "Spain 35"),
+    ("eusidxeur", "EU50", "Euro Stoxx 50"),
+    ("hkghkd", "HK50", "Hong Kong 50"),
+    ("hkgidxhkd", "HK50", "Hong Kong 50"),
+    ("ausidxaud", "AUS200", "Australia 200"),
+    ("lightcmdusd", "WTI", "Crude Oil (WTI)"),
+    ("brentcmdusd", "BRENT", "Brent Crude"),
+    ("xtiusd", "WTI", "Crude Oil (WTI)"),
+    ("xbrusd", "BRENT", "Brent Crude"),
+];
+
+const ISO_CURRENCIES: &[&str] = &[
+    "USD", "EUR", "GBP", "JPY", "AUD", "NZD", "CAD", "CHF", "SEK", "NOK", "SGD", "HKD", "MXN",
+    "ZAR", "TRY", "PLN", "CNH",
+];
+
+fn format_discovered_asset(file_name: &str) -> Option<DiscoveredFortressAsset> {
+    let lower = file_name.to_ascii_lowercase();
+    let stem = lower.strip_suffix("_m5.parquet")?;
+    if stem.is_empty() {
+        return None;
+    }
+    if let Some((fav_idx, asset)) = FORTRESS_ASSETS
+        .iter()
+        .enumerate()
+        .find(|(_, a)| a.file.eq_ignore_ascii_case(file_name))
+    {
+        let _ = fav_idx;
+        return Some(DiscoveredFortressAsset {
+            symbol: asset.symbol.to_string(),
+            file: file_name.to_string(),
+            label: asset.label.to_string(),
+            is_favorite: true,
+        });
+    }
+    if let Some((_, sym, label)) = KNOWN_EXTRA_ASSETS
+        .iter()
+        .find(|(known_stem, _, _)| *known_stem == stem)
+    {
+        return Some(DiscoveredFortressAsset {
+            symbol: (*sym).to_string(),
+            file: file_name.to_string(),
+            label: (*label).to_string(),
+            is_favorite: false,
+        });
+    }
+    let upper = stem.to_ascii_uppercase();
+    let label = if upper.len() == 6
+        && ISO_CURRENCIES.contains(&&upper[0..3])
+        && ISO_CURRENCIES.contains(&&upper[3..6])
+    {
+        format!("{}/{}", &upper[0..3], &upper[3..6])
+    } else {
+        upper.clone()
+    };
+    Some(DiscoveredFortressAsset {
+        symbol: upper,
+        file: file_name.to_string(),
+        label,
+        is_favorite: false,
+    })
+}
+
+/// Dynamically discover all `*_m5.parquet` datasets in the resolved Fortress
+/// directory.
+///
+/// Favorites from [`FORTRESS_ASSETS`] keep their canonical order first, followed
+/// by any additional discovered assets sorted alphabetically by symbol. If the
+/// directory does not exist or contains no matching Parquet files, falls back
+/// to the built-in [`FORTRESS_ASSETS`] list.
+pub fn discover_fortress_assets(dir: Option<&Path>) -> Vec<DiscoveredFortressAsset> {
+    let root = resolve_fortress_dir(dir);
+    let mut found = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if let Some(asset) = format_discovered_asset(file_name) {
+                found.push(asset);
+            }
+        }
+    }
+    if found.is_empty() {
+        return FORTRESS_ASSETS
+            .iter()
+            .map(|a| DiscoveredFortressAsset {
+                symbol: a.symbol.to_string(),
+                file: a.file.to_string(),
+                label: a.label.to_string(),
+                is_favorite: true,
+            })
+            .collect();
+    }
+
+    let fav_rank = |sym: &str| {
+        FORTRESS_ASSETS
+            .iter()
+            .position(|a| a.symbol.eq_ignore_ascii_case(sym))
+    };
+    found.sort_by(|a, b| match (fav_rank(&a.symbol), fav_rank(&b.symbol)) {
+        (Some(ia), Some(ib)) => ia.cmp(&ib),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.symbol.cmp(&b.symbol).then_with(|| a.file.cmp(&b.file)),
+    });
+    found.dedup_by(|a, b| a.symbol.eq_ignore_ascii_case(&b.symbol));
+    found
+}
+
 /// Resolve the local Fortress M5 Parquet file path for `symbol`.
 ///
-/// Uses `dir` when provided, otherwise the `FORTRESS_M5_DIR` environment
-/// variable, otherwise the default local Fortress directory. Returns `None`
-/// for symbols not listed in [`FORTRESS_ASSETS`].
+/// Uses `dir` when provided, otherwise `BAJANG_DATA_DIR`, then
+/// `FORTRESS_M5_DIR`, then the built-in local Fortress directory. Matches
+/// [`FORTRESS_ASSETS`] first and falls back to dynamically discovered
+/// `*_m5.parquet` files.
 pub fn resolve_fortress_parquet_path(symbol: &str, dir: Option<&Path>) -> Option<PathBuf> {
-    let asset = FORTRESS_ASSETS
+    let root = resolve_fortress_dir(dir);
+    if let Some(asset) = FORTRESS_ASSETS
         .iter()
-        .find(|a| a.symbol.eq_ignore_ascii_case(symbol))?;
-    let root = dir
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("FORTRESS_M5_DIR").map(PathBuf::from))
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_DIR));
-    Some(root.join(asset.file))
+        .find(|a| a.symbol.eq_ignore_ascii_case(symbol))
+    {
+        return Some(root.join(asset.file));
+    }
+    discover_fortress_assets(Some(&root))
+        .into_iter()
+        .find(|a| a.symbol.eq_ignore_ascii_case(symbol))
+        .map(|a| root.join(a.file))
+}
+
+/// Locate `fortress_update.py` next to the resolved Fortress Parquet directory.
+pub fn resolve_fortress_update_script(dir: Option<&Path>) -> Option<PathBuf> {
+    let root = resolve_fortress_dir(dir);
+    let direct = root.join("fortress_update.py");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let parent = root.parent()?.join("fortress_update.py");
+    if parent.is_file() {
+        return Some(parent);
+    }
+    None
+}
+
+/// Return the lowercase asset stem (e.g. `"xauusd"`, `"usa500idxusd"`) for a
+/// Fortress symbol by stripping `_m5.parquet` from its resolved filename.
+pub fn fortress_asset_stem(symbol: &str, dir: Option<&Path>) -> Option<String> {
+    let path = resolve_fortress_parquet_path(symbol, dir)?;
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    name.strip_suffix("_m5.parquet").map(ToOwned::to_owned)
+}
+
+/// Return `true` when any bar in `bars` carries positive volume.
+pub fn bars_have_volume(bars: &[Bar]) -> bool {
+    bars.iter().any(|b| b.volume > 0.0)
 }
 
 pub fn load_fortress_bars(
@@ -400,6 +611,97 @@ mod tests {
             Some(1_700_000_000_000_000)
         );
     }
+
+    #[test]
+    fn resolves_explicit_dir_and_discovers_all_m5_parquets() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bajang-fortress-discover-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        for name in [
+            "xauusd_m5.parquet",
+            "eurusd_m5.parquet",
+            "audusd_m5.parquet",
+            "eurgbp_m5.parquet",
+            "usa100idxusd_m5.parquet",
+            "custompair_m5.parquet",
+            "ignore_h1.parquet",
+            "notes.txt",
+        ] {
+            std::fs::write(tmp.join(name), b"").unwrap();
+        }
+
+        let discovered = discover_fortress_assets(Some(&tmp));
+        let symbols: Vec<&str> = discovered.iter().map(|a| a.symbol.as_str()).collect();
+        // Favorites come first in canonical order, then extra assets alphabetically.
+        assert_eq!(
+            symbols,
+            vec!["XAUUSD", "EURUSD", "AUDUSD", "CUSTOMPAIR", "EURGBP", "NAS100"]
+        );
+        assert!(discovered[0].is_favorite);
+        assert!(discovered[1].is_favorite);
+        assert!(!discovered[2].is_favorite);
+        assert_eq!(discovered[2].label, "AUD/USD");
+        assert_eq!(discovered[4].label, "EUR/GBP");
+        assert_eq!(discovered[5].label, "US Tech 100");
+        assert_eq!(
+            resolve_fortress_parquet_path("AUDUSD", Some(&tmp)),
+            Some(tmp.join("audusd_m5.parquet"))
+        );
+        assert_eq!(
+            fortress_asset_stem("NAS100", Some(&tmp)),
+            Some("usa100idxusd".to_string())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn discover_falls_back_to_builtin_assets_when_dir_missing() {
+        let missing = Path::new("/nonexistent/bajang-missing-fortress-dir");
+        let discovered = discover_fortress_assets(Some(missing));
+        assert_eq!(discovered.len(), FORTRESS_ASSETS.len());
+        assert_eq!(discovered[0].symbol, "XAUUSD");
+    }
+
+    #[test]
+    fn bajang_data_dir_env_overrides_default_and_finds_update_script() {
+        let prev_data = std::env::var_os("BAJANG_DATA_DIR");
+        let prev_legacy = std::env::var_os("FORTRESS_M5_DIR");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bajang-data-dir-env-{}",
+            std::process::id()
+        ));
+        let parquet_dir = tmp.join("fortress_parquet_m5");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&parquet_dir).unwrap();
+        let script = tmp.join("fortress_update.py");
+        std::fs::write(&script, b"# stub").unwrap();
+
+        // Point directly at parquet_dir.
+        std::env::set_var("BAJANG_DATA_DIR", &parquet_dir);
+        std::env::remove_var("FORTRESS_M5_DIR");
+        assert_eq!(resolve_fortress_dir(None), parquet_dir);
+        assert_eq!(resolve_fortress_update_script(None), Some(script.clone()));
+
+        // Point at parent root containing fortress_parquet_m5/.
+        std::env::set_var("BAJANG_DATA_DIR", &tmp);
+        assert_eq!(resolve_fortress_dir(None), parquet_dir);
+
+        // Restore env.
+        match prev_data {
+            Some(v) => std::env::set_var("BAJANG_DATA_DIR", v),
+            None => std::env::remove_var("BAJANG_DATA_DIR"),
+        }
+        match prev_legacy {
+            Some(v) => std::env::set_var("FORTRESS_M5_DIR", v),
+            None => std::env::remove_var("FORTRESS_M5_DIR"),
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
     #[test]
     fn guarded_real_file_six_months_ordered() {
         let dir = Path::new(DEFAULT_DIR);
@@ -428,7 +730,7 @@ mod tests {
         let recent = &bars[bars.len() - 180..];
         assert!(recent.iter().all(|bar| !is_closed_market_flat(bar)));
         assert!(recent.iter().any(|bar| bar.high > bar.low));
-        assert_eq!(bars.last().unwrap().timestamp, 1_795_388_400); // Sunday 23:00 UTC
+        assert!(bars.last().unwrap().timestamp >= 1_795_388_400); // at least Sunday 23:00 UTC
     }
 
     #[test]

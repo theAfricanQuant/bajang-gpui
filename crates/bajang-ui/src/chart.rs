@@ -23,7 +23,12 @@ use bajang_core::stretch::{
 };
 use bajang_core::studies::{Outcome, Study};
 use bajang_core::vwap::{compute_session_vwap, VwapAnchor, VwapResult};
-use bajang_data::fortress::{load_fortress_bars, resample_bars, StatsWindow, FORTRESS_ASSETS};
+use bajang_data::catalog::{infer_asset_class, is_yahoo_allowed};
+use bajang_data::fortress::{
+    bars_have_volume, discover_fortress_assets, fortress_asset_stem, load_fortress_bars,
+    resample_bars, resolve_fortress_parquet_path, resolve_fortress_update_script, StatsWindow,
+};
+use bajang_data::yahoo::fetch_yahoo_bars;
 use bajang_data::{Bar, Timeframe};
 use gpui::prelude::*;
 use gpui::*;
@@ -92,7 +97,7 @@ fn compute_chart_breakouts(
 use crate::persist::ChartTemplate;
 use crate::theme::{
     c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, NEUTRAL_FG,
-    ROW_ALT, SCREENED_BG, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
+    ROW_ALT, SCREENED_BG, SCREENED_FG, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
 };
 
 // ---------------------------------------------------------------- palette ---
@@ -123,13 +128,13 @@ const BEAR_VOL_COLOR: Rgba = Rgba {
 // ---------------------------------------------------------------- presets ---
 
 pub struct SymbolPreset {
-    pub ticker: &'static str,
-    pub label: &'static str,
+    pub ticker: String,
+    pub label: String,
 }
 
 pub fn symbol_presets() -> Vec<SymbolPreset> {
-    FORTRESS_ASSETS
-        .iter()
+    discover_fortress_assets(None)
+        .into_iter()
         .map(|asset| SymbolPreset {
             ticker: asset.symbol,
             label: asset.label,
@@ -826,20 +831,25 @@ pub fn fixture_bars_from_study(study: &Study, tf: Timeframe) -> Vec<Bar> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DataSource {
     Fortress,
+    Yahoo,
     OfflineFixture,
 }
 
-impl DataSource {
-    pub fn badge_text(self) -> &'static str {
-        match self {
-            DataSource::Fortress => "Fortress M5 · local",
-            DataSource::OfflineFixture => "Offline fixture",
-        }
+/// Format the clean Manual Chart source badge reflecting real source & volume status.
+pub fn source_badge_label(source: DataSource, has_volume: bool) -> &'static str {
+    match source {
+        DataSource::Fortress if has_volume => "Fortress M5 · Vol",
+        DataSource::Fortress => "Fortress M5",
+        DataSource::Yahoo => "Yahoo",
+        DataSource::OfflineFixture => "Offline fixture",
     }
+}
 
+impl DataSource {
     pub fn badge_colors(self) -> (Rgba, Rgba) {
         match self {
             DataSource::Fortress => (NEUTRAL_BG, UP_FG),
+            DataSource::Yahoo => (SCREENED_BG, SCREENED_FG),
             DataSource::OfflineFixture => (WARN_BG, WARN_FG),
         }
     }
@@ -861,18 +871,100 @@ pub enum FetchOutcome {
 
 /// Runs synchronously on a background thread (never on the UI thread).
 pub fn fetch_bars_task(symbol: String, tf: Timeframe, _force_refresh: bool) -> FetchOutcome {
-    match load_fortress_bars(&symbol, StatsWindow::SixMonths, None) {
-        Ok(raw_m5) => FetchOutcome::Bars {
-            bars: resample_bars(&raw_m5, tf),
-            raw_m5: Some(raw_m5),
-            source: DataSource::Fortress,
-            note: None,
-            is_error: false,
+    let class = infer_asset_class(&symbol);
+    let has_fortress = resolve_fortress_parquet_path(&symbol, None)
+        .is_some_and(|p| p.is_file());
+
+    if has_fortress || !is_yahoo_allowed(class) {
+        match load_fortress_bars(&symbol, StatsWindow::SixMonths, None) {
+            Ok(raw_m5) => FetchOutcome::Bars {
+                bars: resample_bars(&raw_m5, tf),
+                raw_m5: Some(raw_m5),
+                source: DataSource::Fortress,
+                note: None,
+                is_error: false,
+            },
+            Err(err) => FetchOutcome::Failed {
+                message: format!("Fortress data unavailable: {err}"),
+                rate_limited: false,
+            },
+        }
+    } else {
+        match fetch_yahoo_bars(&symbol, tf) {
+            Ok(bars) => FetchOutcome::Bars {
+                bars,
+                raw_m5: None,
+                source: DataSource::Yahoo,
+                note: None,
+                is_error: false,
+            },
+            Err(err) => {
+                let rate_limited = matches!(err, bajang_data::DataError::RateLimited);
+                FetchOutcome::Failed {
+                    message: format!("Yahoo data unavailable: {err}"),
+                    rate_limited,
+                }
+            }
+        }
+    }
+}
+
+/// Outcome of a non-blocking Manual Chart `Sync` action.
+pub enum SyncOutcome {
+    /// Local Fortress/Dukascopy dataset was synced; caller should reload bars.
+    Synced(String),
+    /// Symbol is Yahoo-routed; caller should trigger a Yahoo refresh directly.
+    RefreshYahoo,
+    /// Sync could not complete (missing script, offline error, etc.).
+    Failed(String),
+}
+
+/// Runs synchronously on a background thread (never on the UI thread).
+pub fn sync_symbol_task(symbol: String) -> SyncOutcome {
+    let class = infer_asset_class(&symbol);
+    let has_fortress = resolve_fortress_parquet_path(&symbol, None).is_some();
+    if !has_fortress && is_yahoo_allowed(class) {
+        return SyncOutcome::RefreshYahoo;
+    }
+
+    let Some(script) = resolve_fortress_update_script(None) else {
+        return SyncOutcome::Failed(
+            "fortress_update.py not found next to BAJANG_DATA_DIR".to_string(),
+        );
+    };
+    let Some(stem) = fortress_asset_stem(&symbol, None) else {
+        return SyncOutcome::Failed(format!("No Fortress dataset stem for {symbol}"));
+    };
+
+    let run = |program: &str| {
+        std::process::Command::new(program)
+            .arg(&script)
+            .arg("--assets")
+            .arg(&stem)
+            .output()
+    };
+    let output = match run("python3") {
+        Ok(out) => out,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match run("python") {
+            Ok(out) => out,
+            Err(e) => return SyncOutcome::Failed(format!("python unavailable: {e}")),
         },
-        Err(err) => FetchOutcome::Failed {
-            message: format!("Fortress data unavailable: {err}"),
-            rate_limited: false,
-        },
+        Err(err) => return SyncOutcome::Failed(format!("failed to start sync: {err}")),
+    };
+
+    if output.status.success() {
+        SyncOutcome::Synced(format!("Synced {symbol}"))
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let snippet = stderr
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .or_else(|| stdout.lines().rev().find(|l| !l.trim().is_empty()))
+            .unwrap_or("sync exited with error");
+        let truncated: String = snippet.trim().chars().take(120).collect();
+        SyncOutcome::Failed(truncated)
     }
 }
 
@@ -924,6 +1016,8 @@ pub struct ChartState {
     pub bars: Vec<Bar>,
     pub source: DataSource,
     pub loading: bool,
+    pub syncing: bool,
+    pub presets: Vec<SymbolPreset>,
     pub status_message: Option<String>,
     pub is_error: bool,
     pub viewport: ChartViewport,
@@ -1577,6 +1671,8 @@ impl ChartState {
             bars,
             source,
             loading: false,
+            syncing: false,
+            presets,
             status_message,
             is_error,
             viewport,
@@ -1602,8 +1698,22 @@ impl ChartState {
         }
     }
 
-    pub fn active_symbol(&self) -> &'static str {
-        symbol_presets()[self.symbol_index].ticker
+    pub fn active_symbol(&self) -> &str {
+        self.presets
+            .get(self.symbol_index)
+            .or_else(|| self.presets.first())
+            .map(|p| p.ticker.as_str())
+            .unwrap_or("XAUUSD")
+    }
+
+    pub fn refresh_presets(&mut self) {
+        let current = self.active_symbol().to_string();
+        self.presets = symbol_presets();
+        self.symbol_index = self
+            .presets
+            .iter()
+            .position(|p| p.ticker.eq_ignore_ascii_case(&current))
+            .unwrap_or(0);
     }
 
     pub fn on_study_changed(&mut self, study: &Study) {
@@ -1924,6 +2034,7 @@ pub fn render_chart_panel<V: 'static>(
     on_select_symbol: impl Fn(&mut V, usize, &mut Context<V>) + 'static + Clone,
     on_select_tf: impl Fn(&mut V, Timeframe, &mut Context<V>) + 'static + Clone,
     on_refresh: impl Fn(&mut V, &mut Context<V>) + 'static,
+    on_sync: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_zoom_in: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_zoom_out: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_pan_left: impl Fn(&mut V, &mut Context<V>) + 'static,
@@ -1952,7 +2063,12 @@ pub fn render_chart_panel<V: 'static>(
     let symbol = state.active_symbol();
     let tf = state.timeframe;
     let (badge_bg, badge_fg) = state.source.badge_colors();
-    let badge_label = state.source.badge_text();
+    let has_volume = state
+        .raw_m5
+        .as_deref()
+        .map(bars_have_volume)
+        .unwrap_or_else(|| bars_have_volume(&state.bars));
+    let badge_label = source_badge_label(state.source, has_volume);
 
     let is_offline = state.source == DataSource::OfflineFixture;
     // Extra studies (Slice 8b) draw only their own overlays; session studies
@@ -2874,6 +2990,26 @@ pub fn render_chart_panel<V: 'static>(
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     on_refresh(this, cx);
                 })),
+        )
+        .child(
+            div()
+                .id("chart-sync")
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .bg(if state.syncing { SCREENED_BG } else { CARD })
+                .border_1()
+                .border_color(if state.syncing { SCREENED_FG } else { BORDER })
+                .text_color(if state.syncing { SCREENED_FG } else { TEXT })
+                .hover(|s| s.border_color(ACCENT))
+                .child(if state.syncing { "Syncing…" } else { "Sync" })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    on_sync(this, cx);
+                })),
         );
 
     let symbol_toggle = on_toggle_symbol_dropdown.clone();
@@ -3024,10 +3160,12 @@ pub fn render_chart_panel<V: 'static>(
         .child(controls);
 
     // Symbol selector chips
-    let presets = symbol_presets();
+    let presets = &state.presets;
     let symbol_chips = symbol_dropdown_open.then(|| {
         presets.iter().enumerate().fold(
             div()
+                .id("chart-symbol-menu")
+                .occlude()
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
@@ -3035,7 +3173,9 @@ pub fn render_chart_panel<V: 'static>(
                 .absolute()
                 .top(px(38.))
                 .left_0()
-                .w(px(190.))
+                .w(px(210.))
+                .max_h(px(360.))
+                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap_0()
@@ -3458,6 +3598,7 @@ pub fn render_chart_panel<V: 'static>(
         })
         .collect();
     let visible_range_for_vwap = range.clone();
+    let symbol_for_canvas = symbol.to_string();
 
     let chart_canvas = canvas(
         |_bounds, _window, _cx| (),
@@ -3918,8 +4059,12 @@ pub fn render_chart_panel<V: 'static>(
                                 (Some(i), Some(j)) => j as isize - i as isize,
                                 _ => 0,
                             };
-                            let [line1_str, line2_str] =
-                                crate::drawings::format_ruler_lines(symbol, p1, p2, bar_delta);
+                            let [line1_str, line2_str] = crate::drawings::format_ruler_lines(
+                                &symbol_for_canvas,
+                                p1,
+                                p2,
+                                bar_delta,
+                            );
                             let label1 = SharedString::from(line1_str);
                             let label2 = SharedString::from(line2_str);
                             let run1 = TextRun {
@@ -6709,7 +6854,8 @@ mod tests {
     #[::core::prelude::v1::test]
     fn chart_defaults_to_fortress_symbols() {
         let presets = symbol_presets();
-        assert_eq!(presets.len(), 11);
+        assert!(presets.len() >= 11);
+        assert_eq!(presets.len(), discover_fortress_assets(None).len());
         assert_eq!(presets[0].ticker, "XAUUSD");
         assert_eq!(
             presets[0].ticker,
@@ -6772,6 +6918,24 @@ mod tests {
             &study,
         );
         assert!(chart.raw_m5.is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn source_badge_label_reflects_source_and_volume() {
+        assert_eq!(
+            source_badge_label(DataSource::Fortress, true),
+            "Fortress M5 · Vol"
+        );
+        assert_eq!(
+            source_badge_label(DataSource::Fortress, false),
+            "Fortress M5"
+        );
+        assert_eq!(source_badge_label(DataSource::Yahoo, true), "Yahoo");
+        assert_eq!(source_badge_label(DataSource::Yahoo, false), "Yahoo");
+        assert_eq!(
+            source_badge_label(DataSource::OfflineFixture, false),
+            "Offline fixture"
+        );
     }
 
     #[::core::prelude::v1::test]
