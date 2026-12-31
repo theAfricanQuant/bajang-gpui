@@ -386,14 +386,27 @@ pub fn resolve_fortress_parquet_path(symbol: &str, dir: Option<&Path>) -> Option
         .map(|a| root.join(a.file))
 }
 
-/// Locate `fortress_update.py` next to the resolved Fortress Parquet directory.
-pub fn resolve_fortress_update_script(dir: Option<&Path>) -> Option<PathBuf> {
+/// Locate the compiled Rust `fortress-updater` binary.
+///
+/// Priority order:
+/// 1. `BAJANG_UPDATER_BIN` environment variable when set and non-empty.
+/// 2. `<root>/fortress_updater_rs/target/release/fortress-updater`
+/// 3. `<root_parent>/fortress_updater_rs/target/release/fortress-updater`
+pub fn resolve_fortress_updater_bin(dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("BAJANG_UPDATER_BIN").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(raw);
+        return candidate.is_file().then_some(candidate);
+    }
     let root = resolve_fortress_dir(dir);
-    let direct = root.join("fortress_update.py");
+    let rel = Path::new("fortress_updater_rs")
+        .join("target")
+        .join("release")
+        .join("fortress-updater");
+    let direct = root.join(&rel);
     if direct.is_file() {
         return Some(direct);
     }
-    let parent = root.parent()?.join("fortress_update.py");
+    let parent = root.parent()?.join(&rel);
     if parent.is_file() {
         return Some(parent);
     }
@@ -667,29 +680,45 @@ mod tests {
     }
 
     #[test]
-    fn bajang_data_dir_env_overrides_default_and_finds_update_script() {
+    fn bajang_data_dir_and_updater_bin_env_override() {
         let prev_data = std::env::var_os("BAJANG_DATA_DIR");
         let prev_legacy = std::env::var_os("FORTRESS_M5_DIR");
+        let prev_bin = std::env::var_os("BAJANG_UPDATER_BIN");
 
         let tmp = std::env::temp_dir().join(format!(
             "bajang-data-dir-env-{}",
             std::process::id()
         ));
         let parquet_dir = tmp.join("fortress_parquet_m5");
+        let updater_dir = tmp.join("fortress_updater_rs").join("target").join("release");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&parquet_dir).unwrap();
-        let script = tmp.join("fortress_update.py");
-        std::fs::write(&script, b"# stub").unwrap();
+        std::fs::create_dir_all(&updater_dir).unwrap();
+        let default_bin = updater_dir.join("fortress-updater");
+        let override_bin = tmp.join("custom-updater");
+        std::fs::write(&default_bin, b"").unwrap();
+        std::fs::write(&override_bin, b"").unwrap();
+
+        std::env::remove_var("BAJANG_UPDATER_BIN");
+        std::env::remove_var("FORTRESS_M5_DIR");
 
         // Point directly at parquet_dir.
         std::env::set_var("BAJANG_DATA_DIR", &parquet_dir);
-        std::env::remove_var("FORTRESS_M5_DIR");
         assert_eq!(resolve_fortress_dir(None), parquet_dir);
-        assert_eq!(resolve_fortress_update_script(None), Some(script.clone()));
+        assert_eq!(resolve_fortress_updater_bin(None), Some(default_bin.clone()));
 
         // Point at parent root containing fortress_parquet_m5/.
         std::env::set_var("BAJANG_DATA_DIR", &tmp);
         assert_eq!(resolve_fortress_dir(None), parquet_dir);
+        assert_eq!(resolve_fortress_updater_bin(None), Some(default_bin));
+
+        // Explicit BAJANG_UPDATER_BIN overrides discovered path.
+        std::env::set_var("BAJANG_UPDATER_BIN", &override_bin);
+        assert_eq!(resolve_fortress_updater_bin(None), Some(override_bin));
+
+        // Missing BAJANG_UPDATER_BIN returns None instead of falling back.
+        std::env::set_var("BAJANG_UPDATER_BIN", tmp.join("does-not-exist"));
+        assert_eq!(resolve_fortress_updater_bin(None), None);
 
         // Restore env.
         match prev_data {
@@ -699,6 +728,10 @@ mod tests {
         match prev_legacy {
             Some(v) => std::env::set_var("FORTRESS_M5_DIR", v),
             None => std::env::remove_var("FORTRESS_M5_DIR"),
+        }
+        match prev_bin {
+            Some(v) => std::env::set_var("BAJANG_UPDATER_BIN", v),
+            None => std::env::remove_var("BAJANG_UPDATER_BIN"),
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }

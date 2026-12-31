@@ -26,7 +26,7 @@ use bajang_core::vwap::{compute_session_vwap, VwapAnchor, VwapResult};
 use bajang_data::catalog::{infer_asset_class, is_yahoo_allowed};
 use bajang_data::fortress::{
     bars_have_volume, discover_fortress_assets, fortress_asset_stem, load_fortress_bars,
-    resample_bars, resolve_fortress_parquet_path, resolve_fortress_update_script, StatsWindow,
+    resample_bars, resolve_fortress_parquet_path, resolve_fortress_updater_bin, StatsWindow,
 };
 use bajang_data::yahoo::fetch_yahoo_bars;
 use bajang_data::{Bar, Timeframe};
@@ -1062,7 +1062,7 @@ pub enum SyncOutcome {
     Synced(String),
     /// Symbol is Yahoo-routed; caller should trigger a Yahoo refresh directly.
     RefreshYahoo,
-    /// Sync could not complete (missing script, offline error, etc.).
+    /// Sync could not complete (missing updater binary, offline error, etc.).
     Failed(String),
 }
 
@@ -1074,28 +1074,21 @@ pub fn sync_symbol_task(symbol: String) -> SyncOutcome {
         return SyncOutcome::RefreshYahoo;
     }
 
-    let Some(script) = resolve_fortress_update_script(None) else {
+    let Some(bin) = resolve_fortress_updater_bin(None) else {
         return SyncOutcome::Failed(
-            "fortress_update.py not found next to BAJANG_DATA_DIR".to_string(),
+            "fortress-updater binary not found next to BAJANG_DATA_DIR".to_string(),
         );
     };
     let Some(stem) = fortress_asset_stem(&symbol, None) else {
         return SyncOutcome::Failed(format!("No Fortress dataset stem for {symbol}"));
     };
 
-    let run = |program: &str| {
-        std::process::Command::new(program)
-            .arg(&script)
-            .arg("--assets")
-            .arg(&stem)
-            .output()
-    };
-    let output = match run("python3") {
+    let output = match std::process::Command::new(&bin)
+        .arg("--assets")
+        .arg(&stem)
+        .output()
+    {
         Ok(out) => out,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match run("python") {
-            Ok(out) => out,
-            Err(e) => return SyncOutcome::Failed(format!("python unavailable: {e}")),
-        },
         Err(err) => return SyncOutcome::Failed(format!("failed to start sync: {err}")),
     };
 
