@@ -30,9 +30,9 @@ use gpui::*;
 
 use crate::drawings::{Drawing, DrawingAction, DrawingStore, DrawingTool};
 use crate::drill::{
-    band_x_span, can_drill_from, format_demarker_label, format_drill_tooltip,
-    frame_viewport_for_drill, htf_boundary_demarkers, lower_timeframes, pin_hl_to_store,
-    timeframe_badge, DrillAction, DrillContext,
+    band_x_span, can_drill_from, drill_ray_end_ts, drill_ray_x_span, format_demarker_label,
+    format_drill_tooltip, frame_viewport_for_drill, htf_boundary_demarkers, lower_timeframes,
+    pin_hl_to_store, timeframe_badge, DrillAction, DrillContext,
 };
 use crate::extra_studies::{
     ib_study_status, paint_gap_fill, paint_ib_quadrants_and_ext, paint_midnight_open,
@@ -3547,9 +3547,15 @@ pub fn render_chart_panel<V: 'static>(
             if let Some((es, ref data)) = extra_canvas {
                 extra_levels.extend(data.levels(es));
             }
+            let drill_ray_span = drill_for_canvas.as_ref().and_then(|d| {
+                let end_ts = drill_ray_end_ts(&all_bars_for_canvas, d);
+                drill_ray_x_span(&visible_bars, d.source_open_ts, end_ts, plot_left, plot_width)
+            });
             if let Some(ref d) = drill_for_canvas {
-                extra_levels.push(d.high);
-                extra_levels.push(d.low);
+                if drill_ray_span.is_some() {
+                    extra_levels.push(d.high);
+                    extra_levels.push(d.low);
+                }
             }
             let scale = PriceScale::from_bars_with_levels(
                 &visible_bars,
@@ -5252,13 +5258,7 @@ pub fn render_chart_panel<V: 'static>(
 
             // HTF Drill-down projected High/Low rays, labels, and right-axis tags
             if let Some(ref d) = drill_for_canvas {
-                if let Some((_, _, ray_start_x)) = band_x_span(
-                    &visible_bars,
-                    d.source_open_ts,
-                    d.source_close_ts,
-                    plot_left,
-                    plot_width,
-                ) {
+                if let Some((ray_start_x, ray_end_x)) = drill_ray_span {
                     let plot_right = plot_left + plot_width;
                     let badge = timeframe_badge(d.source_tf);
                     let rays = [
@@ -5288,8 +5288,8 @@ pub fn render_chart_panel<V: 'static>(
                             continue;
                         }
                         let mut xx = ray_start_x;
-                        while xx < plot_right {
-                            let seg_w = 6.0_f32.min(plot_right - xx);
+                        while xx < ray_end_x {
+                            let seg_w = 6.0_f32.min(ray_end_x - xx);
                             window.paint_quad(fill(
                                 Bounds::new(point(px(xx), px(y)), size(px(seg_w), px(1.25))),
                                 with_alpha(color, 0.90),
