@@ -32,6 +32,22 @@ cargo run -p bajang-ui
 
 > **Note on first run:** Slice 0–1 on `main` opens the minimal dark **Bajang** shell window while Slice 2 wires in the Study Example and Practice Journal screens.
 
+## Quick Start for Contributors / Running Standalone
+
+No API keys are required for Manual Chart, News Wire, 24h Dial, ECO Calendar, Dukascopy/Fortress local Parquet, or Yahoo Finance (equities, futures, indices, crypto).
+
+```bash
+# Point Bajang at your local Fortress/Dukascopy *_m5.parquet directory
+export BAJANG_DATA_DIR=/path/to/parquet_dir
+
+# Optional: override the bajang-quant sidecar binary path
+export BAJANG_QUANT_BIN=/path/to/bajang-quant
+
+cargo run -p bajang-ui
+```
+
+All `*_m5.parquet` files placed in `BAJANG_DATA_DIR` are discovered automatically in Manual Chart, IB, and VB (while Gold Box remains `XAUUSD`-only). Yahoo Finance is strictly restricted to non-FX/Gold/CFD tickers (`Equity`, `Future`, `Index`, `Crypto`).
+
 ## Project Structure
 
 ```text

@@ -26,12 +26,14 @@ use bajang_core::studies::{august_london_study, august_new_york_study, Study};
 use bajang_core::validation::{
     compute_journal_stats, format_r, validate_practice_draft, JournalStats,
 };
-use bajang_data::fortress::{load_fortress_bars, StatsWindow, FORTRESS_ASSETS};
+use bajang_data::fortress::{
+    discover_fortress_assets, load_fortress_bars, StatsWindow, FORTRESS_ASSETS,
+};
 use bajang_data::Timeframe;
 use chart::{
     fetch_bars_task, index_from_x, render_chart_panel, render_readonly_backtest_chart,
-    ChartState, ChartViewport, FetchOutcome, IndicatorAction, PlotGeometry,
-    ReadOnlyBacktestChartProps, TemplateAction,
+    sync_symbol_task, ChartState, ChartViewport, FetchOutcome, IndicatorAction, PlotGeometry,
+    ReadOnlyBacktestChartProps, SyncOutcome, TemplateAction,
 };
 use drawings::DrawingTool;
 use extra_studies::ExtraStudy;
@@ -499,13 +501,13 @@ impl BajangApp {
         let Some(asset) = nav_rail::safe_asset(idx) else {
             return;
         };
-        let session = default_session_for_symbol(asset.symbol);
+        let session = default_session_for_symbol(&asset.symbol);
         self.chart.session_pair =
-            bajang_core::sessions::default_session_pair_for_symbol(asset.symbol);
+            bajang_core::sessions::default_session_pair_for_symbol(&asset.symbol);
         self.stats_state.session = session;
 
-        self.active_study = default_ib_study_for_symbol(&self.defs, asset.symbol);
-        let is_fx = bajang_core::sessions::is_fx_symbol(asset.symbol);
+        self.active_study = default_ib_study_for_symbol(&self.defs, &asset.symbol);
+        let is_fx = bajang_core::sessions::is_fx_symbol(&asset.symbol);
         self.london_open_enabled = !is_fx && session != IbSession::NewYork;
         self.ny_open_enabled = !is_fx && session == IbSession::NewYork;
         if let Some(study) = self.defs[self.active_study].study.as_ref() {
@@ -521,8 +523,8 @@ impl BajangApp {
         if !valid_session_study {
             let symbol = nav_rail::safe_asset(self.chart.symbol_index)
                 .map(|asset| asset.symbol)
-                .unwrap_or("XAUUSD");
-            self.active_study = default_ib_study_for_symbol(&self.defs, symbol);
+                .unwrap_or_else(|| "XAUUSD".to_string());
+            self.active_study = default_ib_study_for_symbol(&self.defs, &symbol);
         }
     }
 
@@ -596,7 +598,8 @@ impl BajangApp {
         let news_state = news_view::NewsViewState::new(saved_chart.news_prefs);
         let quant_sidecar = QuantSidecar::discover();
         let default_ticker = nav_rail::safe_asset(chart.symbol_index).map(|asset| asset.symbol);
-        let strategies_home = StrategiesHomeState::new(quant_sidecar.is_available(), default_ticker);
+        let strategies_home =
+            StrategiesHomeState::new(quant_sidecar.is_available(), default_ticker.as_deref());
         let center_view = AppView::default();
         let (studies_open, journal_open) = default_sidebars_for_view(center_view);
         let mut app = Self {
@@ -688,6 +691,43 @@ impl BajangApp {
                     .expect("at least one session study is always defined");
                 app.chart.apply_fetch_outcome(gen, outcome, study);
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_chart_sync(&mut self, cx: &mut Context<Self>) {
+        if self.chart.syncing {
+            return;
+        }
+        let symbol = self.chart.active_symbol().to_string();
+        self.chart.syncing = true;
+        self.chart.is_error = false;
+        self.chart.status_message = Some(format!("Syncing {symbol}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { sync_symbol_task(symbol) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.chart.syncing = false;
+                match outcome {
+                    SyncOutcome::Synced(msg) => {
+                        app.chart.refresh_presets();
+                        app.chart.is_error = false;
+                        app.chart.status_message = Some(msg);
+                        app.trigger_chart_fetch(true, cx);
+                    }
+                    SyncOutcome::RefreshYahoo => {
+                        app.trigger_chart_fetch(true, cx);
+                    }
+                    SyncOutcome::Failed(err) => {
+                        app.chart.is_error = true;
+                        app.chart.status_message = Some(format!("Sync failed: {err}"));
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();
@@ -4169,7 +4209,7 @@ impl BajangApp {
             cx.notify();
         });
         let ticker_menu = ticker_menu_open.then(|| {
-            FORTRESS_ASSETS.iter().fold(
+            discover_fortress_assets(None).into_iter().fold(
                 div()
                     .id("home-ticker-menu")
                     .occlude()
@@ -4177,7 +4217,9 @@ impl BajangApp {
                     .top_full()
                     .left_0()
                     .mt_1()
-                    .min_w(px(132.))
+                    .min_w(px(148.))
+                    .max_h(px(360.))
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .p_1()
@@ -4189,14 +4231,16 @@ impl BajangApp {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
                 |menu, asset| {
                     let sym = asset.symbol;
+                    let sym_for_id = sym.clone();
+                    let sym_for_click = sym.clone();
                     let selected = active_ticker == sym;
                     let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                        this.strategies_home.select_single_ticker(sym);
+                        this.strategies_home.select_single_ticker(&sym_for_click);
                         cx.notify();
                     });
                     menu.child(
                         div()
-                            .id(format!("home-ticker-opt-{sym}"))
+                            .id(format!("home-ticker-opt-{sym_for_id}"))
                             .px_2p5()
                             .py_1()
                             .rounded_sm()
@@ -7118,6 +7162,9 @@ impl BajangApp {
             },
             |this, cx| {
                 this.trigger_chart_fetch(true, cx);
+            },
+            |this, cx| {
+                this.trigger_chart_sync(cx);
             },
             |this, cx| {
                 let total = this.chart.bars.len();

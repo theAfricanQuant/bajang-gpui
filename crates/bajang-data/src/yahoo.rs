@@ -136,9 +136,12 @@ fn http_agent() -> ureq::Agent {
 
 /// Fetch bars from Yahoo Finance for a symbol + timeframe.
 ///
+/// Enforces the strict routing guard blocking `Forex`, `Metal`, and `Cfd`
+/// symbols (returning `DataError::Parse` pointing to Dukascopy/Fortress).
 /// Maps HTTP 429 to `DataError::RateLimited`, other non-2xx statuses to
 /// `DataError::HttpStatus`, transport failures to `DataError::Network`.
 pub fn fetch_yahoo_bars(symbol: &str, tf: Timeframe) -> Result<Vec<Bar>, DataError> {
+    crate::catalog::ensure_yahoo_allowed(symbol, crate::catalog::infer_asset_class(symbol))?;
     let url = yahoo_chart_url(symbol, tf);
     let response = http_agent()
         .get(&url)
@@ -314,5 +317,17 @@ mod tests {
     fn encode_symbol_leaves_alphanumerics() {
         assert_eq!(encode_symbol("BTC-USD"), "BTC-USD");
         assert_eq!(encode_symbol("a.b_c~d"), "a.b_c~d");
+    }
+
+    #[test]
+    fn fetch_yahoo_bars_rejects_fx_metal_and_cfd_before_network() {
+        for blocked in ["EURUSD", "XAUUSD", "XAGUSD", "SPX500", "NAS100", "DE30", "UK100"] {
+            let err = fetch_yahoo_bars(blocked, Timeframe::M5).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Dukascopy/Fortress"),
+                "expected Dukascopy/Fortress hint for {blocked}, got: {msg}"
+            );
+        }
     }
 }

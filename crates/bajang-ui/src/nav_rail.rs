@@ -1,5 +1,5 @@
 //! Compact app navigation and market briefing helpers.
-use bajang_data::fortress::{FortressAsset, FORTRESS_ASSETS};
+use bajang_data::fortress::{discover_fortress_assets, DiscoveredFortressAsset};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AppView {
@@ -11,11 +11,11 @@ pub enum AppView {
 
 #[cfg(test)]
 pub fn market_count() -> usize {
-    FORTRESS_ASSETS.len()
+    discover_fortress_assets(None).len()
 }
 
-pub fn safe_asset(index: usize) -> Option<FortressAsset> {
-    FORTRESS_ASSETS.get(index).copied()
+pub fn safe_asset(index: usize) -> Option<DiscoveredFortressAsset> {
+    discover_fortress_assets(None).into_iter().nth(index)
 }
 
 #[cfg(test)]
@@ -27,7 +27,7 @@ mod tests {
     }
     #[test]
     fn count_matches_fortress_assets() {
-        assert_eq!(market_count(), FORTRESS_ASSETS.len());
+        assert_eq!(market_count(), discover_fortress_assets(None).len());
     }
     #[test]
     fn safe_asset_handles_out_of_range() {
