@@ -678,7 +678,9 @@ impl BajangApp {
     }
 
     fn select_fortress_symbol(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let changed = self.chart.active_yahoo_symbol.is_some() || self.chart.symbol_index != idx;
+        let changed = self.chart.active_yahoo_symbol.is_some()
+            || self.chart.active_binance_symbol.is_some()
+            || self.chart.symbol_index != idx;
         if changed {
             self.apply_asset_session(idx);
             let old_key = drawings::DrawingStore::key(self.chart.active_symbol());
@@ -690,6 +692,7 @@ impl BajangApp {
             self.drawing_drag = None;
             self.chart.clear_ruler();
             self.chart.active_yahoo_symbol = None;
+            self.chart.active_binance_symbol = None;
             self.chart.symbol_index = idx;
             self.chart.clear_drill_context();
             self.chart.clear_raw_m5();
@@ -703,11 +706,12 @@ impl BajangApp {
 
     fn select_yahoo_symbol(&mut self, symbol: String, cx: &mut Context<Self>) {
         let sym = symbol.trim().to_ascii_uppercase();
-        let changed = !self
-            .chart
-            .active_yahoo_symbol
-            .as_deref()
-            .is_some_and(|a| a.eq_ignore_ascii_case(&sym));
+        let changed = self.chart.active_binance_symbol.is_some()
+            || !self
+                .chart
+                .active_yahoo_symbol
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&sym));
         if changed {
             let old_key = drawings::DrawingStore::key(self.chart.active_symbol());
             if let Some(drawings) = self.chart.drawings.by_key.get_mut(&old_key) {
@@ -717,7 +721,37 @@ impl BajangApp {
             }
             self.drawing_drag = None;
             self.chart.clear_ruler();
+            self.chart.active_binance_symbol = None;
             self.chart.active_yahoo_symbol = Some(sym.clone());
+            self.chart.session_pair =
+                bajang_core::sessions::default_session_pair_for_symbol(&sym);
+            self.chart.clear_drill_context();
+            self.chart.clear_raw_m5();
+            self.chart.viewport.reset();
+            self.chart.hovered_bar_idx = None;
+            self.trigger_chart_fetch(false, cx);
+        }
+    }
+
+    fn select_binance_symbol(&mut self, symbol: String, cx: &mut Context<Self>) {
+        let sym = symbol.trim().to_ascii_uppercase();
+        let changed = self.chart.active_yahoo_symbol.is_some()
+            || !self
+                .chart
+                .active_binance_symbol
+                .as_deref()
+                .is_some_and(|a| a.eq_ignore_ascii_case(&sym));
+        if changed {
+            let old_key = drawings::DrawingStore::key(self.chart.active_symbol());
+            if let Some(drawings) = self.chart.drawings.by_key.get_mut(&old_key) {
+                drawings.pending = None;
+                drawings.measured = None;
+                drawings.selected = None;
+            }
+            self.drawing_drag = None;
+            self.chart.clear_ruler();
+            self.chart.active_yahoo_symbol = None;
+            self.chart.active_binance_symbol = Some(sym.clone());
             self.chart.session_pair =
                 bajang_core::sessions::default_session_pair_for_symbol(&sym);
             self.chart.clear_drill_context();
@@ -759,6 +793,14 @@ impl BajangApp {
                 self.chart.ticker_search_query.clear();
                 self.chart.ticker_search_error = None;
                 self.select_fortress_symbol(index, cx);
+                cx.notify();
+            }
+            TickerSubmitResult::Binance { symbol } => {
+                self.symbol_dropdown_open = false;
+                self.chart.ticker_search_focused = false;
+                self.chart.ticker_search_query.clear();
+                self.chart.ticker_search_error = None;
+                self.select_binance_symbol(symbol, cx);
                 cx.notify();
             }
             TickerSubmitResult::Yahoo { symbol, added } => {
@@ -6439,6 +6481,7 @@ impl BajangApp {
                                 this.apply_asset_session(idx);
                             }
                             if this.chart.active_yahoo_symbol.is_some()
+                                || this.chart.active_binance_symbol.is_some()
                                 || this.chart.symbol_index != idx
                             {
                                 let old_key = drawings::DrawingStore::key(
@@ -6449,6 +6492,7 @@ impl BajangApp {
                                 }
                                 this.drawing_drag = None;
                                 this.chart.active_yahoo_symbol = None;
+                                this.chart.active_binance_symbol = None;
                                 this.chart.symbol_index = idx;
                                 this.chart.clear_drill_context();
                                 this.chart.clear_raw_m5();
@@ -7257,6 +7301,21 @@ impl BajangApp {
                     this.chart.ticker_search_error = None;
                     this.chart.ticker_search_query.clear();
                     this.select_yahoo_symbol(sym, cx);
+                    cx.notify();
+                }
+                TickerDropdownAction::SelectBinance(sym) => {
+                    this.ib_dropdown_open = false;
+                    this.session_pair_open = false;
+                    this.base_anchor_open = false;
+                    this.stretch_dropdown_open = false;
+                    this.filter_dropdown_open = false;
+                    this.symbol_dropdown_open = false;
+                    this.chart.indicators_open = false;
+                    this.chart.demarkers_open = false;
+                    this.chart.ticker_search_focused = false;
+                    this.chart.ticker_search_error = None;
+                    this.chart.ticker_search_query.clear();
+                    this.select_binance_symbol(sym, cx);
                     cx.notify();
                 }
                 TickerDropdownAction::RemoveCustomYahoo(sym) => {
