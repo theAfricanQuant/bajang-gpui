@@ -1,5 +1,7 @@
 //! `bajang-data`: free market data for bàjāng-gpui.
 //!
+//! - [`catalog`]: unified local source registry (`catalog.json`) and provider routing.
+//! - [`oanda`]: OANDA v20 Practice/Live candle client and atomic Parquet writer.
 //! - [`yahoo`]: Yahoo Finance `/v8/finance/chart` URL builder, parser, and
 //!   synchronous fetcher (`ureq`, no tokio).
 //! - [`cache`]: atomic, TTL-aware on-disk JSON bar cache.
@@ -9,9 +11,11 @@
 //! - [`types`]: [`Bar`], [`Timeframe`], [`DataError`].
 
 pub mod cache;
+pub mod catalog;
 pub mod eco_calendar;
 pub mod fortress;
 pub mod news_feed;
+pub mod oanda;
 pub mod sessions;
 pub mod types;
 pub mod yahoo;
