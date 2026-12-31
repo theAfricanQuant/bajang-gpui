@@ -245,7 +245,7 @@ pub const POST_BREAKOUT_PERIODS: usize = 3;
 /// Compute the optional UTC timestamp where projected drill High/Low rays
 /// terminate after a breakout.
 ///
-/// Scans `bars` (chronological) starting at `drill.source_close_ts`:
+/// Scans `bars` (chronological) strictly after `drill.source_close_ts`:
 /// - Finds the first breakout bar where `bar.high > drill.high || bar.low < drill.low`.
 /// - If no breakout occurs in the loaded bars, returns `None` (rays extend right unbounded).
 /// - If a breakout occurs in `source_tf` period `P_break`, counts distinct
@@ -260,7 +260,7 @@ pub fn drill_ray_end_ts(bars: &[Bar], drill: &DrillContext) -> Option<i64> {
     let mut subsequent_periods = 0usize;
 
     for bar in bars {
-        if bar.timestamp < drill.source_close_ts {
+        if bar.timestamp <= drill.source_close_ts {
             continue;
         }
         if !bar.high.is_finite() || !bar.low.is_finite() {
@@ -869,6 +869,33 @@ mod tests {
         bars.extend(thu_bars);
         bars.extend(mk_flat_day(fri, 3_600, 4350.0, 4415.0));
         bars.extend(mk_flat_day(mon, 3_600, 4360.0, 4420.0));
+
+        assert_eq!(drill_ray_end_ts(&bars, &ctx), None);
+    }
+
+    #[test]
+    fn drill_ray_end_ts_ignores_breakout_exactly_at_source_close_ts() {
+        let wed = 1_726_617_600_i64;
+        let thu = wed + 86_400; // == ctx.source_close_ts
+        let source_bar = Bar {
+            timestamp: wed,
+            open: 4350.0,
+            high: 4400.0,
+            low: 4330.0,
+            close: 4360.0,
+            volume: 100.0,
+        };
+        let ctx = DrillContext::from_bar("XAUUSD", Timeframe::D1, source_bar, 120, 0).unwrap();
+
+        let mut bars = Vec::new();
+        bars.extend(mk_flat_day(wed, 3_600, 4330.0, 4400.0));
+        // Only the bar exactly at source_close_ts breaks outside [4330, 4400]; all later bars stay inside.
+        for offset in 1..6 {
+            bars.extend(mk_flat_day(wed + offset * 86_400, 3_600, 4335.0, 4395.0));
+        }
+        let close_idx = bars.iter().position(|b| b.timestamp == thu).unwrap();
+        bars[close_idx].high = 4450.0;
+        bars[close_idx].low = 4280.0;
 
         assert_eq!(drill_ray_end_ts(&bars, &ctx), None);
     }
