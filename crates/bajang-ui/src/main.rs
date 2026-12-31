@@ -32,8 +32,9 @@ use bajang_data::fortress::{
 use bajang_data::Timeframe;
 use chart::{
     fetch_bars_task, index_from_x, render_chart_panel, render_readonly_backtest_chart,
-    sync_symbol_task, ChartState, ChartViewport, FetchOutcome, IndicatorAction, PlotGeometry,
-    ReadOnlyBacktestChartProps, SyncOutcome, TemplateAction,
+    resolve_ticker_submit, sync_symbol_task, ChartState, ChartViewport, FetchOutcome,
+    IndicatorAction, PlotGeometry, ReadOnlyBacktestChartProps, SyncOutcome, TemplateAction,
+    TickerDropdownAction, TickerSubmitResult,
 };
 use drawings::DrawingTool;
 use extra_studies::ExtraStudy;
@@ -590,6 +591,7 @@ impl BajangApp {
         chart.show_volume = saved_chart.show_volume;
         chart.show_session_demarcators = saved_chart.show_session_demarcators;
         chart.templates = saved_chart.templates;
+        chart.custom_yahoo_symbols = saved_chart.custom_yahoo_symbols;
         if chart_notice.is_some() {
             chart.status_message = chart_notice;
         }
@@ -668,9 +670,114 @@ impl BajangApp {
             show_session_demarcators: self.chart.show_session_demarcators,
             templates: self.chart.templates.clone(),
             news_prefs: self.news_state.prefs,
+            custom_yahoo_symbols: self.chart.custom_yahoo_symbols.clone(),
         };
         if let Err(err) = persist::save_if_ready(path, &state, self.chart_storage_ready) {
             self.chart.status_message = Some(format!("Chart state save failed: {err}"));
+        }
+    }
+
+    fn select_fortress_symbol(&mut self, idx: usize, cx: &mut Context<Self>) {
+        let changed = self.chart.active_yahoo_symbol.is_some() || self.chart.symbol_index != idx;
+        if changed {
+            self.apply_asset_session(idx);
+            let old_key = drawings::DrawingStore::key(self.chart.active_symbol());
+            if let Some(drawings) = self.chart.drawings.by_key.get_mut(&old_key) {
+                drawings.pending = None;
+                drawings.measured = None;
+                drawings.selected = None;
+            }
+            self.drawing_drag = None;
+            self.chart.clear_ruler();
+            self.chart.active_yahoo_symbol = None;
+            self.chart.symbol_index = idx;
+            self.chart.clear_drill_context();
+            self.chart.clear_raw_m5();
+            self.stats_state.asset_idx = idx;
+            self.stats_state.ensure_loaded();
+            self.chart.viewport.reset();
+            self.chart.hovered_bar_idx = None;
+            self.trigger_chart_fetch(false, cx);
+        }
+    }
+
+    fn select_yahoo_symbol(&mut self, symbol: String, cx: &mut Context<Self>) {
+        let sym = symbol.trim().to_ascii_uppercase();
+        let changed = !self
+            .chart
+            .active_yahoo_symbol
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&sym));
+        if changed {
+            let old_key = drawings::DrawingStore::key(self.chart.active_symbol());
+            if let Some(drawings) = self.chart.drawings.by_key.get_mut(&old_key) {
+                drawings.pending = None;
+                drawings.measured = None;
+                drawings.selected = None;
+            }
+            self.drawing_drag = None;
+            self.chart.clear_ruler();
+            self.chart.active_yahoo_symbol = Some(sym.clone());
+            self.chart.session_pair =
+                bajang_core::sessions::default_session_pair_for_symbol(&sym);
+            self.chart.clear_drill_context();
+            self.chart.clear_raw_m5();
+            self.chart.viewport.reset();
+            self.chart.hovered_bar_idx = None;
+            self.trigger_chart_fetch(false, cx);
+        }
+    }
+
+    fn remove_custom_yahoo_symbol(&mut self, symbol: String, cx: &mut Context<Self>) {
+        self.chart
+            .custom_yahoo_symbols
+            .retain(|s| !s.eq_ignore_ascii_case(&symbol));
+        self.save_chart_state();
+        let was_active = self
+            .chart
+            .active_yahoo_symbol
+            .as_deref()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&symbol));
+        if was_active {
+            let idx = self.chart.symbol_index;
+            self.select_fortress_symbol(idx, cx);
+        }
+        cx.notify();
+    }
+
+    fn submit_ticker_search(&mut self, cx: &mut Context<Self>) {
+        let query = self.chart.ticker_search_query.clone();
+        match resolve_ticker_submit(
+            &query,
+            &self.chart.presets,
+            &mut self.chart.custom_yahoo_symbols,
+        ) {
+            TickerSubmitResult::Empty => {}
+            TickerSubmitResult::Fortress { index, .. } => {
+                self.symbol_dropdown_open = false;
+                self.chart.ticker_search_focused = false;
+                self.chart.ticker_search_query.clear();
+                self.chart.ticker_search_error = None;
+                self.select_fortress_symbol(index, cx);
+                cx.notify();
+            }
+            TickerSubmitResult::Yahoo { symbol, added } => {
+                if added {
+                    self.save_chart_state();
+                }
+                self.symbol_dropdown_open = false;
+                self.chart.ticker_search_focused = false;
+                self.chart.ticker_search_query.clear();
+                self.chart.ticker_search_error = None;
+                self.select_yahoo_symbol(symbol, cx);
+                cx.notify();
+            }
+            TickerSubmitResult::Blocked(msg) => {
+                self.chart.ticker_search_error = Some(msg.clone());
+                self.chart.is_error = true;
+                self.chart.status_message = Some(msg);
+                cx.notify();
+            }
         }
     }
 
@@ -6331,7 +6438,9 @@ impl BajangApp {
                             if changed_asset {
                                 this.apply_asset_session(idx);
                             }
-                            if this.chart.symbol_index != idx {
+                            if this.chart.active_yahoo_symbol.is_some()
+                                || this.chart.symbol_index != idx
+                            {
                                 let old_key = drawings::DrawingStore::key(
                                     this.chart.active_symbol(),
                                 );
@@ -6339,6 +6448,7 @@ impl BajangApp {
                                     state.selected = None;
                                 }
                                 this.drawing_drag = None;
+                                this.chart.active_yahoo_symbol = None;
                                 this.chart.symbol_index = idx;
                                 this.chart.clear_drill_context();
                                 this.chart.clear_raw_m5();
@@ -7103,6 +7213,12 @@ impl BajangApp {
                 if this.symbol_dropdown_open {
                     this.chart.indicators_open = false;
                     this.chart.demarkers_open = false;
+                    this.chart.ticker_search_focused = true;
+                    this.chart.ticker_search_error = None;
+                } else {
+                    this.chart.ticker_search_focused = false;
+                    this.chart.ticker_search_error = None;
+                    this.chart.ticker_search_query.clear();
                 }
                 cx.notify();
             },
@@ -7115,24 +7231,36 @@ impl BajangApp {
                 this.symbol_dropdown_open = false;
                 this.chart.indicators_open = false;
                 this.chart.demarkers_open = false;
-                if this.chart.symbol_index != idx {
-                    this.apply_asset_session(idx);
-                    let old_key = drawings::DrawingStore::key(this.chart.active_symbol());
-                    if let Some(drawings) = this.chart.drawings.by_key.get_mut(&old_key) {
-                        drawings.pending = None;
-                        drawings.measured = None;
-                        drawings.selected = None;
-                    }
-                    this.drawing_drag = None;
-                    this.chart.clear_ruler();
-                    this.chart.symbol_index = idx;
-                    this.chart.clear_drill_context();
-                    this.chart.clear_raw_m5();
-                    this.stats_state.asset_idx = idx;
-                    this.stats_state.ensure_loaded();
-                    this.chart.viewport.reset();
-                    this.chart.hovered_bar_idx = None;
-                    this.trigger_chart_fetch(false, cx);
+                this.chart.ticker_search_focused = false;
+                this.chart.ticker_search_error = None;
+                this.chart.ticker_search_query.clear();
+                this.select_fortress_symbol(idx, cx);
+            },
+            |this, action, cx| match action {
+                TickerDropdownAction::FocusSearch => {
+                    this.chart.ticker_search_focused = true;
+                    cx.notify();
+                }
+                TickerDropdownAction::SubmitQuery => {
+                    this.submit_ticker_search(cx);
+                }
+                TickerDropdownAction::SelectYahoo(sym) => {
+                    this.ib_dropdown_open = false;
+                    this.session_pair_open = false;
+                    this.base_anchor_open = false;
+                    this.stretch_dropdown_open = false;
+                    this.filter_dropdown_open = false;
+                    this.symbol_dropdown_open = false;
+                    this.chart.indicators_open = false;
+                    this.chart.demarkers_open = false;
+                    this.chart.ticker_search_focused = false;
+                    this.chart.ticker_search_error = None;
+                    this.chart.ticker_search_query.clear();
+                    this.select_yahoo_symbol(sym, cx);
+                    cx.notify();
+                }
+                TickerDropdownAction::RemoveCustomYahoo(sym) => {
+                    this.remove_custom_yahoo_symbol(sym, cx);
                 }
             },
             |this, tf: Timeframe, cx| {
@@ -8071,6 +8199,57 @@ impl Render for BajangApp {
                     event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
                 let shift = event.keystroke.modifiers.shift;
                 let alt = event.keystroke.modifiers.alt;
+                if this.center_view == AppView::Chart
+                    && this.symbol_dropdown_open
+                    && this.chart.ticker_search_focused
+                {
+                    if key == "escape" {
+                        if !this.chart.ticker_search_query.is_empty() {
+                            this.chart.ticker_search_query.clear();
+                            this.chart.ticker_search_error = None;
+                        } else {
+                            this.symbol_dropdown_open = false;
+                            this.chart.ticker_search_focused = false;
+                            this.chart.ticker_search_error = None;
+                        }
+                        cx.notify();
+                    } else if key == "enter" {
+                        this.submit_ticker_search(cx);
+                    } else if key == "backspace" {
+                        if this.chart.ticker_search_query.pop().is_some() {
+                            this.chart.ticker_search_error = None;
+                            cx.notify();
+                        }
+                    } else if !primary && !alt {
+                        if let Some(kc) = event.keystroke.key_char.as_deref() {
+                            let mut changed = false;
+                            for ch in kc.chars() {
+                                if !ch.is_control() {
+                                    this.chart.ticker_search_query.push(ch);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                this.chart.ticker_search_error = None;
+                                cx.notify();
+                            }
+                        } else if key == "space" {
+                            this.chart.ticker_search_query.push(' ');
+                            this.chart.ticker_search_error = None;
+                            cx.notify();
+                        } else if key.chars().count() == 1 {
+                            if let Some(mut ch) = key.chars().next() {
+                                if shift {
+                                    ch = ch.to_ascii_uppercase();
+                                }
+                                this.chart.ticker_search_query.push(ch);
+                                this.chart.ticker_search_error = None;
+                                cx.notify();
+                            }
+                        }
+                    }
+                    return;
+                }
                 if this.center_view == AppView::News && this.news_state.search_focused {
                     if key == "escape" {
                         if !this.news_state.search_query.is_empty() {

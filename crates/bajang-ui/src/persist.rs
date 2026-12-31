@@ -22,6 +22,8 @@ pub struct ChartPersistState {
     pub templates: Vec<ChartTemplate>,
     #[serde(default)]
     pub news_prefs: NewsPrefs,
+    #[serde(default)]
+    pub custom_yahoo_symbols: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -45,6 +47,7 @@ impl Default for ChartPersistState {
             show_session_demarcators: false,
             templates: Vec::new(),
             news_prefs: NewsPrefs::default(),
+            custom_yahoo_symbols: Vec::new(),
         }
     }
 }
@@ -195,6 +198,18 @@ mod tests {
         assert!(loaded.show_volume);
         assert!(!loaded.show_session_demarcators);
         assert!(loaded.templates.is_empty());
+        assert!(loaded.custom_yahoo_symbols.is_empty());
+    }
+    #[test]
+    fn custom_yahoo_symbols_round_trip() {
+        let p = dir().join("chart_state.json");
+        let state = ChartPersistState {
+            custom_yahoo_symbols: vec!["ES=F".into(), "BTC-USD".into(), "^GSPC".into()],
+            ..Default::default()
+        };
+        save(&p, &state).unwrap();
+        let loaded = load(&p).unwrap();
+        assert_eq!(loaded.custom_yahoo_symbols, state.custom_yahoo_symbols);
     }
     #[test]
     fn templates_round_trip() {
