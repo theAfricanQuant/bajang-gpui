@@ -238,6 +238,130 @@ pub fn band_x_span(
     Some((band_left, band_right, ray_start_x))
 }
 
+/// Number of whole `source_tf` trading periods rays persist after the period
+/// in which price first breaks outside the drilled candle's High/Low bounds.
+pub const POST_BREAKOUT_PERIODS: usize = 3;
+
+/// Compute the optional UTC timestamp where projected drill High/Low rays
+/// terminate after a breakout.
+///
+/// Scans `bars` (chronological) starting at `drill.source_close_ts`:
+/// - Finds the first breakout bar where `bar.high > drill.high || bar.low < drill.low`.
+/// - If no breakout occurs in the loaded bars, returns `None` (rays extend right unbounded).
+/// - If a breakout occurs in `source_tf` period `P_break`, counts distinct
+///   subsequent `source_tf` buckets strictly after `P_break` present in `bars`
+///   (using `htf_bucket_start` so weekends/holidays are skipped naturally).
+/// - Returns `Some(bar.timestamp)` for the first bar of the 4th subsequent
+///   period (right after 3 whole post-breakout periods), or `None` if fewer
+///   than 4 subsequent periods exist in the loaded data.
+pub fn drill_ray_end_ts(bars: &[Bar], drill: &DrillContext) -> Option<i64> {
+    let mut break_bucket: Option<i64> = None;
+    let mut last_counted_bucket: Option<i64> = None;
+    let mut subsequent_periods = 0usize;
+
+    for bar in bars {
+        if bar.timestamp < drill.source_close_ts {
+            continue;
+        }
+        if !bar.high.is_finite() || !bar.low.is_finite() {
+            continue;
+        }
+        let bucket = htf_bucket_start(bar.timestamp, drill.source_tf);
+        match break_bucket {
+            None => {
+                if bar.high > drill.high || bar.low < drill.low {
+                    break_bucket = Some(bucket);
+                    last_counted_bucket = Some(bucket);
+                }
+            }
+            Some(pb) => {
+                if bucket > pb && Some(bucket) != last_counted_bucket {
+                    last_counted_bucket = Some(bucket);
+                    subsequent_periods += 1;
+                    if subsequent_periods > POST_BREAKOUT_PERIODS {
+                        return Some(bar.timestamp);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Compute the horizontal pixel span `(ray_start_x, ray_end_x)` for the
+/// active drill candle's projected High/Low rays against the currently
+/// visible bars and optional `ray_end_ts` horizon.
+///
+/// Unlike `band_x_span`, rays remain visible even when the shaded source
+/// candle `[source_open_ts, source_close_ts)` has scrolled off-screen left:
+/// `ray_start_x` is clamped to `plot_left`. Returns `None` when the plot is
+/// too small, `visible_bars` is empty, the source candle starts after the
+/// visible window, or `ray_end_ts` is at or before the first visible bar.
+pub fn drill_ray_x_span(
+    visible_bars: &[Bar],
+    open_ts: i64,
+    ray_end_ts: Option<i64>,
+    plot_left: f32,
+    plot_width: f32,
+) -> Option<(f32, f32)> {
+    if visible_bars.is_empty()
+        || !plot_left.is_finite()
+        || !plot_width.is_finite()
+        || plot_width < 20.0
+    {
+        return None;
+    }
+    let first_ts = visible_bars.first()?.timestamp;
+    let last_ts = visible_bars.last()?.timestamp;
+    let step_secs = if visible_bars.len() >= 2 {
+        (last_ts.saturating_sub(first_ts) / (visible_bars.len() as i64 - 1)).max(1)
+    } else {
+        300
+    };
+    let last_close_ts = last_ts.saturating_add(step_secs);
+
+    // Source candle hasn't started yet in this viewport.
+    if open_ts >= last_close_ts {
+        return None;
+    }
+
+    // Horizon ended before (or at the start of) the first visible bar.
+    if let Some(end_ts) = ray_end_ts {
+        if end_ts <= first_ts {
+            return None;
+        }
+    }
+
+    let plot_right = plot_left + plot_width;
+    let n = visible_bars.len();
+    let slot_w = plot_width / n as f32;
+
+    let ray_start_x = if open_ts < first_ts {
+        plot_left
+    } else {
+        let start_idx = visible_bars.partition_point(|b| b.timestamp < open_ts);
+        (plot_left + start_idx.min(n - 1) as f32 * slot_w).clamp(plot_left, plot_right)
+    };
+
+    let ray_end_x = match ray_end_ts {
+        None => plot_right,
+        Some(end_ts) => {
+            if end_ts >= last_close_ts {
+                plot_right
+            } else {
+                let end_idx = visible_bars.partition_point(|b| b.timestamp < end_ts);
+                (plot_left + end_idx.min(n) as f32 * slot_w).clamp(plot_left, plot_right)
+            }
+        }
+    };
+
+    if ray_end_x <= ray_start_x {
+        return None;
+    }
+
+    Some((ray_start_x, ray_end_x))
+}
+
 /// A single vertical boundary demarker for a surrounding `source_tf` candle.
 /// Intentionally carries no horizontal High/Low prices: horizontal rays stay
 /// strictly on the selected drill candle.
@@ -596,5 +720,168 @@ mod tests {
             assert!(d.bar_idx < bars.len());
             assert_eq!(bars[d.bar_idx].timestamp, d.bar_ts);
         }
+    }
+
+    fn mk_flat_day(day_start: i64, step: i64, low: f64, high: f64) -> Vec<Bar> {
+        let count = (86_400 / step) as usize;
+        let mid = (low + high) * 0.5;
+        (0..count)
+            .map(|i| Bar {
+                timestamp: day_start + i as i64 * step,
+                open: mid,
+                high,
+                low,
+                close: mid,
+                volume: 10.0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rays_remain_visible_when_source_candle_scrolled_offscreen_left() {
+        let d0 = 1_726_617_600_i64; // 2024-09-18 (source D1 candle)
+        let d1 = d0 + 86_400; // 2024-09-19
+        let d2 = d0 + 2 * 86_400; // 2024-09-20
+        let source_bar = Bar {
+            timestamp: d0,
+            open: 4350.0,
+            high: 4399.36,
+            low: 4334.10,
+            close: 4360.0,
+            volume: 100.0,
+        };
+        let ctx = DrillContext::from_bar("XAUUSD", Timeframe::D1, source_bar, 120, 0).unwrap();
+
+        // Viewport only shows Sep 19 & Sep 20; Sep 18 is completely off-screen left.
+        let mut visible = Vec::new();
+        visible.extend(mk_flat_day(d1, 3_600, 4340.0, 4390.0));
+        visible.extend(mk_flat_day(d2, 3_600, 4345.0, 4388.0));
+
+        // Shaded band returns None (no off-screen box)...
+        assert!(band_x_span(&visible, ctx.source_open_ts, ctx.source_close_ts, 40.0, 800.0).is_none());
+        // ...but projected rays stay clamped to plot_left and run to plot_right.
+        let (rx0, rx1) =
+            drill_ray_x_span(&visible, ctx.source_open_ts, None, 40.0, 800.0).unwrap();
+        assert!((rx0 - 40.0).abs() < 1e-3);
+        assert!((rx1 - 840.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn no_breakout_extends_rays_unbounded() {
+        let d0 = 1_726_617_600_i64; // Wed
+        let source_bar = Bar {
+            timestamp: d0,
+            open: 4350.0,
+            high: 4400.0,
+            low: 4330.0,
+            close: 4360.0,
+            volume: 100.0,
+        };
+        let ctx = DrillContext::from_bar("XAUUSD", Timeframe::D1, source_bar, 120, 0).unwrap();
+
+        let mut bars = Vec::new();
+        for offset in 0..6 {
+            // Every subsequent day stays strictly inside [4330, 4400] (even exact touches do not break).
+            bars.extend(mk_flat_day(d0 + offset * 86_400, 3_600, 4330.0, 4400.0));
+        }
+
+        assert_eq!(drill_ray_end_ts(&bars, &ctx), None);
+        let visible = &bars[48..];
+        let (rx0, rx1) =
+            drill_ray_x_span(visible, ctx.source_open_ts, None, 20.0, 600.0).unwrap();
+        assert!((rx0 - 20.0).abs() < 1e-3);
+        assert!((rx1 - 620.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn breakout_persists_three_full_trading_periods_skipping_weekend() {
+        // 2024-09-18 (Wed) selected D1 bar.
+        let wed = 1_726_617_600_i64;
+        let thu = wed + 86_400; // P_break (breakout occurs here)
+        let fri = wed + 2 * 86_400; // Subsequent trading period 1
+        // Sat/Sun gap skipped automatically
+        let mon = wed + 5 * 86_400; // Subsequent trading period 2
+        let tue = wed + 6 * 86_400; // Subsequent trading period 3 (rays end after this)
+        let wed_next = wed + 7 * 86_400; // Period 4 (ray terminates at start of this period)
+
+        let source_bar = Bar {
+            timestamp: wed,
+            open: 4350.0,
+            high: 4400.0,
+            low: 4330.0,
+            close: 4360.0,
+            volume: 100.0,
+        };
+        let ctx = DrillContext::from_bar("XAUUSD", Timeframe::D1, source_bar, 120, 0).unwrap();
+
+        let mut bars = Vec::new();
+        bars.extend(mk_flat_day(wed, 3_600, 4330.0, 4400.0));
+        // Thursday breaks below 4330 on bar 10
+        let mut thu_bars = mk_flat_day(thu, 3_600, 4340.0, 4390.0);
+        thu_bars[10].low = 4325.0;
+        bars.extend(thu_bars);
+        bars.extend(mk_flat_day(fri, 3_600, 4320.0, 4380.0));
+        // Weekend gap (no Sat/Sun bars)
+        bars.extend(mk_flat_day(mon, 3_600, 4315.0, 4370.0));
+        bars.extend(mk_flat_day(tue, 3_600, 4310.0, 4365.0));
+        bars.extend(mk_flat_day(wed_next, 3_600, 4305.0, 4360.0));
+
+        let end_ts = drill_ray_end_ts(&bars, &ctx);
+        assert_eq!(end_ts, Some(wed_next));
+
+        // When viewport spans Mon..Wed_next (source off-screen left, horizon inside viewport),
+        // ray starts at plot_left and terminates exactly on the Wed_next boundary.
+        let mon_idx = bars.iter().position(|b| b.timestamp == mon).unwrap();
+        let visible = &bars[mon_idx..]; // 72 bars: 24 Mon, 24 Tue, 24 Wed_next
+        let (rx0, rx1) =
+            drill_ray_x_span(visible, ctx.source_open_ts, end_ts, 50.0, 720.0).unwrap();
+        assert!((rx0 - 50.0).abs() < 1e-3);
+        // 48 of 72 bars belong to Mon+Tue, so end_x = 50 + 48/72 * 720 = 530.0
+        assert!((rx1 - 530.0).abs() < 1e-3);
+
+        // When viewport has scrolled completely to Wed_next, rays stop rendering cleanly.
+        let wed_next_idx = bars.iter().position(|b| b.timestamp == wed_next).unwrap();
+        let after_visible = &bars[wed_next_idx..];
+        assert!(drill_ray_x_span(after_visible, ctx.source_open_ts, end_ts, 50.0, 720.0).is_none());
+    }
+
+    #[test]
+    fn fewer_than_three_periods_after_breakout_extends_to_end() {
+        let wed = 1_726_617_600_i64;
+        let thu = wed + 86_400; // P_break
+        let fri = wed + 2 * 86_400; // Subsequent period 1
+        let mon = wed + 5 * 86_400; // Subsequent period 2
+
+        let source_bar = Bar {
+            timestamp: wed,
+            open: 4350.0,
+            high: 4400.0,
+            low: 4330.0,
+            close: 4360.0,
+            volume: 100.0,
+        };
+        let ctx = DrillContext::from_bar("XAUUSD", Timeframe::D1, source_bar, 120, 0).unwrap();
+
+        let mut bars = Vec::new();
+        bars.extend(mk_flat_day(wed, 3_600, 4330.0, 4400.0));
+        let mut thu_bars = mk_flat_day(thu, 3_600, 4340.0, 4410.0); // breaks above 4400
+        thu_bars[0].high = 4405.0;
+        bars.extend(thu_bars);
+        bars.extend(mk_flat_day(fri, 3_600, 4350.0, 4415.0));
+        bars.extend(mk_flat_day(mon, 3_600, 4360.0, 4420.0));
+
+        assert_eq!(drill_ray_end_ts(&bars, &ctx), None);
+    }
+
+    #[test]
+    fn drill_ray_x_span_guards_future_and_tiny_plots() {
+        let d0 = 1_726_617_600_i64;
+        let bars = mk_flat_day(d0, 3_600, 100.0, 110.0);
+        // Tiny plot width
+        assert!(drill_ray_x_span(&bars, d0, None, 0.0, 10.0).is_none());
+        // Empty visible bars
+        assert!(drill_ray_x_span(&[], d0, None, 0.0, 400.0).is_none());
+        // Source candle strictly after visible window
+        assert!(drill_ray_x_span(&bars, d0 + 10 * 86_400, None, 0.0, 400.0).is_none());
     }
 }
