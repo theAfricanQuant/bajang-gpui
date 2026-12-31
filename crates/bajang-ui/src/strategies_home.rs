@@ -11,7 +11,7 @@ use std::path::Path;
 use bajang_core::quant_contract::{
     ChartPayload, CostParams, EngineRequest, EngineResponse, StrategyDescriptor, StrategyRunResult,
 };
-use bajang_core::quant_sidecar::BIN_ENV_VAR;
+use bajang_core::quant_sidecar::{BIN_ENV_VAR, TOKEN_ENV_VAR, URL_ENV_VAR};
 use bajang_data::fortress::resolve_fortress_parquet_path;
 use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size, Bounds, Div, FontWeight,
@@ -72,12 +72,19 @@ pub fn launch_screen_strategies(sidecar_list: &[StrategyDescriptor]) -> Vec<Stra
     cards
 }
 
-/// Status message shown on Home when no `bajang-quant` binary is available.
-pub const OFFLINE_TITLE: &str = "Quant engine not connected";
+/// Status message shown on Home when no `bajang-quant` engine is configured.
+pub const OFFLINE_TITLE: &str = "Quant Engine · Pro";
+
+/// Badge label shown on the unavailable quant engine card.
+pub const UNLOCK_PRO_LABEL: &str = "Unlock Pro";
 
 /// Actionable setup hint displayed under [`OFFLINE_TITLE`].
 pub fn offline_hint() -> String {
-    format!("Set {BIN_ENV_VAR} to your bajang-quant binary or place it on PATH.")
+    format!(
+        "Manual Chart, News Wire, 24h Dial, and ECO Calendar are completely free & standalone. \
+         Running automated quant backtests (VB, IB, Gold Box) requires connecting a {URL_ENV_VAR} \
+         Pro endpoint (with optional {TOKEN_ENV_VAR}) or a local {BIN_ENV_VAR} binary."
+    )
 }
 
 /// Normalize IB state terminology so the UI always says `Bullish IB` / `Bearish IB`.
@@ -3011,13 +3018,14 @@ pub fn verdict_badge_muted(verdict: &str) -> Div {
         .child(kind.label())
 }
 
-/// Compact offline banner rendered when `QuantSidecar::is_available()` is false.
+/// Clean dark `Unlock Pro` card rendered when [`bajang_core::quant_sidecar::QuantTransport::Unavailable`].
 pub fn offline_card() -> Div {
     div()
+        .max_w(px(640.))
         .flex()
         .flex_col()
-        .gap_1()
-        .p_3()
+        .gap_3()
+        .p_4()
         .rounded_lg()
         .bg(CARD)
         .border_1()
@@ -3027,23 +3035,77 @@ pub fn offline_card() -> Div {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
+                .justify_between()
+                .gap_3()
                 .child(
                     div()
-                        .w(px(8.))
-                        .h(px(8.))
-                        .rounded_full()
-                        .bg(WARN_FG),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(ACCENT))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(TEXT)
+                                .child(OFFLINE_TITLE),
+                        ),
                 )
                 .child(
                     div()
-                        .text_sm()
+                        .px_2p5()
+                        .py_1()
+                        .rounded_md()
+                        .bg(WARN_BG)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(TEXT)
-                        .child(OFFLINE_TITLE),
+                        .text_color(WARN_FG)
+                        .whitespace_nowrap()
+                        .child(UNLOCK_PRO_LABEL),
                 ),
         )
-        .child(div().text_xs().text_color(MUTED).child(offline_hint()))
+        .child(
+            div()
+                .text_xs()
+                .line_height(px(18.))
+                .text_color(MUTED)
+                .child(offline_hint()),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .pt_1()
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(ROW_ALT)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_xs()
+                        .text_color(TEXT)
+                        .child(format!("{URL_ENV_VAR} + {TOKEN_ENV_VAR}")),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_0p5()
+                        .rounded_md()
+                        .bg(ROW_ALT)
+                        .border_1()
+                        .border_color(BORDER)
+                        .text_xs()
+                        .text_color(TEXT)
+                        .child(format!("or {BIN_ENV_VAR}")),
+                ),
+        )
 }
 
 /// Format a compact chip list summarizing a report card's exact parameters.
@@ -4015,8 +4077,15 @@ mod tests {
         assert!(!state.begin_load_strategies());
         assert!(!state.can_run_report());
         assert!(state.begin_run().is_none());
-        assert_eq!(OFFLINE_TITLE, "Quant engine not connected");
-        assert!(offline_hint().contains(BIN_ENV_VAR));
+        assert_eq!(OFFLINE_TITLE, "Quant Engine · Pro");
+        assert_eq!(UNLOCK_PRO_LABEL, "Unlock Pro");
+        let hint = offline_hint();
+        assert!(hint.contains(URL_ENV_VAR));
+        assert!(hint.contains(BIN_ENV_VAR));
+        assert!(hint.contains("Manual Chart"));
+        assert!(hint.contains("News Wire"));
+        assert!(hint.contains("24h Dial"));
+        assert!(hint.contains("ECO Calendar"));
     }
 
     #[test]
