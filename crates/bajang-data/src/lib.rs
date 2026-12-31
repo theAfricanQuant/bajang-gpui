@@ -1,5 +1,6 @@
 //! `bajang-data`: free market data for bàjāng-gpui.
 //!
+//! - [`binance`]: zero-key Binance public market-data kline client and atomic Parquet writer.
 //! - [`catalog`]: unified local source registry (`catalog.json`) and provider routing.
 //! - [`oanda`]: OANDA v20 Practice/Live candle client and atomic Parquet writer.
 //! - [`yahoo`]: Yahoo Finance `/v8/finance/chart` URL builder, parser, and
@@ -10,6 +11,7 @@
 //! - [`sessions`]: DST-aware market session schedules, clocks, and countdowns.
 //! - [`types`]: [`Bar`], [`Timeframe`], [`DataError`].
 
+pub mod binance;
 pub mod cache;
 pub mod catalog;
 pub mod eco_calendar;
