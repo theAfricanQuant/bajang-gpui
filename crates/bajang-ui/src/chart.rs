@@ -132,6 +132,153 @@ pub struct SymbolPreset {
     pub label: String,
 }
 
+/// Starter Yahoo Finance tickers for Equities & ETFs.
+pub const STARTER_YAHOO_SYMBOLS: &[(&str, &str)] = &[
+    ("SPY", "SPDR S&P 500"),
+    ("QQQ", "Invesco QQQ"),
+    ("AAPL", "Apple"),
+    ("MSFT", "Microsoft"),
+    ("NVDA", "Nvidia"),
+    ("TSLA", "Tesla"),
+    ("AMZN", "Amazon"),
+    ("META", "Meta"),
+];
+
+/// Result of resolving a symbol submitted via the Manual Chart ticker search box.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TickerSubmitResult {
+    Fortress { index: usize, symbol: String },
+    Yahoo { symbol: String, added: bool },
+    Blocked(String),
+    Empty,
+}
+
+/// Interactive actions emitted by the Manual Chart grouped ticker dropdown.
+#[derive(Debug, Clone)]
+pub enum TickerDropdownAction {
+    FocusSearch,
+    SubmitQuery,
+    SelectYahoo(String),
+    RemoveCustomYahoo(String),
+}
+
+/// Filter discovered Fortress presets by case-insensitive substring match against ticker or label.
+pub fn filter_fortress_presets<'a>(
+    presets: &'a [SymbolPreset],
+    query: &str,
+) -> Vec<(usize, &'a SymbolPreset)> {
+    let q = query.trim().to_ascii_lowercase();
+    presets
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| {
+            q.is_empty()
+                || p.ticker.to_ascii_lowercase().contains(&q)
+                || p.label.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
+/// Filter starter + user-added Yahoo symbols by case-insensitive substring match.
+/// Returns `(symbol, label, is_custom)`.
+pub fn filter_yahoo_symbols(custom: &[String], query: &str) -> Vec<(String, String, bool)> {
+    let q = query.trim().to_ascii_lowercase();
+    let mut out = Vec::new();
+    for &(sym, label) in STARTER_YAHOO_SYMBOLS {
+        if q.is_empty()
+            || sym.to_ascii_lowercase().contains(&q)
+            || label.to_ascii_lowercase().contains(&q)
+        {
+            out.push((sym.to_string(), label.to_string(), false));
+        }
+    }
+    for sym in custom {
+        if STARTER_YAHOO_SYMBOLS
+            .iter()
+            .any(|(s, _)| s.eq_ignore_ascii_case(sym))
+        {
+            continue;
+        }
+        if q.is_empty() || sym.to_ascii_lowercase().contains(&q) {
+            out.push((sym.clone(), "Custom".to_string(), true));
+        }
+    }
+    out
+}
+
+/// Return the uppercased query when it is non-empty and does not exactly match
+/// any Fortress preset, starter Yahoo symbol, or custom Yahoo symbol.
+pub fn should_show_add_yahoo_row(
+    query: &str,
+    fortress_presets: &[SymbolPreset],
+    custom_yahoo_symbols: &[String],
+) -> Option<String> {
+    let sym = query.trim().to_ascii_uppercase();
+    if sym.is_empty() {
+        return None;
+    }
+    let in_fortress = fortress_presets
+        .iter()
+        .any(|p| p.ticker.eq_ignore_ascii_case(&sym));
+    let in_starters = STARTER_YAHOO_SYMBOLS
+        .iter()
+        .any(|(s, _)| s.eq_ignore_ascii_case(&sym));
+    let in_custom = custom_yahoo_symbols
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(&sym));
+    if in_fortress || in_starters || in_custom {
+        None
+    } else {
+        Some(sym)
+    }
+}
+
+/// Resolve a submitted ticker query from the Manual Chart dropdown.
+///
+/// - Exact match in `fortress_presets` routes directly to Fortress.
+/// - FX/Metal/CFD symbols blocked by the Yahoo guard return a clear inline error.
+/// - Valid Stock/ETF/Future/Index/Crypto symbols route to Yahoo and are appended
+///   to `custom_yahoo_symbols` when not already in starters or custom list.
+pub fn resolve_ticker_submit(
+    query: &str,
+    fortress_presets: &[SymbolPreset],
+    custom_yahoo_symbols: &mut Vec<String>,
+) -> TickerSubmitResult {
+    let sym = query.trim().to_ascii_uppercase();
+    if sym.is_empty() {
+        return TickerSubmitResult::Empty;
+    }
+    if let Some((index, preset)) = fortress_presets
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.ticker.eq_ignore_ascii_case(&sym))
+    {
+        return TickerSubmitResult::Fortress {
+            index,
+            symbol: preset.ticker.clone(),
+        };
+    }
+    let class = infer_asset_class(&sym);
+    if !is_yahoo_allowed(class) {
+        return TickerSubmitResult::Blocked(
+            "FX/Gold/CFD symbols use Fortress/Dukascopy, not Yahoo.".to_string(),
+        );
+    }
+    let in_starters = STARTER_YAHOO_SYMBOLS
+        .iter()
+        .any(|(s, _)| s.eq_ignore_ascii_case(&sym));
+    let in_custom = custom_yahoo_symbols
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(&sym));
+    let added = if !in_starters && !in_custom {
+        custom_yahoo_symbols.push(sym.clone());
+        true
+    } else {
+        false
+    };
+    TickerSubmitResult::Yahoo { symbol: sym, added }
+}
+
 pub fn symbol_presets() -> Vec<SymbolPreset> {
     discover_fortress_assets(None)
         .into_iter()
@@ -1011,6 +1158,11 @@ pub struct ChartState {
     pub show_macdv: bool,
     pub show_drawings: bool,
     pub symbol_index: usize,
+    pub active_yahoo_symbol: Option<String>,
+    pub custom_yahoo_symbols: Vec<String>,
+    pub ticker_search_query: String,
+    pub ticker_search_focused: bool,
+    pub ticker_search_error: Option<String>,
     pub session_pair: bajang_core::sessions::SessionPair,
     pub timeframe: Timeframe,
     pub bars: Vec<Bar>,
@@ -1666,6 +1818,11 @@ impl ChartState {
             show_macdv: false,
             show_drawings: true,
             symbol_index: default_symbol_idx,
+            active_yahoo_symbol: None,
+            custom_yahoo_symbols: Vec::new(),
+            ticker_search_query: String::new(),
+            ticker_search_focused: false,
+            ticker_search_error: None,
             session_pair: bajang_core::sessions::default_session_pair_for_symbol("XAUUSD"),
             timeframe: tf,
             bars,
@@ -1699,6 +1856,9 @@ impl ChartState {
     }
 
     pub fn active_symbol(&self) -> &str {
+        if let Some(sym) = self.active_yahoo_symbol.as_deref() {
+            return sym;
+        }
         self.presets
             .get(self.symbol_index)
             .or_else(|| self.presets.first())
@@ -1707,7 +1867,10 @@ impl ChartState {
     }
 
     pub fn refresh_presets(&mut self) {
-        let current = self.active_symbol().to_string();
+        let current = self.presets
+            .get(self.symbol_index)
+            .map(|p| p.ticker.clone())
+            .unwrap_or_else(|| "XAUUSD".to_string());
         self.presets = symbol_presets();
         self.symbol_index = self
             .presets
@@ -2032,6 +2195,7 @@ pub fn render_chart_panel<V: 'static>(
     cx: &mut Context<V>,
     on_toggle_symbol_dropdown: impl Fn(&mut V, &mut Context<V>) + 'static + Clone,
     on_select_symbol: impl Fn(&mut V, usize, &mut Context<V>) + 'static + Clone,
+    on_ticker_action: impl Fn(&mut V, TickerDropdownAction, &mut Context<V>) + 'static + Clone,
     on_select_tf: impl Fn(&mut V, Timeframe, &mut Context<V>) + 'static + Clone,
     on_refresh: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_sync: impl Fn(&mut V, &mut Context<V>) + 'static,
@@ -3159,41 +3323,119 @@ pub fn render_chart_panel<V: 'static>(
         .child(tf_pills)
         .child(controls);
 
-    // Symbol selector chips
-    let presets = &state.presets;
+    // Grouped ticker dropdown: Search / + Symbol input + Fortress M5 + Stocks & ETFs (Yahoo)
     let symbol_chips = symbol_dropdown_open.then(|| {
-        presets.iter().enumerate().fold(
+        let query = state.ticker_search_query.clone();
+        let filtered_fortress = filter_fortress_presets(&state.presets, &query);
+        let filtered_yahoo = filter_yahoo_symbols(&state.custom_yahoo_symbols, &query);
+        let add_row_sym =
+            should_show_add_yahoo_row(&query, &state.presets, &state.custom_yahoo_symbols);
+        let fortress_header = if state.source == DataSource::Fortress && has_volume {
+            "FORTRESS M5 · VOL"
+        } else {
+            "FORTRESS M5"
+        };
+
+        let on_focus = on_ticker_action.clone();
+        let search_box = div()
+            .id("chart-ticker-search")
+            .w_full()
+            .px_2p5()
+            .py_1p5()
+            .rounded_sm()
+            .cursor_text()
+            .bg(ROW_ALT)
+            .border_1()
+            .border_color(if state.ticker_search_focused {
+                ACCENT
+            } else {
+                BORDER
+            })
+            .text_xs()
+            .text_color(if query.is_empty() { MUTED } else { TEXT })
+            .whitespace_nowrap()
+            .overflow_hidden()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    on_focus(this, TickerDropdownAction::FocusSearch, cx);
+                }),
+            )
+            .child(if query.is_empty() {
+                if state.ticker_search_focused {
+                    "▏ Search or add symbol (e.g. AAPL, ES=F)…".to_string()
+                } else {
+                    "Search or add symbol (e.g. AAPL, ES=F)…".to_string()
+                }
+            } else if state.ticker_search_focused {
+                format!("{query}▏")
+            } else {
+                query.clone()
+            });
+
+        let error_banner = state.ticker_search_error.as_ref().map(|msg| {
             div()
-                .id("chart-symbol-menu")
-                .occlude()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
-                )
-                .absolute()
-                .top(px(38.))
-                .left_0()
-                .w(px(210.))
-                .max_h(px(360.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_0()
-                .p_1()
-                .bg(CARD)
+                .px_2()
+                .py_1()
+                .rounded_sm()
+                .bg(DOWN_BG)
+                .text_color(DOWN_FG)
+                .text_xs()
+                .child(msg.clone())
+        });
+
+        let no_matches = filtered_fortress.is_empty() && filtered_yahoo.is_empty();
+        let on_add = on_ticker_action.clone();
+        let has_add_row = add_row_sym.is_some();
+        let add_row = add_row_sym.map(|sym| {
+            div()
+                .id("chart-ticker-add-row")
+                .px_2p5()
+                .py_1p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .bg(SCREENED_BG)
                 .border_1()
                 .border_color(BORDER)
-                .rounded_md()
-                .shadow_lg(),
-            |row, (idx, preset)| {
-                let active = idx == state.symbol_index;
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(SCREENED_FG)
+                .hover(|s| s.border_color(ACCENT))
+                .child(format!("+ Load \"{sym}\""))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    on_add(this, TickerDropdownAction::SubmitQuery, cx);
+                }))
+        });
+
+        let mut list = div()
+            .id("chart-symbol-scroll-list")
+            .flex()
+            .flex_col()
+            .gap_0()
+            .max_h(px(330.))
+            .overflow_y_scroll();
+
+        if !filtered_fortress.is_empty() {
+            list = list.child(
+                div()
+                    .px_2p5()
+                    .pt_1p5()
+                    .pb_0p5()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(MUTED)
+                    .child(fortress_header),
+            );
+            for (idx, preset) in filtered_fortress {
+                let active = state.active_yahoo_symbol.is_none() && idx == state.symbol_index;
                 let cb = on_select_symbol.clone();
-                row.child(
+                list = list.child(
                     div()
                         .id(format!("chart-sym-{idx}"))
-                        .px_3()
+                        .px_2p5()
                         .py_1p5()
-                        .rounded_md()
+                        .rounded_sm()
                         .cursor_pointer()
                         .text_xs()
                         .when(active, |el| {
@@ -3201,14 +3443,141 @@ pub fn render_chart_panel<V: 'static>(
                                 .text_color(ACCENT_DARK)
                                 .font_weight(FontWeight::SEMIBOLD)
                         })
-                        .when(!active, |el| el.bg(CARD).text_color(MUTED))
+                        .when(!active, |el| {
+                            el.bg(CARD)
+                                .text_color(TEXT)
+                                .hover(|s| s.bg(ROW_ALT))
+                        })
                         .child(format!("{} · {}", preset.ticker, preset.label))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             cb(this, idx, cx);
                         })),
-                )
-            },
-        )
+                );
+            }
+        }
+
+        if !filtered_yahoo.is_empty() {
+            list = list.child(
+                div()
+                    .px_2p5()
+                    .pt_2()
+                    .pb_0p5()
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(MUTED)
+                    .child("STOCKS & ETFs · YAHOO"),
+            );
+            for (sym, label, is_custom) in filtered_yahoo {
+                let active = state
+                    .active_yahoo_symbol
+                    .as_deref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&sym));
+                let cb_select = on_ticker_action.clone();
+                let cb_remove = on_ticker_action.clone();
+                let sym_sel = sym.clone();
+                let sym_rem = sym.clone();
+                let sym_id = sym.clone();
+                let mut row = div()
+                    .id(format!("chart-yahoo-{sym_id}"))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_xs()
+                    .when(active, |el| {
+                        el.bg(ACCENT)
+                            .text_color(ACCENT_DARK)
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |el| {
+                        el.bg(CARD)
+                            .text_color(TEXT)
+                            .hover(|s| s.bg(ROW_ALT))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cb_select(this, TickerDropdownAction::SelectYahoo(sym_sel.clone()), cx);
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(format!("{sym} · {label}")),
+                    );
+                if is_custom {
+                    row = row.child(
+                        div()
+                            .id(format!("chart-yahoo-rm-{sym}"))
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .text_xs()
+                            .cursor_pointer()
+                            .text_color(if active { ACCENT_DARK } else { MUTED })
+                            .hover(|s| s.bg(DOWN_BG).text_color(DOWN_FG))
+                            .child("×")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                cb_remove(
+                                    this,
+                                    TickerDropdownAction::RemoveCustomYahoo(sym_rem.clone()),
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                list = list.child(row);
+            }
+        }
+
+        if no_matches && !has_add_row && state.ticker_search_error.is_none() {
+            list = list.child(
+                div()
+                    .px_2p5()
+                    .py_2()
+                    .text_xs()
+                    .text_color(MUTED)
+                    .child("No matching symbols"),
+            );
+        }
+
+        div()
+            .id("chart-symbol-menu")
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+            )
+            .absolute()
+            .top(px(38.))
+            .left_0()
+            .w(px(276.))
+            .max_h(px(440.))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_1p5()
+            .bg(CARD)
+            .border_1()
+            .border_color(BORDER)
+            .rounded_md()
+            .shadow_lg()
+            .child(search_box)
+            .when_some(error_banner, |el, b| el.child(b))
+            .when_some(add_row, |el, r| el.child(r))
+            .child(list)
     });
 
     // Compact OHLCV + enabled indicators HUD bar (hovered bar or latest bar)
@@ -7551,5 +7920,134 @@ mod tests {
         assert!(!chart.ruler_mode);
         assert_eq!(chart.drawings.active(&sym).tool, DrawingTool::None);
         assert!(!chart.cancel_ruler());
+    }
+
+    #[::core::prelude::v1::test]
+    fn ticker_dropdown_filters_fortress_and_yahoo_case_insensitively() {
+        let presets = vec![
+            SymbolPreset {
+                ticker: "XAUUSD".into(),
+                label: "Gold".into(),
+            },
+            SymbolPreset {
+                ticker: "EURUSD".into(),
+                label: "Euro / USD".into(),
+            },
+        ];
+        let custom = vec!["BTC-USD".to_string(), "ES=F".to_string()];
+
+        assert_eq!(filter_fortress_presets(&presets, "").len(), 2);
+        let gold = filter_fortress_presets(&presets, "gold");
+        assert_eq!(gold.len(), 1);
+        assert_eq!(gold[0].1.ticker, "XAUUSD");
+
+        let nv = filter_yahoo_symbols(&custom, "nvd");
+        assert_eq!(nv.len(), 1);
+        assert_eq!(nv[0].0, "NVDA");
+        assert!(!nv[0].2);
+
+        let btc = filter_yahoo_symbols(&custom, "btc");
+        assert_eq!(btc.len(), 1);
+        assert_eq!(btc[0].0, "BTC-USD");
+        assert!(btc[0].2);
+    }
+
+    #[::core::prelude::v1::test]
+    fn resolve_ticker_submit_routes_fortress_blocks_fx_and_dedupes_yahoo() {
+        let presets = vec![
+            SymbolPreset {
+                ticker: "XAUUSD".into(),
+                label: "Gold".into(),
+            },
+            SymbolPreset {
+                ticker: "EURUSD".into(),
+                label: "EUR/USD".into(),
+            },
+            SymbolPreset {
+                ticker: "US500".into(),
+                label: "US 500".into(),
+            },
+        ];
+        let mut custom = Vec::new();
+
+        // Empty query
+        assert_eq!(
+            resolve_ticker_submit("   ", &presets, &mut custom),
+            TickerSubmitResult::Empty
+        );
+
+        // Exact Fortress match routes directly to Fortress
+        assert_eq!(
+            resolve_ticker_submit("  xauusd ", &presets, &mut custom),
+            TickerSubmitResult::Fortress {
+                index: 0,
+                symbol: "XAUUSD".into(),
+            }
+        );
+        assert_eq!(
+            resolve_ticker_submit("us500", &presets, &mut custom),
+            TickerSubmitResult::Fortress {
+                index: 2,
+                symbol: "US500".into(),
+            }
+        );
+
+        // Blocked FX/Metal/CFD not in Fortress returns guard error
+        match resolve_ticker_submit("GBPJPY", &presets, &mut custom) {
+            TickerSubmitResult::Blocked(msg) => {
+                assert!(msg.contains("Fortress/Dukascopy"));
+            }
+            other => panic!("expected Blocked, got {other:?}"),
+        }
+        assert!(custom.is_empty());
+
+        // Starter Yahoo symbol routes to Yahoo without duplicating into custom
+        assert_eq!(
+            resolve_ticker_submit("aapl", &presets, &mut custom),
+            TickerSubmitResult::Yahoo {
+                symbol: "AAPL".into(),
+                added: false,
+            }
+        );
+        assert!(custom.is_empty());
+
+        // Valid custom Equity/Future/Index/Crypto appends once without duplicates
+        for (input, expected) in [
+            ("es=f", "ES=F"),
+            ("^gspc", "^GSPC"),
+            ("btc-usd", "BTC-USD"),
+            ("pltr", "PLTR"),
+        ] {
+            assert_eq!(
+                resolve_ticker_submit(input, &presets, &mut custom),
+                TickerSubmitResult::Yahoo {
+                    symbol: expected.into(),
+                    added: true,
+                }
+            );
+            assert_eq!(
+                resolve_ticker_submit(input, &presets, &mut custom),
+                TickerSubmitResult::Yahoo {
+                    symbol: expected.into(),
+                    added: false,
+                }
+            );
+        }
+        assert_eq!(custom, vec!["ES=F", "^GSPC", "BTC-USD", "PLTR"]);
+
+        // Add-row visibility helper
+        assert_eq!(
+            should_show_add_yahoo_row("xauusd", &presets, &custom),
+            None
+        );
+        assert_eq!(should_show_add_yahoo_row("SPY", &presets, &custom), None);
+        assert_eq!(
+            should_show_add_yahoo_row("btc-usd", &presets, &custom),
+            None
+        );
+        assert_eq!(
+            should_show_add_yahoo_row(" amd ", &presets, &custom),
+            Some("AMD".into())
+        );
     }
 }
