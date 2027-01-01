@@ -1546,6 +1546,82 @@ pub fn visible_gold_box_windows(
     &boxes[first..first + len]
 }
 
+/// Computed horizontal draw spans for a single Gold Box window clipped to the
+/// visible plot bounds `[origin_x, origin_x + width]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GoldBoxDrawGeometry {
+    /// Visible box body horizontal span `[x0, x1]`, if any bar of the box is in view.
+    pub box_span: Option<(f32, f32)>,
+    /// Visible dashed High/Low ray horizontal span `[lx0, lx1]`, if post-box bars are in view.
+    pub ray_span: Option<(f32, f32)>,
+    /// Center x-coordinate of the vertical `18:55` NY+7 exit line, if in view.
+    pub exit_x: Option<f32>,
+}
+
+/// Computes clipped horizontal draw geometry for `bx` against `[vis_start, vis_start + vis_len)`.
+///
+/// Dashed High/Low rays remain pinned to `origin_x` even after the box body
+/// (`bx.end_idx`) scrolls off the left edge, all the way until `bx.exit_idx`
+/// (or the box end when `exit_idx` is `None`) exits the viewport.
+pub fn gold_box_draw_geometry(
+    bx: &GoldBoxWindow,
+    vis_start: usize,
+    vis_len: usize,
+    origin_x: f32,
+    width: f32,
+) -> GoldBoxDrawGeometry {
+    if vis_len == 0 || width <= 0.0 {
+        return GoldBoxDrawGeometry {
+            box_span: None,
+            ray_span: None,
+            exit_x: None,
+        };
+    }
+    let vis_end = vis_start + vis_len;
+    let slot_w = width / vis_len as f32;
+    let plot_right = origin_x + width;
+    let last_vis_idx = vis_end.saturating_sub(1);
+
+    let clipped_start = bx.start_idx.max(vis_start);
+    let clipped_end = bx.end_idx.min(last_vis_idx);
+    let (box_span, lx0) = if clipped_start <= clipped_end {
+        let x0 = (origin_x + (clipped_start - vis_start) as f32 * slot_w).clamp(origin_x, plot_right);
+        let x1 = (origin_x + (clipped_end - vis_start + 1) as f32 * slot_w).clamp(origin_x, plot_right);
+        (Some((x0, x1)), x1)
+    } else if bx.end_idx < vis_start {
+        // Box body scrolled completely off the left edge; pin rays to plot_left.
+        (None, origin_x)
+    } else {
+        (None, plot_right)
+    };
+
+    // Extend dashed box high/low lines until the 18:55 exit marker (or visible edge).
+    let ray_span = bx
+        .exit_idx
+        .or(Some(last_vis_idx))
+        .filter(|_| bx.end_idx < last_vis_idx || clipped_start <= clipped_end)
+        .and_then(|end_idx| {
+            let ext_end_idx = end_idx.min(last_vis_idx);
+            if ext_end_idx < vis_start {
+                return None;
+            }
+            let lx1 = (origin_x + (ext_end_idx - vis_start + 1) as f32 * slot_w)
+                .clamp(origin_x, plot_right);
+            (lx1 > lx0).then_some((lx0, lx1))
+        });
+
+    let exit_x = bx.exit_idx.and_then(|ex| {
+        (ex >= vis_start && ex < vis_end)
+            .then(|| origin_x + (ex - vis_start) as f32 * slot_w + slot_w * 0.5)
+    });
+
+    GoldBoxDrawGeometry {
+        box_span,
+        ray_span,
+        exit_x,
+    }
+}
+
 /// Paints amber pre-London Gold Box regions (`WARN_FG`), dashed high/low
 /// reference lines, and vertical `18:55` NY+7 time-exit markers.
 #[allow(clippy::too_many_arguments)]
@@ -1568,7 +1644,6 @@ pub fn paint_gold_boxes(
     if visible_boxes.is_empty() {
         return;
     }
-    let slot_w = width / vis_len as f32;
     let bottom = top + height;
     let fill = with_alpha(WARN_FG, 0.14);
     let border = with_alpha(WARN_FG, 0.55);
@@ -1576,61 +1651,50 @@ pub fn paint_gold_boxes(
     let exit_color = with_alpha(WARN_FG, 0.55);
 
     for bx in visible_boxes {
-        let clipped_start = bx.start_idx.max(vis_start);
-        let clipped_end = bx.end_idx.min(vis_end.saturating_sub(1));
-        if clipped_start <= clipped_end {
-            let x0 = origin_x + (clipped_start - vis_start) as f32 * slot_w;
-            let x1 = origin_x + (clipped_end - vis_start + 1) as f32 * slot_w;
-            let y_high = price_to_y(bx.high).clamp(top, bottom);
-            let y_low = price_to_y(bx.low).clamp(top, bottom);
+        let geom = gold_box_draw_geometry(bx, vis_start, vis_len, origin_x, width);
+        let y_high = price_to_y(bx.high).clamp(top, bottom);
+        let y_low = price_to_y(bx.low).clamp(top, bottom);
+
+        if let Some((x0, x1)) = geom.box_span {
             let box_y = y_high.min(y_low);
             let box_h = (y_low - y_high).abs().max(1.0);
             window.paint_quad(quad(
-                Bounds::new(point(px(x0), px(box_y)), size(px((x1 - x0).max(1.0)), px(box_h))),
+                Bounds::new(
+                    point(px(x0), px(box_y)),
+                    size(px((x1 - x0).max(1.0)), px(box_h)),
+                ),
                 Corners::default(),
                 fill,
                 Edges::all(px(1.0)),
                 border,
                 BorderStyle::Solid,
             ));
+        }
 
-            // Extend dashed box high/low lines until the 18:55 exit marker (or visible edge).
-            let ext_end_idx = bx
-                .exit_idx
-                .unwrap_or(vis_end.saturating_sub(1))
-                .min(vis_end.saturating_sub(1));
-            if ext_end_idx >= clipped_start {
-                let lx0 = x1.min(origin_x + width);
-                let lx1 = origin_x + (ext_end_idx - vis_start + 1) as f32 * slot_w;
-                if lx1 > lx0 {
-                    for y_line in [y_high, y_low] {
-                        let mut x = lx0;
-                        while x < lx1 {
-                            let seg_w = (lx1 - x).min(6.0);
-                            window.paint_quad(gpui::fill(
-                                Bounds::new(point(px(x), px(y_line - 0.5)), size(px(seg_w), px(1.0))),
-                                line_color,
-                            ));
-                            x += 10.0;
-                        }
-                    }
+        if let Some((lx0, lx1)) = geom.ray_span {
+            for y_line in [y_high, y_low] {
+                let mut x = lx0;
+                while x < lx1 {
+                    let seg_w = (lx1 - x).min(6.0);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(px(x), px(y_line - 0.5)), size(px(seg_w), px(1.0))),
+                        line_color,
+                    ));
+                    x += 10.0;
                 }
             }
         }
 
         // Vertical dashed 18:55 NY+7 time-exit marker.
-        if let Some(ex) = bx.exit_idx {
-            if ex >= vis_start && ex < vis_end {
-                let ex_x = origin_x + (ex - vis_start) as f32 * slot_w + slot_w * 0.5;
-                let mut y = top;
-                while y < bottom {
-                    let seg_h = (bottom - y).min(5.0);
-                    window.paint_quad(gpui::fill(
-                        Bounds::new(point(px(ex_x - 0.5), px(y)), size(px(1.0), px(seg_h))),
-                        exit_color,
-                    ));
-                    y += 10.0;
-                }
+        if let Some(ex_x) = geom.exit_x {
+            let mut y = top;
+            while y < bottom {
+                let seg_h = (bottom - y).min(5.0);
+                window.paint_quad(gpui::fill(
+                    Bounds::new(point(px(ex_x - 0.5), px(y)), size(px(1.0), px(seg_h))),
+                    exit_color,
+                ));
+                y += 10.0;
             }
         }
     }
@@ -2678,6 +2742,86 @@ mod tests {
         assert!(visible_gold_box_windows(&boxes, 600, 600).is_empty());
         assert!(visible_gold_box_windows(&boxes, 800, 850).is_empty());
         assert!(visible_gold_box_windows(&[], 0, 100).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn gold_box_pan_clipping_keeps_remainder_and_rays_visible() {
+        // Simulate a winter day (2026-12-31, EST -> NY+7 = UTC+2) of 5m bars:
+        // 03:05 NY+7 = 01:05 UTC (idx 13), last box bar 04:00 UTC (idx 48),
+        // 06:05 NY+7 = 04:05 UTC (idx 49), exit 18:55 NY+7 = 16:55 UTC (idx 203).
+        let day = days_from_civil(2026, 12, 31);
+        let day_start = day * 86_400;
+        let bars: Vec<Bar> = (0..288usize)
+            .map(|i| {
+                let ts = day_start + (i as i64) * 300;
+                make_bar(ts, 2600.0, 2605.0, 2595.0, 2602.0)
+            })
+            .collect();
+        let boxes = compute_gold_box_windows(&bars);
+        assert_eq!(boxes.len(), 1);
+        let bx = boxes[0];
+        assert_eq!(bx.start_idx, 13);
+        assert_eq!(bx.end_idx, 48);
+        assert_eq!(bx.exit_idx, Some(203));
+
+        let origin_x = 100.0;
+        let width = 1000.0;
+
+        // Case 1: Box partially scrolled off the left edge (vis_start strictly inside box).
+        let vis_start = 30;
+        let vis_len = 200; // vis_end = 230 (past exit_idx 203)
+        let slot_w = width / vis_len as f32;
+        let vis = visible_gold_box_windows(&boxes, vis_start, vis_start + vis_len);
+        assert_eq!(vis.len(), 1);
+        let g = gold_box_draw_geometry(&vis[0], vis_start, vis_len, origin_x, width);
+        assert_eq!(
+            g.box_span,
+            Some((origin_x, origin_x + (48 - 30 + 1) as f32 * slot_w))
+        );
+        assert_eq!(
+            g.ray_span,
+            Some((
+                origin_x + (48 - 30 + 1) as f32 * slot_w,
+                origin_x + (203 - 30 + 1) as f32 * slot_w,
+            ))
+        );
+        assert_eq!(
+            g.exit_x,
+            Some(origin_x + (203 - 30) as f32 * slot_w + slot_w * 0.5)
+        );
+
+        // Case 2: Exact pan report — left edge at 12/31 04:05 UTC (idx 49, right after bx.end_idx),
+        // viewport spans 04:05 UTC..16:05 UTC (vis_len = 144, vis_end = 193 < exit_idx 203).
+        let vis_start = 49;
+        let vis_len = 144;
+        let vis = visible_gold_box_windows(&boxes, vis_start, vis_start + vis_len);
+        assert_eq!(vis.len(), 1);
+        let g = gold_box_draw_geometry(&vis[0], vis_start, vis_len, origin_x, width);
+        assert_eq!(g.box_span, None);
+        assert_eq!(g.ray_span, Some((origin_x, origin_x + width)));
+        assert_eq!(g.exit_x, None);
+
+        // Case 3: Box body off left edge, exit marker visible inside viewport.
+        let vis_start = 49;
+        let vis_len = 180; // vis_end = 229 > exit_idx 203
+        let slot_w = width / vis_len as f32;
+        let vis = visible_gold_box_windows(&boxes, vis_start, vis_start + vis_len);
+        assert_eq!(vis.len(), 1);
+        let g = gold_box_draw_geometry(&vis[0], vis_start, vis_len, origin_x, width);
+        assert_eq!(g.box_span, None);
+        assert_eq!(
+            g.ray_span,
+            Some((origin_x, origin_x + (203 - 49 + 1) as f32 * slot_w))
+        );
+        assert_eq!(
+            g.exit_x,
+            Some(origin_x + (203 - 49) as f32 * slot_w + slot_w * 0.5)
+        );
+
+        // Case 4: Exit marker also scrolled off left edge.
+        let vis_start = 204;
+        let vis_len = 80;
+        assert!(visible_gold_box_windows(&boxes, vis_start, vis_start + vis_len).is_empty());
     }
 
     #[::core::prelude::v1::test]
