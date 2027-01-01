@@ -2744,6 +2744,7 @@ pub fn render_chart_panel<V: 'static>(
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| cb(this, action, cx)))
         };
         let mut row = div()
+            .occlude()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
@@ -3111,6 +3112,7 @@ pub fn render_chart_panel<V: 'static>(
                         || state.demarkers_open,
                     |e| e.text_color(ACCENT),
                 )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| on_toggle_demarkers(this, cx)),
                 );
@@ -3119,12 +3121,14 @@ pub fn render_chart_panel<V: 'static>(
                 .relative()
                 .child(demarker_button);
             if state.demarkers_open {
-                wrapper.child(deferred(
-                    div()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
-                        )
+                wrapper.child(
+                    deferred(
+                        div()
+                            .occlude()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation()),
+                            )
                         .absolute()
                         .top_full()
                         .left_0()
@@ -3246,7 +3250,9 @@ pub fn render_chart_panel<V: 'static>(
                                     }))
                                 }),
                         ),
-                ))
+                    )
+                    .with_priority(1),
+                )
             } else {
                 wrapper
             }
@@ -3276,11 +3282,14 @@ pub fn render_chart_panel<V: 'static>(
                         } else {
                             "Indicators ▾".to_string()
                         })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             on_toggle_indicators_panel(this, cx);
                         })),
                 )
-                .when_some(indicators_menu, |el, menu| el.child(deferred(menu))),
+                .when_some(indicators_menu, |el, menu| {
+                    el.child(deferred(menu).with_priority(1))
+                }),
         )
         .when(
             state.drawings.active(symbol).pending.is_some(),
@@ -3344,6 +3353,7 @@ pub fn render_chart_panel<V: 'static>(
         .border_color(BORDER)
         .text_color(ACCENT)
         .child(format!("{symbol} ▾"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| symbol_toggle(this, cx)));
     let header = div()
         .relative()
@@ -6564,7 +6574,9 @@ pub fn render_chart_panel<V: 'static>(
         .border_color(BORDER)
         .overflow_hidden()
         .child(header)
-        .when_some(symbol_chips, |el, menu| el.child(deferred(menu)))
+        .when_some(symbol_chips, |el, menu| {
+            el.child(deferred(menu).with_priority(1))
+        })
         .child(hud)
         .child(legend)
         .when_some(drill_breadcrumb, |el, bar| el.child(bar))

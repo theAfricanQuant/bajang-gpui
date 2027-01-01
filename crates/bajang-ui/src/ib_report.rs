@@ -1037,6 +1037,7 @@ fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div
             .text_color(TEXT)
             .whitespace_nowrap()
             .child(format!("{} ▾", cur_asset.symbol))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(handlers.on_toggle_ticker),
     );
 
@@ -1114,6 +1115,7 @@ fn render_controls_row(state: &IbReportState, handlers: ControlsHandlers) -> Div
             .text_color(TEXT)
             .whitespace_nowrap()
             .child(format!("{} ▾", format_ib_duration(state.ib_bars)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(handlers.on_toggle_duration),
     );
 

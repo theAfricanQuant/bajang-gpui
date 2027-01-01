@@ -497,7 +497,249 @@ struct BajangApp {
     logo: Arc<Image>,
 }
 
+/// Every dropdown / popover menu managed across the application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppDropdown {
+    BaseAnchor,
+    SessionPair,
+    IbDuration,
+    Stretch,
+    BreakoutFilter,
+    OverlayLevels,
+    Symbol,
+    ChartDemarkers,
+    ChartIndicators,
+    StrategiesTicker,
+    StrategiesSort,
+    StrategiesBasePrice,
+    StrategiesOffsetMode,
+    IbReportTicker,
+    IbReportDuration,
+    NewsSessions,
+    NewsTz,
+}
+
+impl AppDropdown {
+    #[cfg(test)]
+    const ALL: [AppDropdown; 17] = [
+        AppDropdown::BaseAnchor,
+        AppDropdown::SessionPair,
+        AppDropdown::IbDuration,
+        AppDropdown::Stretch,
+        AppDropdown::BreakoutFilter,
+        AppDropdown::OverlayLevels,
+        AppDropdown::Symbol,
+        AppDropdown::ChartDemarkers,
+        AppDropdown::ChartIndicators,
+        AppDropdown::StrategiesTicker,
+        AppDropdown::StrategiesSort,
+        AppDropdown::StrategiesBasePrice,
+        AppDropdown::StrategiesOffsetMode,
+        AppDropdown::IbReportTicker,
+        AppDropdown::IbReportDuration,
+        AppDropdown::NewsSessions,
+        AppDropdown::NewsTz,
+    ];
+}
+
+struct DropdownRefs<'a> {
+    base_anchor_open: &'a mut bool,
+    session_pair_open: &'a mut bool,
+    ib_dropdown_open: &'a mut bool,
+    stretch_dropdown_open: &'a mut bool,
+    filter_dropdown_open: &'a mut bool,
+    levels_dropdown_open: &'a mut bool,
+    symbol_dropdown_open: &'a mut bool,
+    draft_overlay_levels: &'a mut OverlayLevels,
+    center_view: AppView,
+    chart: &'a mut ChartState,
+    strategies_home: &'a mut StrategiesHomeState,
+    ib_report: &'a mut ib_report::IbReportState,
+    news_state: &'a mut news_view::NewsViewState,
+}
+
+impl DropdownRefs<'_> {
+    fn any_open(&self) -> bool {
+        *self.base_anchor_open
+            || *self.session_pair_open
+            || *self.ib_dropdown_open
+            || *self.stretch_dropdown_open
+            || *self.filter_dropdown_open
+            || *self.levels_dropdown_open
+            || *self.symbol_dropdown_open
+            || self.chart.demarkers_open
+            || self.chart.indicators_open
+            || self.strategies_home.ticker_dropdown_open
+            || self.strategies_home.sort_dropdown_open
+            || self.strategies_home.base_price_dropdown_open
+            || self.strategies_home.offset_mode_dropdown_open
+            || self.ib_report.ticker_menu_open
+            || self.ib_report.duration_menu_open
+            || self.news_state.tz_dropdown_open
+            || self.news_state.sessions_dropdown_open
+    }
+
+    fn close_all(&mut self) {
+        *self.base_anchor_open = false;
+        *self.session_pair_open = false;
+        *self.ib_dropdown_open = false;
+        *self.stretch_dropdown_open = false;
+        *self.filter_dropdown_open = false;
+        *self.levels_dropdown_open = false;
+        if *self.symbol_dropdown_open {
+            *self.symbol_dropdown_open = false;
+            self.chart.ticker_search_focused = false;
+            self.chart.ticker_search_error = None;
+            self.chart.ticker_search_query.clear();
+        }
+        self.chart.demarkers_open = false;
+        self.chart.indicators_open = false;
+        self.strategies_home.close_dropdowns();
+        self.ib_report.ticker_menu_open = false;
+        self.ib_report.duration_menu_open = false;
+        self.news_state.tz_dropdown_open = false;
+        self.news_state.sessions_dropdown_open = false;
+    }
+
+    fn is_open(&self, target: AppDropdown) -> bool {
+        match target {
+            AppDropdown::BaseAnchor => *self.base_anchor_open,
+            AppDropdown::SessionPair => *self.session_pair_open,
+            AppDropdown::IbDuration => *self.ib_dropdown_open,
+            AppDropdown::Stretch => *self.stretch_dropdown_open,
+            AppDropdown::BreakoutFilter => *self.filter_dropdown_open,
+            AppDropdown::OverlayLevels => *self.levels_dropdown_open,
+            AppDropdown::Symbol => *self.symbol_dropdown_open,
+            AppDropdown::ChartDemarkers => self.chart.demarkers_open,
+            AppDropdown::ChartIndicators => self.chart.indicators_open,
+            AppDropdown::StrategiesTicker => self.strategies_home.ticker_dropdown_open,
+            AppDropdown::StrategiesSort => self.strategies_home.sort_dropdown_open,
+            AppDropdown::StrategiesBasePrice => self.strategies_home.base_price_dropdown_open,
+            AppDropdown::StrategiesOffsetMode => self.strategies_home.offset_mode_dropdown_open,
+            AppDropdown::IbReportTicker => self.ib_report.ticker_menu_open,
+            AppDropdown::IbReportDuration => self.ib_report.duration_menu_open,
+            AppDropdown::NewsSessions => self.news_state.sessions_dropdown_open,
+            AppDropdown::NewsTz => self.news_state.tz_dropdown_open,
+        }
+    }
+
+    fn toggle(&mut self, target: AppDropdown) {
+        let was_open = self.is_open(target);
+        self.close_all();
+        if !was_open {
+            match target {
+                AppDropdown::BaseAnchor => *self.base_anchor_open = true,
+                AppDropdown::SessionPair => *self.session_pair_open = true,
+                AppDropdown::IbDuration => *self.ib_dropdown_open = true,
+                AppDropdown::Stretch => *self.stretch_dropdown_open = true,
+                AppDropdown::BreakoutFilter => *self.filter_dropdown_open = true,
+                AppDropdown::OverlayLevels => {
+                    *self.draft_overlay_levels = self.chart.overlay_toggles.levels;
+                    *self.levels_dropdown_open = true;
+                }
+                AppDropdown::Symbol => {
+                    *self.symbol_dropdown_open = true;
+                    if self.center_view == AppView::Chart {
+                        self.chart.ticker_search_focused = true;
+                        self.chart.ticker_search_error = None;
+                    }
+                }
+                AppDropdown::ChartDemarkers => self.chart.demarkers_open = true,
+                AppDropdown::ChartIndicators => self.chart.indicators_open = true,
+                AppDropdown::StrategiesTicker => self.strategies_home.toggle_ticker_dropdown(),
+                AppDropdown::StrategiesSort => self.strategies_home.toggle_sort_dropdown(),
+                AppDropdown::StrategiesBasePrice => {
+                    self.strategies_home.toggle_base_price_dropdown()
+                }
+                AppDropdown::StrategiesOffsetMode => {
+                    self.strategies_home.toggle_offset_mode_dropdown()
+                }
+                AppDropdown::IbReportTicker => self.ib_report.ticker_menu_open = true,
+                AppDropdown::IbReportDuration => self.ib_report.duration_menu_open = true,
+                AppDropdown::NewsSessions => {
+                    self.news_state.sessions_dropdown_open = true;
+                    self.news_state.search_focused = false;
+                }
+                AppDropdown::NewsTz => {
+                    self.news_state.tz_dropdown_open = true;
+                    self.news_state.search_focused = false;
+                }
+            }
+        }
+    }
+
+    fn handle_escape(&mut self) -> bool {
+        if self.any_open() {
+            self.close_all();
+            return true;
+        }
+        if self.center_view == AppView::News && self.news_state.search_focused {
+            if !self.news_state.search_query.is_empty() {
+                self.news_state.search_query.clear();
+            }
+            self.news_state.search_focused = false;
+            return true;
+        }
+        self.chart.cancel_ruler()
+    }
+}
+
 impl BajangApp {
+    fn dropdown_refs(&mut self) -> DropdownRefs<'_> {
+        DropdownRefs {
+            base_anchor_open: &mut self.base_anchor_open,
+            session_pair_open: &mut self.session_pair_open,
+            ib_dropdown_open: &mut self.ib_dropdown_open,
+            stretch_dropdown_open: &mut self.stretch_dropdown_open,
+            filter_dropdown_open: &mut self.filter_dropdown_open,
+            levels_dropdown_open: &mut self.levels_dropdown_open,
+            symbol_dropdown_open: &mut self.symbol_dropdown_open,
+            draft_overlay_levels: &mut self.draft_overlay_levels,
+            center_view: self.center_view,
+            chart: &mut self.chart,
+            strategies_home: &mut self.strategies_home,
+            ib_report: &mut self.ib_report,
+            news_state: &mut self.news_state,
+        }
+    }
+
+    /// Returns `true` if any dropdown menu anywhere in the app is currently open.
+    fn any_dropdown_open(&self) -> bool {
+        self.base_anchor_open
+            || self.session_pair_open
+            || self.ib_dropdown_open
+            || self.stretch_dropdown_open
+            || self.filter_dropdown_open
+            || self.levels_dropdown_open
+            || self.symbol_dropdown_open
+            || self.chart.demarkers_open
+            || self.chart.indicators_open
+            || self.strategies_home.ticker_dropdown_open
+            || self.strategies_home.sort_dropdown_open
+            || self.strategies_home.base_price_dropdown_open
+            || self.strategies_home.offset_mode_dropdown_open
+            || self.ib_report.ticker_menu_open
+            || self.ib_report.duration_menu_open
+            || self.news_state.tz_dropdown_open
+            || self.news_state.sessions_dropdown_open
+    }
+
+    /// Closes every dropdown menu across Manual Chart, Stats, Strategies, IB Report, and News.
+    fn close_all_dropdowns(&mut self) {
+        self.dropdown_refs().close_all();
+    }
+
+    /// Toggles `target` while enforcing the single-open-dropdown invariant.
+    fn toggle_dropdown(&mut self, target: AppDropdown) {
+        self.dropdown_refs().toggle(target);
+    }
+
+    /// Handles `Escape` with dropdown dismissal taking top priority over
+    /// secondary actions (clearing search focus or canceling ruler/drawings).
+    fn handle_escape(&mut self) -> bool {
+        self.dropdown_refs().handle_escape()
+    }
+
     fn apply_asset_session(&mut self, idx: usize) {
         let Some(asset) = nav_rail::safe_asset(idx) else {
             return;
@@ -985,8 +1227,7 @@ impl BajangApp {
                 })
             },
             on_toggle_ticker: Box::new(cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
-                this.ib_report.ticker_menu_open = !this.ib_report.ticker_menu_open;
-                this.ib_report.duration_menu_open = false;
+                this.toggle_dropdown(AppDropdown::IbReportTicker);
                 cx.notify();
             })),
             on_pick_asset: {
@@ -1003,8 +1244,7 @@ impl BajangApp {
                 })
             },
             on_toggle_duration: Box::new(cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
-                this.ib_report.duration_menu_open = !this.ib_report.duration_menu_open;
-                this.ib_report.ticker_menu_open = false;
+                this.toggle_dropdown(AppDropdown::IbReportDuration);
                 cx.notify();
             })),
             on_pick_duration: {
@@ -1643,14 +1883,7 @@ impl BajangApp {
             };
             let listener = cx.listener(
                 |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                    if !this.levels_dropdown_open {
-                        this.draft_overlay_levels = this.chart.overlay_toggles.levels;
-                    }
-                    this.levels_dropdown_open = !this.levels_dropdown_open;
-                    this.filter_dropdown_open = false;
-                    this.stretch_dropdown_open = false;
-                    this.base_anchor_open = false;
-                    this.session_pair_open = false;
+                    this.toggle_dropdown(AppDropdown::OverlayLevels);
                     cx.notify();
                 },
             );
@@ -1678,6 +1911,7 @@ impl BajangApp {
                 } else {
                     format!("Quadrants & Extensions ({count}) ▾")
                 })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(listener)
         });
         let levels_menu = (self.levels_dropdown_open
@@ -1694,6 +1928,7 @@ impl BajangApp {
             ];
             let mut menu = div()
                 .id("quadrants-extensions-menu")
+                .occlude()
                 .w_full()
                 .flex()
                 .flex_col()
@@ -1846,14 +2081,7 @@ impl BajangApp {
         let ib_bars = clamp_ib_bars(self.chart.ib_bars);
         let anchor_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                this.base_anchor_open = !this.base_anchor_open;
-                this.session_pair_open = false;
-                this.filter_dropdown_open = false;
-                this.stretch_dropdown_open = false;
-                this.ib_dropdown_open = false;
-                this.symbol_dropdown_open = false;
-                this.chart.indicators_open = false;
-                this.chart.demarkers_open = false;
+                this.toggle_dropdown(AppDropdown::BaseAnchor);
                 cx.notify();
             },
         );
@@ -1873,18 +2101,11 @@ impl BajangApp {
                 "Base Price ▾ · {}",
                 base_anchor_name(self.base_anchor)
             ))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(anchor_toggle);
         let session_pair_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                this.session_pair_open = !this.session_pair_open;
-                this.base_anchor_open = false;
-                this.filter_dropdown_open = false;
-                this.ib_dropdown_open = false;
-                this.stretch_dropdown_open = false;
-                this.levels_dropdown_open = false;
-                this.symbol_dropdown_open = false;
-                this.chart.indicators_open = false;
-                this.chart.demarkers_open = false;
+                this.toggle_dropdown(AppDropdown::SessionPair);
                 cx.notify();
             },
         );
@@ -1901,6 +2122,7 @@ impl BajangApp {
             .border_color(BORDER)
             .text_color(TEXT)
             .child(format!("Session · {} ▾", self.chart.session_pair.label()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(session_pair_toggle);
         let session_pair_menu = self.session_pair_open.then(|| {
             bajang_core::sessions::SessionPair::ALL
@@ -1909,6 +2131,7 @@ impl BajangApp {
                 .fold(
                     div()
                         .id("session-pair-dropdown")
+                        .occlude()
                         .flex()
                         .flex_col()
                         .p_1()
@@ -1959,6 +2182,7 @@ impl BajangApp {
             .fold(
                 div()
                     .id("base-price-dropdown")
+                    .occlude()
                     .flex()
                     .flex_col()
                     .p_1()
@@ -1994,9 +2218,7 @@ impl BajangApp {
         });
         let ib_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.ib_dropdown_open = !this.ib_dropdown_open;
-                this.session_pair_open = false;
-                this.filter_dropdown_open = false;
+                this.toggle_dropdown(AppDropdown::IbDuration);
                 cx.notify();
             },
         );
@@ -2012,11 +2234,13 @@ impl BajangApp {
             .border_color(BORDER)
             .text_color(TEXT)
             .child(format!("IB{ib_bars} ({}m) ▾", ib_bars * 5))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(ib_toggle);
         let ib_menu = self.ib_dropdown_open.then(|| {
             (MIN_IB_BARS..=MAX_IB_BARS).fold(
                 div()
                     .id("ib-bars-dropdown")
+                    .occlude()
                     .flex()
                     .flex_row()
                     .flex_wrap()
@@ -2056,10 +2280,7 @@ impl BajangApp {
         });
         let stretch_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.stretch_dropdown_open = !this.stretch_dropdown_open;
-                this.session_pair_open = false;
-                this.filter_dropdown_open = false;
-                this.base_anchor_open = false;
+                this.toggle_dropdown(AppDropdown::Stretch);
                 cx.notify();
             },
         );
@@ -2076,6 +2297,7 @@ impl BajangApp {
             .border_color(BORDER)
             .text_color(TEXT)
             .child(format!("Offset Price ▾ · {}", stretch_name(active_stretch)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(stretch_toggle);
         let stretch_menu = self.stretch_dropdown_open.then(|| {
             let presets = if self.volatility_breakout {
@@ -2103,6 +2325,7 @@ impl BajangApp {
             let menu = presets.into_iter().enumerate().fold(
                 div()
                     .id("stretch-dropdown")
+                    .occlude()
                     .flex()
                     .flex_col()
                     .gap_0()
@@ -2197,15 +2420,7 @@ impl BajangApp {
         });
         let filter_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                this.filter_dropdown_open = !this.filter_dropdown_open;
-                this.stretch_dropdown_open = false;
-                this.session_pair_open = false;
-                this.base_anchor_open = false;
-                this.ib_dropdown_open = false;
-                this.levels_dropdown_open = false;
-                this.symbol_dropdown_open = false;
-                this.chart.indicators_open = false;
-                this.chart.demarkers_open = false;
+                this.toggle_dropdown(AppDropdown::BreakoutFilter);
                 cx.notify();
             },
         );
@@ -2238,6 +2453,7 @@ impl BajangApp {
             .fold(
                 div()
                     .id("breakout-filter-dropdown")
+                    .occlude()
                     .flex()
                     .flex_col()
                     .p_1()
@@ -2311,17 +2527,25 @@ impl BajangApp {
                     }),
             )
             .when(!self.volatility_breakout, |el| {
-                el.when_some(ib_menu, |el, menu| el.child(menu))
+                el.when_some(ib_menu, |el, menu| {
+                    el.child(deferred(menu).with_priority(1))
+                })
             })
             .when_some(anchor_menu, |el, menu| {
-                el.when(self.volatility_breakout, |el| el.child(deferred(menu)))
+                el.when(self.volatility_breakout, |el| {
+                    el.child(deferred(menu).with_priority(1))
+                })
             })
             .when_some(session_pair_menu, |el, menu| {
-                el.when(self.volatility_breakout, |el| el.child(deferred(menu)))
+                el.when(self.volatility_breakout, |el| {
+                    el.child(deferred(menu).with_priority(1))
+                })
             })
             .when(self.volatility_breakout, |el| el.child(filter_button))
             .when(self.volatility_breakout, |el| {
-                el.when_some(filter_menu, |el, menu| el.child(deferred(menu)))
+                el.when_some(filter_menu, |el, menu| {
+                    el.child(deferred(menu).with_priority(1))
+                })
             })
             .child(
                 div()
@@ -2346,10 +2570,14 @@ impl BajangApp {
                         div()
                             .relative()
                             .child(stretch_button)
-                            .when_some(stretch_menu, |el, menu| el.child(deferred(menu))),
+                            .when_some(stretch_menu, |el, menu| {
+                                el.child(deferred(menu).with_priority(1))
+                            }),
                     )
                     .when_some(levels_button, |el, button| el.child(button))
-                    .when_some(levels_menu, |el, menu| el.child(menu)),
+                    .when_some(levels_menu, |el, menu| {
+                        el.child(deferred(menu).with_priority(1))
+                    }),
             )
     }
 
@@ -4355,7 +4583,7 @@ impl BajangApp {
             .to_string();
         let ticker_menu_open = self.strategies_home.ticker_dropdown_open;
         let ticker_toggle_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
-            this.strategies_home.toggle_ticker_dropdown();
+            this.toggle_dropdown(AppDropdown::StrategiesTicker);
             cx.notify();
         });
         let ticker_menu = ticker_menu_open.then(|| {
@@ -4439,9 +4667,12 @@ impl BajangApp {
                     .text_color(TEXT)
                     .hover(|s| s.border_color(ACCENT))
                     .child(format!("{active_ticker} ▾"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(ticker_toggle_listener),
             )
-            .when_some(ticker_menu, |el, menu| el.child(deferred(menu)));
+            .when_some(ticker_menu, |el, menu| {
+                el.child(deferred(menu).with_priority(1))
+            });
 
         let show_manual = self.strategies_home.show_manual_params;
         let customize_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
@@ -4654,7 +4885,7 @@ impl BajangApp {
 
                 let sort_menu_open = self.strategies_home.sort_dropdown_open;
                 let sort_toggle_listener = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
-                    this.strategies_home.toggle_sort_dropdown();
+                    this.toggle_dropdown(AppDropdown::StrategiesSort);
                     cx.notify();
                 });
                 let sort_menu = sort_menu_open.then(|| {
@@ -4729,9 +4960,12 @@ impl BajangApp {
                             .text_color(TEXT)
                             .hover(|s| s.border_color(ACCENT))
                             .child(format!("Sort: {} ▾", cur_sort.label()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(sort_toggle_listener),
                     )
-                    .when_some(sort_menu, |el, menu| el.child(deferred(menu)));
+                    .when_some(sort_menu, |el, menu| {
+                        el.child(deferred(menu).with_priority(1))
+                    });
 
                 let equity_view_pills = EquityView::ALL.iter().copied().fold(
                     div()
@@ -5066,7 +5300,7 @@ impl BajangApp {
             let base_price_menu_open = self.strategies_home.base_price_dropdown_open;
             let base_price_toggle_listener =
                 cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
-                    this.strategies_home.toggle_base_price_dropdown();
+                    this.toggle_dropdown(AppDropdown::StrategiesBasePrice);
                     cx.notify();
                 });
             let base_price_menu = base_price_menu_open.then(|| {
@@ -5137,14 +5371,17 @@ impl BajangApp {
                         .text_color(TEXT)
                         .hover(|s| s.border_color(ACCENT))
                         .child(format!("{} ▾", cur_base.label()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(base_price_toggle_listener),
                 )
-                .when_some(base_price_menu, |el, menu| el.child(deferred(menu)));
+                .when_some(base_price_menu, |el, menu| {
+                    el.child(deferred(menu).with_priority(1))
+                });
 
             let offset_mode_menu_open = self.strategies_home.offset_mode_dropdown_open;
             let offset_mode_toggle_listener =
                 cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
-                    this.strategies_home.toggle_offset_mode_dropdown();
+                    this.toggle_dropdown(AppDropdown::StrategiesOffsetMode);
                     cx.notify();
                 });
             let offset_mode_menu = offset_mode_menu_open.then(|| {
@@ -5219,9 +5456,12 @@ impl BajangApp {
                         .text_color(TEXT)
                         .hover(|s| s.border_color(ACCENT))
                         .child(format!("{} ▾", cur_offset_mode.label()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(offset_mode_toggle_listener),
                 )
-                .when_some(offset_mode_menu, |el, menu| el.child(deferred(menu)));
+                .when_some(offset_mode_menu, |el, menu| {
+                    el.child(deferred(menu).with_priority(1))
+                });
             let atr_pills = ATR_WINDOWS.iter().copied().fold(
                 div().flex().flex_row().flex_wrap().items_center().gap_1(),
                 |row, window| {
@@ -6408,10 +6648,7 @@ impl BajangApp {
         news_view::render_news_view(&self.news_state, move |action, _window, cx| {
             entity.update(cx, |this, cx| match action {
                 news_view::NewsAction::ToggleSessionsDropdown => {
-                    this.news_state.sessions_dropdown_open =
-                        !this.news_state.sessions_dropdown_open;
-                    this.news_state.tz_dropdown_open = false;
-                    this.news_state.search_focused = false;
+                    this.toggle_dropdown(AppDropdown::NewsSessions);
                     cx.notify();
                 }
                 news_view::NewsAction::ToggleSession(id) => {
@@ -6420,9 +6657,7 @@ impl BajangApp {
                     cx.notify();
                 }
                 news_view::NewsAction::ToggleTzDropdown => {
-                    this.news_state.tz_dropdown_open = !this.news_state.tz_dropdown_open;
-                    this.news_state.sessions_dropdown_open = false;
-                    this.news_state.search_focused = false;
+                    this.toggle_dropdown(AppDropdown::NewsTz);
                     cx.notify();
                 }
                 news_view::NewsAction::SelectDisplayTz(tz) => {
@@ -6545,17 +6780,16 @@ impl BajangApp {
             .border_color(BORDER)
             .text_color(TEXT)
             .child(format!("{} ▾", current_asset.symbol))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.symbol_dropdown_open = !this.symbol_dropdown_open;
-                this.session_pair_open = false;
-                this.filter_dropdown_open = false;
-                this.base_anchor_open = false;
-                this.stretch_dropdown_open = false;
+                this.toggle_dropdown(AppDropdown::Symbol);
                 cx.notify();
             }));
         let asset_row = self.symbol_dropdown_open.then(|| {
             assets.iter().enumerate().fold(
                 div()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .absolute()
                     .top_full()
                     .left_0()
@@ -6763,16 +6997,14 @@ impl BajangApp {
                 ))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.stretch_dropdown_open = !this.stretch_dropdown_open;
-                    this.session_pair_open = false;
-                    this.base_anchor_open = false;
-                    this.filter_dropdown_open = false;
+                    this.toggle_dropdown(AppDropdown::Stretch);
                     cx.notify();
                 }));
             let menu = self.stretch_dropdown_open.then(|| {
                 StretchSpec::default_presets().into_iter().enumerate().fold(
                     div()
                         .id("stats-stretch-dropdown")
+                        .occlude()
                         .absolute()
                         .top_full()
                         .left_0()
@@ -6893,14 +7125,18 @@ impl BajangApp {
             div()
                 .relative()
                 .child(button)
-                .when_some(menu, |el, menu| el.child(menu))
+                .when_some(menu, |el, menu| {
+                    el.child(deferred(menu).with_priority(1))
+                })
         });
         controls = controls
             .child(
                 div()
                     .relative()
                     .child(symbol_button)
-                    .when_some(asset_row, |el, row| el.child(deferred(row))),
+                    .when_some(asset_row, |el, row| {
+                        el.child(deferred(row).with_priority(1))
+                    }),
             )
             .child(
                 div()
@@ -6932,14 +7168,7 @@ impl BajangApp {
         if study_is_vb(self.stats_state.study) {
             let base_toggle = cx.listener(
                 |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                    this.base_anchor_open = !this.base_anchor_open;
-                    this.session_pair_open = false;
-                    this.stretch_dropdown_open = false;
-                    this.filter_dropdown_open = false;
-                    this.ib_dropdown_open = false;
-                    this.symbol_dropdown_open = false;
-                    this.chart.indicators_open = false;
-                    this.chart.demarkers_open = false;
+                    this.toggle_dropdown(AppDropdown::BaseAnchor);
                     cx.notify();
                 },
             );
@@ -6975,6 +7204,7 @@ impl BajangApp {
                 anchors.into_iter().enumerate().fold(
                     div()
                         .id("stats-base-price-menu")
+                        .occlude()
                         .absolute()
                         .top_full()
                         .left_0()
@@ -7014,14 +7244,7 @@ impl BajangApp {
             });
             let pair_toggle = cx.listener(
                 |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                    this.session_pair_open = !this.session_pair_open;
-                    this.base_anchor_open = false;
-                    this.stretch_dropdown_open = false;
-                    this.filter_dropdown_open = false;
-                    this.ib_dropdown_open = false;
-                    this.symbol_dropdown_open = false;
-                    this.chart.indicators_open = false;
-                    this.chart.demarkers_open = false;
+                    this.toggle_dropdown(AppDropdown::SessionPair);
                     cx.notify();
                 },
             );
@@ -7047,6 +7270,7 @@ impl BajangApp {
                     .fold(
                         div()
                             .id("stats-session-pair-menu")
+                            .occlude()
                             .absolute()
                             .top_full()
                             .left_0()
@@ -7089,15 +7313,7 @@ impl BajangApp {
             });
             let filter_toggle = cx.listener(
                 |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                    this.filter_dropdown_open = !this.filter_dropdown_open;
-                    this.base_anchor_open = false;
-                    this.session_pair_open = false;
-                    this.stretch_dropdown_open = false;
-                    this.ib_dropdown_open = false;
-                    this.levels_dropdown_open = false;
-                    this.symbol_dropdown_open = false;
-                    this.chart.indicators_open = false;
-                    this.chart.demarkers_open = false;
+                    this.toggle_dropdown(AppDropdown::BreakoutFilter);
                     cx.notify();
                 },
             );
@@ -7133,6 +7349,7 @@ impl BajangApp {
                 .fold(
                     div()
                         .id("stats-filter-menu")
+                        .occlude()
                         .absolute()
                         .top_full()
                         .left_0()
@@ -7181,19 +7398,21 @@ impl BajangApp {
                         div()
                             .relative()
                             .child(base_button)
-                            .when_some(base_menu, |el, m| el.child(deferred(m))),
+                            .when_some(base_menu, |el, m| el.child(deferred(m).with_priority(1))),
                     )
                     .child(
                         div()
                             .relative()
                             .child(pair_button)
-                            .when_some(pair_menu, |el, m| el.child(deferred(m))),
+                            .when_some(pair_menu, |el, m| el.child(deferred(m).with_priority(1))),
                     )
                     .child(
                         div()
                             .relative()
                             .child(filter_button)
-                            .when_some(filter_menu, |el, m| el.child(deferred(m))),
+                            .when_some(filter_menu, |el, m| {
+                                el.child(deferred(m).with_priority(1))
+                            }),
                     ),
             );
         }
@@ -7354,21 +7573,7 @@ impl BajangApp {
             self.chart.session_pair,
             cx,
             |this, cx| {
-                this.symbol_dropdown_open = !this.symbol_dropdown_open;
-                this.session_pair_open = false;
-                this.filter_dropdown_open = false;
-                this.base_anchor_open = false;
-                this.stretch_dropdown_open = false;
-                if this.symbol_dropdown_open {
-                    this.chart.indicators_open = false;
-                    this.chart.demarkers_open = false;
-                    this.chart.ticker_search_focused = true;
-                    this.chart.ticker_search_error = None;
-                } else {
-                    this.chart.ticker_search_focused = false;
-                    this.chart.ticker_search_error = None;
-                    this.chart.ticker_search_query.clear();
-                }
+                this.toggle_dropdown(AppDropdown::Symbol);
                 cx.notify();
             },
             |this, idx, cx| {
@@ -7824,13 +8029,7 @@ impl BajangApp {
                 }
             },
             |this, cx| {
-                this.chart.indicators_open = !this.chart.indicators_open;
-                this.session_pair_open = false;
-                this.filter_dropdown_open = false;
-                if this.chart.indicators_open {
-                    this.chart.demarkers_open = false;
-                    this.symbol_dropdown_open = false;
-                }
+                this.toggle_dropdown(AppDropdown::ChartIndicators);
                 cx.notify();
             },
             |this, action, cx| {
@@ -8004,15 +8203,7 @@ impl BajangApp {
                 cx.notify();
             },
             |this, cx| {
-                this.chart.demarkers_open = !this.chart.demarkers_open;
-                this.session_pair_open = false;
-                this.filter_dropdown_open = false;
-                this.base_anchor_open = false;
-                this.stretch_dropdown_open = false;
-                if this.chart.demarkers_open {
-                    this.chart.indicators_open = false;
-                    this.symbol_dropdown_open = false;
-                }
+                this.toggle_dropdown(AppDropdown::ChartDemarkers);
                 cx.notify();
             },
             |this, action, cx| {
@@ -8349,12 +8540,26 @@ impl Render for BajangApp {
         let show_studies_sidebar = self.backtest_viewer.is_none() && self.studies_open;
         let show_journal_drawer = self.backtest_viewer.is_none() && self.journal_open;
         div()
+            .relative()
             .size_full()
             .track_focus(&self.focus_handle)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
+                    if this.any_dropdown_open() {
+                        this.close_all_dropdowns();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    if this.any_dropdown_open() {
+                        this.close_all_dropdowns();
+                        cx.notify();
+                    }
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -8368,15 +8573,9 @@ impl Render for BajangApp {
                     && this.chart.ticker_search_focused
                 {
                     if key == "escape" {
-                        if !this.chart.ticker_search_query.is_empty() {
-                            this.chart.ticker_search_query.clear();
-                            this.chart.ticker_search_error = None;
-                        } else {
-                            this.symbol_dropdown_open = false;
-                            this.chart.ticker_search_focused = false;
-                            this.chart.ticker_search_error = None;
+                        if this.handle_escape() {
+                            cx.notify();
                         }
-                        cx.notify();
                     } else if key == "enter" {
                         this.submit_ticker_search(cx);
                     } else if key == "backspace" {
@@ -8416,10 +8615,7 @@ impl Render for BajangApp {
                 }
                 if this.center_view == AppView::News && this.news_state.search_focused {
                     if key == "escape" {
-                        if !this.news_state.search_query.is_empty() {
-                            this.news_state.search_query.clear();
-                        }
-                        this.news_state.search_focused = false;
+                        this.handle_escape();
                         cx.notify();
                         return;
                     } else if key == "enter" {
@@ -8477,7 +8673,7 @@ impl Render for BajangApp {
                         cx.notify();
                     }
                 } else if key == "escape" {
-                    if this.chart.cancel_ruler() {
+                    if this.handle_escape() {
                         cx.notify();
                     }
                 } else if key == "delete" || key == "backspace" {
@@ -8842,5 +9038,184 @@ mod scanner_tests {
         assert_eq!(center_view, AppView::Chart);
         assert!(studies_open);
         assert!(!journal_open);
+    }
+
+    #[test]
+    fn close_all_dropdowns_clears_every_flag() {
+        use crate::{ib_report, news_view, AppDropdown, AppView, ChartState, DropdownRefs};
+        use crate::{OverlayLevels, StrategiesHomeState};
+
+        let mut base_anchor_open = true;
+        let mut session_pair_open = true;
+        let mut ib_dropdown_open = true;
+        let mut stretch_dropdown_open = true;
+        let mut filter_dropdown_open = true;
+        let mut levels_dropdown_open = true;
+        let mut symbol_dropdown_open = true;
+        let mut draft_overlay_levels = OverlayLevels::default();
+        let mut chart = ChartState::new(&bajang_core::studies::august_london_study());
+        chart.demarkers_open = true;
+        chart.indicators_open = true;
+        chart.ticker_search_focused = true;
+        chart.ticker_search_query = "AAPL".to_string();
+        let mut strategies_home = StrategiesHomeState::new(true, None);
+        strategies_home.ticker_dropdown_open = true;
+        strategies_home.sort_dropdown_open = true;
+        strategies_home.base_price_dropdown_open = true;
+        strategies_home.offset_mode_dropdown_open = true;
+        let mut ib_report = ib_report::IbReportState {
+            ticker_menu_open: true,
+            duration_menu_open: true,
+            ..Default::default()
+        };
+        let mut news_state = news_view::NewsViewState::new(news_view::NewsPrefs::default());
+        news_state.tz_dropdown_open = true;
+        news_state.sessions_dropdown_open = true;
+
+        let mut refs = DropdownRefs {
+            base_anchor_open: &mut base_anchor_open,
+            session_pair_open: &mut session_pair_open,
+            ib_dropdown_open: &mut ib_dropdown_open,
+            stretch_dropdown_open: &mut stretch_dropdown_open,
+            filter_dropdown_open: &mut filter_dropdown_open,
+            levels_dropdown_open: &mut levels_dropdown_open,
+            symbol_dropdown_open: &mut symbol_dropdown_open,
+            draft_overlay_levels: &mut draft_overlay_levels,
+            center_view: AppView::Chart,
+            chart: &mut chart,
+            strategies_home: &mut strategies_home,
+            ib_report: &mut ib_report,
+            news_state: &mut news_state,
+        };
+
+        assert!(refs.any_open());
+        refs.close_all();
+        assert!(!refs.any_open());
+        for d in AppDropdown::ALL {
+            assert!(!refs.is_open(d), "dropdown {d:?} remained open");
+        }
+        assert!(!refs.chart.ticker_search_focused);
+        assert!(refs.chart.ticker_search_query.is_empty());
+    }
+
+    #[test]
+    fn opening_dropdown_enforces_single_open_invariant() {
+        use crate::{ib_report, news_view, AppDropdown, AppView, ChartState, DropdownRefs};
+        use crate::{OverlayLevels, StrategiesHomeState};
+
+        let mut base_anchor_open = false;
+        let mut session_pair_open = false;
+        let mut ib_dropdown_open = false;
+        let mut stretch_dropdown_open = false;
+        let mut filter_dropdown_open = false;
+        let mut levels_dropdown_open = false;
+        let mut symbol_dropdown_open = false;
+        let mut draft_overlay_levels = OverlayLevels::default();
+        let mut chart = ChartState::new(&bajang_core::studies::august_london_study());
+        let mut strategies_home = StrategiesHomeState::new(true, None);
+        let mut ib_report = ib_report::IbReportState::default();
+        let mut news_state = news_view::NewsViewState::new(news_view::NewsPrefs::default());
+
+        let mut refs = DropdownRefs {
+            base_anchor_open: &mut base_anchor_open,
+            session_pair_open: &mut session_pair_open,
+            ib_dropdown_open: &mut ib_dropdown_open,
+            stretch_dropdown_open: &mut stretch_dropdown_open,
+            filter_dropdown_open: &mut filter_dropdown_open,
+            levels_dropdown_open: &mut levels_dropdown_open,
+            symbol_dropdown_open: &mut symbol_dropdown_open,
+            draft_overlay_levels: &mut draft_overlay_levels,
+            center_view: AppView::Chart,
+            chart: &mut chart,
+            strategies_home: &mut strategies_home,
+            ib_report: &mut ib_report,
+            news_state: &mut news_state,
+        };
+
+        for target in AppDropdown::ALL {
+            refs.toggle(target);
+            let open_count = AppDropdown::ALL
+                .iter()
+                .filter(|&&d| refs.is_open(d))
+                .count();
+            assert_eq!(open_count, 1, "expected only {target:?} open");
+            assert!(refs.is_open(target));
+        }
+
+        // Toggling the currently open dropdown closes it.
+        refs.toggle(*AppDropdown::ALL.last().unwrap());
+        assert!(!refs.any_open());
+    }
+
+    #[test]
+    fn escape_dismisses_open_dropdown_before_secondary_actions() {
+        use crate::{ib_report, news_view, AppDropdown, AppView, ChartState, DropdownRefs};
+        use crate::{OverlayLevels, StrategiesHomeState};
+
+        let mut base_anchor_open = false;
+        let mut session_pair_open = false;
+        let mut ib_dropdown_open = false;
+        let mut stretch_dropdown_open = false;
+        let mut filter_dropdown_open = false;
+        let mut levels_dropdown_open = false;
+        let mut symbol_dropdown_open = false;
+        let mut draft_overlay_levels = OverlayLevels::default();
+        let mut chart = ChartState::new(&bajang_core::studies::august_london_study());
+        chart.ruler_mode = true;
+        let mut strategies_home = StrategiesHomeState::new(true, None);
+        let mut ib_report = ib_report::IbReportState::default();
+        let mut news_state = news_view::NewsViewState::new(news_view::NewsPrefs::default());
+
+        let mut refs = DropdownRefs {
+            base_anchor_open: &mut base_anchor_open,
+            session_pair_open: &mut session_pair_open,
+            ib_dropdown_open: &mut ib_dropdown_open,
+            stretch_dropdown_open: &mut stretch_dropdown_open,
+            filter_dropdown_open: &mut filter_dropdown_open,
+            levels_dropdown_open: &mut levels_dropdown_open,
+            symbol_dropdown_open: &mut symbol_dropdown_open,
+            draft_overlay_levels: &mut draft_overlay_levels,
+            center_view: AppView::Chart,
+            chart: &mut chart,
+            strategies_home: &mut strategies_home,
+            ib_report: &mut ib_report,
+            news_state: &mut news_state,
+        };
+
+        // In Chart with Symbol dropdown open AND non-empty ticker search query,
+        // Esc closes the dropdown immediately on the first press.
+        refs.toggle(AppDropdown::Symbol);
+        refs.chart.ticker_search_focused = true;
+        refs.chart.ticker_search_query = "AAPL".to_string();
+        assert!(refs.handle_escape());
+        assert!(!*refs.symbol_dropdown_open);
+        assert!(!refs.any_open());
+        assert!(refs.chart.ruler_mode);
+
+        // One-click switch: toggling a different dropdown closes the previous one and opens the new one.
+        refs.toggle(AppDropdown::ChartIndicators);
+        assert!(refs.is_open(AppDropdown::ChartIndicators));
+        refs.toggle(AppDropdown::ChartDemarkers);
+        assert!(!refs.is_open(AppDropdown::ChartIndicators));
+        assert!(refs.is_open(AppDropdown::ChartDemarkers));
+
+        // First Esc closes the open dropdown and leaves the armed ruler intact.
+        assert!(refs.handle_escape());
+        assert!(!refs.any_open());
+        assert!(refs.chart.ruler_mode);
+
+        // Second Esc proceeds to the secondary action (canceling the ruler).
+        assert!(refs.handle_escape());
+        assert!(!refs.chart.ruler_mode);
+
+        // In News with search focused AND a dropdown open, Esc closes dropdown first.
+        refs.center_view = AppView::News;
+        refs.news_state.search_focused = true;
+        refs.news_state.search_query = "fed".to_string();
+        refs.news_state.tz_dropdown_open = true;
+        assert!(refs.handle_escape());
+        assert!(!refs.news_state.tz_dropdown_open);
+        assert!(refs.news_state.search_focused);
+        assert_eq!(refs.news_state.search_query, "fed");
     }
 }

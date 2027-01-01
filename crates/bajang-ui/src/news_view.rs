@@ -17,8 +17,8 @@ use bajang_data::sessions::{
 };
 use gpui::prelude::*;
 use gpui::{
-    canvas, deferred, div, fill, point, px, App, Bounds, Div, FontWeight, PathBuilder, Rgba, Size,
-    Window,
+    canvas, deferred, div, fill, point, px, App, Bounds, Div, FontWeight, MouseButton, PathBuilder,
+    Rgba, Size, Window,
 };
 use serde::{Deserialize, Serialize};
 
@@ -632,6 +632,9 @@ fn render_clocks_card(
     let on_sessions_toggle = on_action.clone();
     let sessions_menu = state.sessions_dropdown_open.then(|| {
         let mut menu = div()
+            .id("news-sessions-menu")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .absolute()
             .top(px(28.))
             .right_0()
@@ -719,6 +722,7 @@ fn render_clocks_card(
                 .text_color(TEXT)
                 .hover(|s| s.border_color(ACCENT))
                 .child(format!("Sessions ({}) ▾", enabled.len()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, w, cx| {
                     on_sessions_toggle(NewsAction::ToggleSessionsDropdown, w, cx)
                 }),
@@ -731,6 +735,9 @@ fn render_clocks_card(
     let on_tz_toggle = on_action.clone();
     let tz_menu = state.tz_dropdown_open.then(|| {
         let mut menu = div()
+            .id("news-tz-menu")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .absolute()
             .top(px(28.))
             .right_0()
@@ -793,6 +800,7 @@ fn render_clocks_card(
                 .text_color(TEXT)
                 .hover(|s| s.border_color(ACCENT))
                 .child(format!("TZ: {tz_code} ▾"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, w, cx| on_tz_toggle(NewsAction::ToggleTzDropdown, w, cx)),
         )
         .when_some(tz_menu, |el, menu| el.child(deferred(menu).with_priority(2)));
