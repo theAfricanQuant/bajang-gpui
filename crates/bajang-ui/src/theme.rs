@@ -33,30 +33,6 @@ pub const NEUTRAL_BG: Rgba = c(0x232936);
 pub const SCREENED_FG: Rgba = c(0x7dd3fc);
 pub const SCREENED_BG: Rgba = c(0x162b38);
 
-pub fn kpi_card(label: &str, value: String, sub: Option<String>) -> Div {
-    let mut card = div()
-        .flex_1()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .p_3()
-        .rounded_lg()
-        .bg(CARD)
-        .border_1()
-        .border_color(BORDER)
-        .child(div().text_sm().text_color(MUTED).child(label.to_string()))
-        .child(
-            div()
-                .text_xl()
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(value),
-        );
-    if let Some(sub) = sub {
-        card = card.child(div().text_sm().text_color(MUTED).child(sub));
-    }
-    card
-}
-
 pub fn status_banner(bg: Rgba, fg: Rgba, message: String) -> Div {
     div()
         .px_3()
