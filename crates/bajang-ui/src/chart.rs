@@ -52,10 +52,12 @@ use crate::extra_studies::{
 };
 use crate::indicator_ui::{IndicatorInstance, IndicatorListState, IndicatorType, MaKind};
 use crate::overlays::{
-    compute_overlays, format_header_badge, map_overlay_indices, new_york_close_utc,
-    paint_overlay_lines_and_markers, paint_selected_overlay_levels, paint_session_boxes,
-    study_style, visible_overlay_levels, with_alpha, OverlayComputation, OverlayToggles,
-    StudyOverlayStyle, DEFAULT_IB_BARS,
+    compute_gold_box_windows, compute_overlays, format_header_badge, map_overlay_indices,
+    new_york_close_utc, paint_gold_boxes, paint_overlay_lines_and_markers,
+    paint_selected_overlay_levels, paint_session_boxes, study_style, visible_overlay_levels,
+    with_alpha, OverlayComputation, OverlayLevels, OverlayToggles, StudyOverlayStyle,
+    DEFAULT_IB_BARS, GOLD_BOX_END_LABEL, GOLD_BOX_EXIT_LABEL, GOLD_BOX_START_LABEL,
+    GOLD_BOX_STOP_PCT,
 };
 
 fn latest_overlays_by_session(
@@ -1336,6 +1338,63 @@ pub struct RulerState {
     pub ephemeral: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChartStrategyTemplate {
+    #[default]
+    None,
+    InitialBalance,
+    VolatilityBreakout,
+    GoldBox,
+}
+
+impl ChartStrategyTemplate {
+    #[cfg(test)]
+    pub fn is_allowed_for_symbol(self, _symbol: &str) -> bool {
+        true
+    }
+
+    pub fn trigger_label(self, ib_bars: usize) -> String {
+        match self {
+            ChartStrategyTemplate::None => "Templates ▾".to_string(),
+            ChartStrategyTemplate::InitialBalance => format!("Template: IB{ib_bars} ▾"),
+            ChartStrategyTemplate::VolatilityBreakout => "Template: VB ▾".to_string(),
+            ChartStrategyTemplate::GoldBox => "Template: Gold Box ▾".to_string(),
+        }
+    }
+
+    pub fn ib_default_toggles() -> OverlayToggles {
+        OverlayToggles {
+            session_box: true,
+            ib_levels: true,
+            break_markers: true,
+            levels: OverlayLevels {
+                quad_25: true,
+                quad_50: true,
+                quad_75: true,
+                ext_05: false,
+                ext_10: false,
+                ext_15: false,
+                ext_20: false,
+            },
+            half_ext: false,
+            quadrants: false,
+            ext_1x: false,
+        }
+    }
+
+    pub fn vb_default_toggles() -> OverlayToggles {
+        OverlayToggles {
+            session_box: true,
+            ib_levels: true,
+            break_markers: true,
+            levels: OverlayLevels::default(),
+            half_ext: false,
+            quadrants: false,
+            ext_1x: false,
+        }
+    }
+}
+
 pub struct ChartState {
     pub raw_m5: Option<Vec<Bar>>,
     pub show_volume: bool,
@@ -1376,6 +1435,8 @@ pub struct ChartState {
     pub drawing_scale: Rc<Cell<Option<PriceScale>>>,
     pub fetch_gen: u64,
     pub overlay_toggles: OverlayToggles,
+    pub active_template: ChartStrategyTemplate,
+    pub templates_open: bool,
     pub indicators: IndicatorListState,
     pub indicators_open: bool,
     pub ib_bars: usize,
@@ -1832,6 +1893,8 @@ impl ChartState {
         self.show_macdv = false;
         self.indicators.clear_all();
         self.indicators_open = false;
+        self.active_template = ChartStrategyTemplate::None;
+        self.templates_open = false;
         self.overlay_toggles = OverlayToggles::default();
         self.clear_drill_context();
         let active_key = DrawingStore::key(self.active_symbol());
@@ -2039,6 +2102,8 @@ impl ChartState {
             drawing_scale: Rc::new(Cell::new(None)),
             fetch_gen: 0,
             overlay_toggles: OverlayToggles::default(),
+            active_template: ChartStrategyTemplate::None,
+            templates_open: false,
             indicators: IndicatorListState::default(),
             indicators_open: false,
             ib_bars: DEFAULT_IB_BARS,
@@ -2439,6 +2504,7 @@ pub fn render_chart_panel<V: 'static>(
     on_toggle_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_template_action: impl Fn(&mut V, TemplateAction, &mut Context<V>) + 'static + Clone,
     on_dismiss_banner: impl Fn(&mut V, &mut Context<V>) + 'static,
+    templates_control: Stateful<Div>,
 ) -> Div {
     let symbol = state.active_symbol();
     let tf = state.timeframe;
@@ -2558,7 +2624,11 @@ pub fn render_chart_panel<V: 'static>(
             format_header_badge(active_study, &overlay_comp, state.ib_bars, format_price),
         ),
     };
-    if volatility_breakout {
+    if state.active_template == ChartStrategyTemplate::GoldBox {
+        study_badge_text = format!(
+            "Gold Box · {GOLD_BOX_START_LABEL}–{GOLD_BOX_END_LABEL} NY+7 · {GOLD_BOX_STOP_PCT:.0}% stop · {GOLD_BOX_EXIT_LABEL} exit"
+        );
+    } else if volatility_breakout {
         let latest = cached_chart_breakouts(
             state,
             base_anchor,
@@ -3353,6 +3423,7 @@ pub fn render_chart_panel<V: 'static>(
                     el.child(deferred(menu).with_priority(1))
                 }),
         )
+        .child(templates_control)
         .when(
             state.drawings.active(symbol).pending.is_some(),
             |e| e.child(div().text_xs().text_color(ACCENT).child("Click 2nd point…")),
@@ -3443,7 +3514,10 @@ pub fn render_chart_panel<V: 'static>(
                 .text_color(badge_fg)
                 .child(badge_label),
         )
-        .when(!(london_enabled || new_york_enabled), |el| {
+        .when(
+            state.active_template != ChartStrategyTemplate::None
+                && !(london_enabled || new_york_enabled),
+            |el| {
             el.child(
                 div()
                     .px_2()
@@ -4224,6 +4298,12 @@ pub fn render_chart_panel<V: 'static>(
     } else {
         cached_stretch_values(state, active_stretch)
     };
+    let gold_box_active = state.active_template == ChartStrategyTemplate::GoldBox;
+    let gold_boxes_for_canvas = if gold_box_active && studies_allowed_for_tf(tf) {
+        compute_gold_box_windows(&state.bars)
+    } else {
+        Vec::new()
+    };
     let breakout_for_canvas = if volatility_breakout {
         cached_chart_breakouts(
             state,
@@ -4898,6 +4978,20 @@ pub fn render_chart_panel<V: 'static>(
                 |p| scale.price_to_y(p),
                 format_price,
             );
+
+            if gold_box_active && studies_allowed_for_tf(tf) && !gold_boxes_for_canvas.is_empty() {
+                paint_gold_boxes(
+                    &gold_boxes_for_canvas,
+                    visible_range_for_canvas.start,
+                    visible_bars.len(),
+                    plot_left,
+                    plot_width,
+                    plot_top,
+                    price_area_h,
+                    |p| scale.price_to_y(p),
+                    window,
+                );
+            }
 
             if volatility_breakout && studies_allowed_for_tf(tf) {
                 for day in breakout_for_canvas.iter() {

@@ -18,37 +18,30 @@ mod theme;
 use bajang_core::ib_stats::{IbSession, Weekday};
 use bajang_core::quant_contract::ChartPayload;
 use bajang_core::quant_sidecar::QuantSidecar;
-use bajang_core::storage::{
-    merge_journal_entry, FileBackend, JournalEntry, JournalStore, StorageBackend, StorageError,
-};
 use bajang_core::stretch::{BreakoutFilter, ReferenceAnchor, StretchSpec};
 use bajang_core::studies::{august_london_study, august_new_york_study, Study};
-use bajang_core::validation::{
-    compute_journal_stats, format_r, validate_practice_draft, JournalStats,
-};
 use bajang_data::fortress::{
     discover_fortress_assets, load_fortress_bars, StatsWindow, FORTRESS_ASSETS,
 };
 use bajang_data::Timeframe;
 use chart::{
     fetch_bars_task, index_from_x, render_chart_panel, render_readonly_backtest_chart,
-    resolve_ticker_submit, sync_banner_opacity, sync_symbol_task, ChartState, ChartViewport,
-    FetchOutcome, IndicatorAction, PlotGeometry, ReadOnlyBacktestChartProps, SyncBanner,
-    SyncBannerKind, SyncOutcome, TemplateAction, TickerDropdownAction, TickerSubmitResult,
-    SYNC_BANNER_HOLD_SECS, SYNC_BANNER_TOTAL_SECS,
+    resolve_ticker_submit, sync_banner_opacity, sync_symbol_task, ChartState,
+    ChartStrategyTemplate, ChartViewport, FetchOutcome, IndicatorAction, PlotGeometry,
+    ReadOnlyBacktestChartProps, SyncBanner, SyncBannerKind, SyncOutcome, TemplateAction,
+    TickerDropdownAction, TickerSubmitResult, SYNC_BANNER_HOLD_SECS, SYNC_BANNER_TOTAL_SECS,
 };
 use drawings::DrawingTool;
 use extra_studies::ExtraStudy;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_platform::application;
-use overlays::{clamp_ib_bars, study_style, OverlayLayer, OverlayLevels, MAX_IB_BARS, MIN_IB_BARS};
+use overlays::{clamp_ib_bars, DEFAULT_IB_BARS};
 use persist::ChartPersistState;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
 use strategies_home::{
     active_strategy_title, backtest_assumptions_strip, build_chart_handoff_with_cost,
     classify_strategy_study, compute_metric_direction, dow_index_for_card,
@@ -159,14 +152,11 @@ impl BacktestChartState {
 fn close_backtest_viewer_state(
     viewer: &mut Option<BacktestChartState>,
     center_view: &mut AppView,
-    studies_open: &mut bool,
-    journal_open: &mut bool,
     strategies_home: &mut StrategiesHomeState,
 ) -> Option<BacktestReturnTarget> {
     let target = viewer.take().map(|v| v.return_target);
     if let Some(target) = target {
         *center_view = AppView::Home;
-        (*studies_open, *journal_open) = default_sidebars_for_view(AppView::Home);
         match target {
             BacktestReturnTarget::FilterLab => {}
             BacktestReturnTarget::VolatilityBreakoutSweep
@@ -183,19 +173,9 @@ fn navigate_to_tab(
     view: AppView,
     viewer: &mut Option<BacktestChartState>,
     center_view: &mut AppView,
-    studies_open: &mut bool,
-    journal_open: &mut bool,
 ) {
     *viewer = None;
     *center_view = view;
-    (*studies_open, *journal_open) = default_sidebars_for_view(view);
-}
-
-fn default_sidebars_for_view(view: AppView) -> (bool, bool) {
-    match view {
-        AppView::Home | AppView::News => (false, false),
-        AppView::Chart => (true, false),
-    }
 }
 
 const BAJANG_LOGO_PNG: &[u8] = include_bytes!("../assets/bajang-logo.png");
@@ -207,18 +187,8 @@ struct StudyDef {
     /// Session (IB) study; `None` for Slice 8b chart-only extra studies.
     study: Option<Study>,
     /// Slice 8b extra study rendered on the chart when selected.
+    #[allow(dead_code)]
     extra: Option<ExtraStudy>,
-}
-
-impl StudyDef {
-    /// Journal storage key: session `study_key` or extra study key.
-    fn key(&self) -> String {
-        self.study
-            .as_ref()
-            .map(|study| study.study_key.clone())
-            .or_else(|| self.extra.map(|extra| extra.key().to_string()))
-            .unwrap_or_else(|| self.label.to_string())
-    }
 }
 
 fn build_study_defs() -> Vec<StudyDef> {
@@ -337,7 +307,7 @@ fn stretch_multiple(spec: StretchSpec) -> f64 {
 
 fn base_anchor_name(anchor: ReferenceAnchor) -> &'static str {
     match anchor {
-        ReferenceAnchor::TodayOpen => "Today Open",
+        ReferenceAnchor::TodayOpen => "Open of Today",
         ReferenceAnchor::PriorClose => "Prior Close",
         ReferenceAnchor::PriorHigh => "Prior High",
         ReferenceAnchor::PriorLow => "Prior Low",
@@ -370,71 +340,9 @@ fn breakout_filter_name(filter: BreakoutFilter) -> &'static str {
     }
 }
 
-// ----------------------------------------------------------- persistence ---
-
-/// Maps the store's internal key onto a single `journal.json` file.
-struct JournalFileBackend(FileBackend);
-
-impl StorageBackend for JournalFileBackend {
-    fn get(&self, _key: &str) -> Result<Option<String>, StorageError> {
-        self.0.get("journal")
-    }
-    fn set(&self, _key: &str, payload: &str) -> Result<(), StorageError> {
-        self.0.set("journal", payload)
-    }
-    fn remove(&self, _key: &str) -> Result<(), StorageError> {
-        self.0.remove("journal")
-    }
-}
-
-fn journal_store() -> Option<JournalStore> {
-    let home = std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(PathBuf::from)?;
-    let root = home.join(".local").join("share").join("bajang");
-    Some(JournalStore::with_backend(Box::new(JournalFileBackend(
-        FileBackend::new(root),
-    ))))
-}
-
-fn utc_now_rfc3339() -> String {
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let (days, rem) = (secs / 86400, secs % 86400);
-    // Days-to-civil-date (Howard Hinnant's algorithm).
-    let z = days as i64 + 719468;
-    let era = if z >= 0 { z } else { z - 146096 } / 146097;
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe as i64 + era * 400 + i64::from(month <= 2);
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year,
-        month,
-        day,
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
 // ------------------------------------------------------------------- app ---
 
 use nav_rail::AppView;
-
-#[derive(Clone)]
-enum Status {
-    Ok(String),
-    Err(String),
-}
-
-const R_PRESETS: [f64; 6] = [-1.0, -0.5, 0.5, 1.0, 1.5, 2.0];
 
 struct SimpleTooltip(&'static str);
 
@@ -454,33 +362,21 @@ impl Render for SimpleTooltip {
 }
 
 struct BajangApp {
-    volatility_breakout: bool,
     base_anchor: ReferenceAnchor,
     base_anchor_open: bool,
     session_pair_open: bool,
     defs: Vec<StudyDef>,
     active_study: usize,
+    asian_open_enabled: bool,
     london_open_enabled: bool,
     ny_open_enabled: bool,
     center_view: AppView,
-    studies_open: bool,
-    ib_dropdown_open: bool,
     stretch_dropdown_open: bool,
     active_stretch: StretchSpec,
     vb_stretch: StretchSpec,
     filter_dropdown_open: bool,
     active_filter: BreakoutFilter,
-    levels_dropdown_open: bool,
-    draft_overlay_levels: OverlayLevels,
     symbol_dropdown_open: bool,
-    journal_open: bool,
-    entries: Vec<JournalEntry>,
-    stats: JournalStats,
-    selected_r: Option<f64>,
-    adherence: Option<bool>,
-    status: Option<Status>,
-    store: Option<JournalStore>,
-    storage_ready: bool,
     chart_storage_ready: bool,
     chart_state_path: Option<PathBuf>,
     chart: ChartState,
@@ -503,13 +399,12 @@ struct BajangApp {
 enum AppDropdown {
     BaseAnchor,
     SessionPair,
-    IbDuration,
     Stretch,
     BreakoutFilter,
-    OverlayLevels,
     Symbol,
     ChartDemarkers,
     ChartIndicators,
+    ChartTemplates,
     StrategiesTicker,
     StrategiesSort,
     StrategiesBasePrice,
@@ -522,16 +417,15 @@ enum AppDropdown {
 
 impl AppDropdown {
     #[cfg(test)]
-    const ALL: [AppDropdown; 17] = [
+    const ALL: [AppDropdown; 16] = [
         AppDropdown::BaseAnchor,
         AppDropdown::SessionPair,
-        AppDropdown::IbDuration,
         AppDropdown::Stretch,
         AppDropdown::BreakoutFilter,
-        AppDropdown::OverlayLevels,
         AppDropdown::Symbol,
         AppDropdown::ChartDemarkers,
         AppDropdown::ChartIndicators,
+        AppDropdown::ChartTemplates,
         AppDropdown::StrategiesTicker,
         AppDropdown::StrategiesSort,
         AppDropdown::StrategiesBasePrice,
@@ -546,12 +440,9 @@ impl AppDropdown {
 struct DropdownRefs<'a> {
     base_anchor_open: &'a mut bool,
     session_pair_open: &'a mut bool,
-    ib_dropdown_open: &'a mut bool,
     stretch_dropdown_open: &'a mut bool,
     filter_dropdown_open: &'a mut bool,
-    levels_dropdown_open: &'a mut bool,
     symbol_dropdown_open: &'a mut bool,
-    draft_overlay_levels: &'a mut OverlayLevels,
     center_view: AppView,
     chart: &'a mut ChartState,
     strategies_home: &'a mut StrategiesHomeState,
@@ -563,13 +454,12 @@ impl DropdownRefs<'_> {
     fn any_open(&self) -> bool {
         *self.base_anchor_open
             || *self.session_pair_open
-            || *self.ib_dropdown_open
             || *self.stretch_dropdown_open
             || *self.filter_dropdown_open
-            || *self.levels_dropdown_open
             || *self.symbol_dropdown_open
             || self.chart.demarkers_open
             || self.chart.indicators_open
+            || self.chart.templates_open
             || self.strategies_home.ticker_dropdown_open
             || self.strategies_home.sort_dropdown_open
             || self.strategies_home.base_price_dropdown_open
@@ -583,10 +473,8 @@ impl DropdownRefs<'_> {
     fn close_all(&mut self) {
         *self.base_anchor_open = false;
         *self.session_pair_open = false;
-        *self.ib_dropdown_open = false;
         *self.stretch_dropdown_open = false;
         *self.filter_dropdown_open = false;
-        *self.levels_dropdown_open = false;
         if *self.symbol_dropdown_open {
             *self.symbol_dropdown_open = false;
             self.chart.ticker_search_focused = false;
@@ -595,6 +483,7 @@ impl DropdownRefs<'_> {
         }
         self.chart.demarkers_open = false;
         self.chart.indicators_open = false;
+        self.chart.templates_open = false;
         self.strategies_home.close_dropdowns();
         self.ib_report.ticker_menu_open = false;
         self.ib_report.duration_menu_open = false;
@@ -606,13 +495,12 @@ impl DropdownRefs<'_> {
         match target {
             AppDropdown::BaseAnchor => *self.base_anchor_open,
             AppDropdown::SessionPair => *self.session_pair_open,
-            AppDropdown::IbDuration => *self.ib_dropdown_open,
             AppDropdown::Stretch => *self.stretch_dropdown_open,
             AppDropdown::BreakoutFilter => *self.filter_dropdown_open,
-            AppDropdown::OverlayLevels => *self.levels_dropdown_open,
             AppDropdown::Symbol => *self.symbol_dropdown_open,
             AppDropdown::ChartDemarkers => self.chart.demarkers_open,
             AppDropdown::ChartIndicators => self.chart.indicators_open,
+            AppDropdown::ChartTemplates => self.chart.templates_open,
             AppDropdown::StrategiesTicker => self.strategies_home.ticker_dropdown_open,
             AppDropdown::StrategiesSort => self.strategies_home.sort_dropdown_open,
             AppDropdown::StrategiesBasePrice => self.strategies_home.base_price_dropdown_open,
@@ -631,13 +519,8 @@ impl DropdownRefs<'_> {
             match target {
                 AppDropdown::BaseAnchor => *self.base_anchor_open = true,
                 AppDropdown::SessionPair => *self.session_pair_open = true,
-                AppDropdown::IbDuration => *self.ib_dropdown_open = true,
                 AppDropdown::Stretch => *self.stretch_dropdown_open = true,
                 AppDropdown::BreakoutFilter => *self.filter_dropdown_open = true,
-                AppDropdown::OverlayLevels => {
-                    *self.draft_overlay_levels = self.chart.overlay_toggles.levels;
-                    *self.levels_dropdown_open = true;
-                }
                 AppDropdown::Symbol => {
                     *self.symbol_dropdown_open = true;
                     if self.center_view == AppView::Chart {
@@ -647,6 +530,7 @@ impl DropdownRefs<'_> {
                 }
                 AppDropdown::ChartDemarkers => self.chart.demarkers_open = true,
                 AppDropdown::ChartIndicators => self.chart.indicators_open = true,
+                AppDropdown::ChartTemplates => self.chart.templates_open = true,
                 AppDropdown::StrategiesTicker => self.strategies_home.toggle_ticker_dropdown(),
                 AppDropdown::StrategiesSort => self.strategies_home.toggle_sort_dropdown(),
                 AppDropdown::StrategiesBasePrice => {
@@ -690,12 +574,9 @@ impl BajangApp {
         DropdownRefs {
             base_anchor_open: &mut self.base_anchor_open,
             session_pair_open: &mut self.session_pair_open,
-            ib_dropdown_open: &mut self.ib_dropdown_open,
             stretch_dropdown_open: &mut self.stretch_dropdown_open,
             filter_dropdown_open: &mut self.filter_dropdown_open,
-            levels_dropdown_open: &mut self.levels_dropdown_open,
             symbol_dropdown_open: &mut self.symbol_dropdown_open,
-            draft_overlay_levels: &mut self.draft_overlay_levels,
             center_view: self.center_view,
             chart: &mut self.chart,
             strategies_home: &mut self.strategies_home,
@@ -708,13 +589,12 @@ impl BajangApp {
     fn any_dropdown_open(&self) -> bool {
         self.base_anchor_open
             || self.session_pair_open
-            || self.ib_dropdown_open
             || self.stretch_dropdown_open
             || self.filter_dropdown_open
-            || self.levels_dropdown_open
             || self.symbol_dropdown_open
             || self.chart.demarkers_open
             || self.chart.indicators_open
+            || self.chart.templates_open
             || self.strategies_home.ticker_dropdown_open
             || self.strategies_home.sort_dropdown_open
             || self.strategies_home.base_price_dropdown_open
@@ -751,9 +631,6 @@ impl BajangApp {
         self.stats_state.session = session;
 
         self.active_study = default_ib_study_for_symbol(&self.defs, &asset.symbol);
-        let is_fx = bajang_core::sessions::is_fx_symbol(&asset.symbol);
-        self.london_open_enabled = !is_fx && session != IbSession::NewYork;
-        self.ny_open_enabled = !is_fx && session == IbSession::NewYork;
         if let Some(study) = self.defs[self.active_study].study.as_ref() {
             self.chart.on_study_changed(study);
         }
@@ -773,34 +650,6 @@ impl BajangApp {
     }
 
     fn new(cx: &mut Context<Self>) -> Self {
-        let mut storage_ready = false;
-        let (store, mut entries, status) = match journal_store() {
-            None => (
-                None,
-                Vec::new(),
-                Some(Status::Err(
-                    "Journal storage unavailable: HOME is missing or empty. Existing journal data was preserved; saving is disabled until HOME is set."
-                        .into(),
-                )),
-            ),
-            Some(store) => match store.load() {
-                Ok(entries) => {
-                    storage_ready = true;
-                    (Some(store), entries, None)
-                }
-                Err(err) => (
-                    Some(store),
-                    Vec::new(),
-                    Some(Status::Err(format!(
-                        "Journal load failed: {} ({}) — existing journal data was preserved; saving is disabled until the journal file is repaired.",
-                        err.message(),
-                        err.code()
-                    ))),
-                ),
-            },
-        };
-        entries.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-        let stats = compute_journal_stats(&entries);
         let defs = build_study_defs();
         let default_study = default_ib_study_for_symbol(&defs, "XAUUSD");
         let mut chart = ChartState::new(
@@ -846,35 +695,22 @@ impl BajangApp {
         let strategies_home =
             StrategiesHomeState::new(quant_sidecar.is_available(), default_ticker.as_deref());
         let center_view = AppView::default();
-        let (studies_open, journal_open) = default_sidebars_for_view(center_view);
         let mut app = Self {
-            volatility_breakout: false,
             base_anchor: ReferenceAnchor::TodayOpen,
             base_anchor_open: false,
             session_pair_open: false,
             defs,
             active_study: default_study,
+            asian_open_enabled: false,
             london_open_enabled: false,
             ny_open_enabled: false,
             center_view,
-            studies_open,
-            ib_dropdown_open: false,
             stretch_dropdown_open: false,
             active_stretch: default_ib_offset(),
             vb_stretch: default_vb_offset(),
             filter_dropdown_open: false,
             active_filter: BreakoutFilter::None,
-            levels_dropdown_open: false,
-            draft_overlay_levels: OverlayLevels::default(),
             symbol_dropdown_open: false,
-            journal_open,
-            entries,
-            stats,
-            selected_r: None,
-            adherence: None,
-            status,
-            store,
-            storage_ready,
             chart_storage_ready,
             chart_state_path,
             chart,
@@ -1543,7 +1379,6 @@ impl BajangApp {
         let ticker = viewer.ticker.clone();
         let tf = viewer.timeframe;
         self.backtest_viewer = Some(viewer);
-        self.status = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = cx
@@ -1564,138 +1399,45 @@ impl BajangApp {
         close_backtest_viewer_state(
             &mut self.backtest_viewer,
             &mut self.center_view,
-            &mut self.studies_open,
-            &mut self.journal_open,
             &mut self.strategies_home,
         );
         cx.notify();
     }
 
-    fn save_entry(&mut self, cx: &mut Context<Self>) {
-        if !self.storage_ready {
-            self.status = Some(Status::Err(
-                "Storage unavailable — existing journal data was preserved and nothing was overwritten. Restore access to your journal file (check HOME / repair journal.json) before saving entries."
-                    .into(),
-            ));
-            cx.notify();
-            return;
-        }
-        let Some(r) = self.selected_r else {
-            self.status = Some(Status::Err("Pick an R preset before saving.".into()));
-            cx.notify();
-            return;
-        };
-        let Some(followed) = self.adherence else {
-            self.status = Some(Status::Err(
-                "Pick adherence: Followed Rules or Broke Rules.".into(),
-            ));
-            cx.notify();
-            return;
-        };
-        let r_input = format_r(r);
-        let adherence = if followed { "yes" } else { "no" };
-        let draft = match validate_practice_draft(&r_input, adherence, "") {
-            Ok(draft) => draft,
-            Err(errors) => {
-                let mut messages = Vec::new();
-                if let Some(message) = errors.r_input {
-                    messages.push(message);
-                }
-                if let Some(message) = errors.adherence {
-                    messages.push(message);
-                }
-                if let Some(message) = errors.note {
-                    messages.push(message);
-                }
-                self.status = Some(Status::Err(messages.join(" ")));
-                cx.notify();
-                return;
+    /// Applies one of the Manual Chart `Templates ▾` presets with smart defaults.
+    fn apply_template_preset(&mut self, preset: ChartStrategyTemplate) {
+        self.chart.active_template = preset;
+        match preset {
+            ChartStrategyTemplate::None => {
+                self.asian_open_enabled = false;
+                self.london_open_enabled = false;
+                self.ny_open_enabled = false;
+                self.chart.overlay_toggles = overlays::OverlayToggles::default();
             }
-        };
-        let def = &self.defs[self.active_study];
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let entry = JournalEntry {
-            id: format!("bajang-{}", now),
-            study_key: def.key(),
-            study_label: def.label.to_string(),
-            r_value: draft.r_value,
-            r_display: draft.r_display.clone(),
-            followed_rule: draft.followed_rule,
-            note: draft.note,
-            created_at: utc_now_rfc3339(),
-        };
-        let r_display = entry.r_display.clone();
-        let merged = merge_journal_entry(&self.entries, entry);
-        let store = self
-            .store
-            .as_ref()
-            .expect("storage_ready implies a store is present");
-        match store.save(&merged) {
-            Ok(()) => {
-                self.entries = merged;
-                self.stats = compute_journal_stats(&self.entries);
-                self.status = Some(Status::Ok(format!(
-                    "Entry saved ({}) — journal now has {} entries.",
-                    r_display,
-                    self.entries.len()
-                )));
+            ChartStrategyTemplate::InitialBalance => {
+                self.chart.ib_bars = DEFAULT_IB_BARS;
+                self.asian_open_enabled = false;
+                self.london_open_enabled = true;
+                self.ny_open_enabled = true;
+                self.chart.overlay_toggles = ChartStrategyTemplate::ib_default_toggles();
             }
-            Err(err) => {
-                self.status = Some(Status::Err(format!(
-                    "Save failed: {} ({})",
-                    err.message(),
-                    err.code()
-                )));
+            ChartStrategyTemplate::VolatilityBreakout => {
+                self.base_anchor = ReferenceAnchor::TodayOpen;
+                self.vb_stretch = default_vb_offset();
+                self.active_filter = BreakoutFilter::None;
+                self.chart.overlay_toggles = ChartStrategyTemplate::vb_default_toggles();
+            }
+            ChartStrategyTemplate::GoldBox => {
+                self.asian_open_enabled = false;
+                self.london_open_enabled = false;
+                self.ny_open_enabled = false;
+                self.chart.overlay_toggles = overlays::OverlayToggles::default();
             }
         }
-        cx.notify();
     }
 
-    // ------------------------------------------------------------- render ---
-
-    /// Top bar: brand, right-aligned sidebar toggle pills, and a status badge
-    /// (saved count or storage error).
-    fn render_top_bar(&mut self, cx: &mut Context<Self>) -> Div {
-        let studies_listener = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.studies_open = !this.studies_open;
-                cx.notify();
-            },
-        );
-        let journal_listener = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.journal_open = !this.journal_open;
-                cx.notify();
-            },
-        );
-        let badge = if !self.storage_ready {
-            div()
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .bg(DOWN_BG)
-                .text_color(DOWN_FG)
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .child("Storage error")
-        } else {
-            div()
-                .px_3()
-                .py_1()
-                .rounded_md()
-                .text_sm()
-                .font_weight(FontWeight::MEDIUM)
-                .bg(NEUTRAL_BG)
-                .text_color(NEUTRAL_FG)
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .child(format!("{} saved", self.entries.len()))
-        };
+    /// Returns the clean Bàjāng header bar (logo + title only).
+    fn render_top_bar(&mut self, _cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_row()
@@ -1726,1048 +1468,664 @@ impl BajangApp {
                     ),
             )
             .child(div().flex_1())
-            .child(
+    }
+
+    /// Sleek `Templates ▾` popover control rendered inside the Manual Chart toolbar.
+    fn render_templates_control(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let active = self.chart.active_template;
+        let ib_bars = clamp_ib_bars(self.chart.ib_bars);
+        let is_open = self.chart.templates_open;
+        let label = active.trigger_label(ib_bars);
+        let is_active = active != ChartStrategyTemplate::None;
+        let is_gold = active == ChartStrategyTemplate::GoldBox;
+
+        let trigger = div()
+            .id("chart-templates-btn")
+            .px_2p5()
+            .py_1()
+            .rounded_md()
+            .cursor_pointer()
+            .whitespace_nowrap()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .border_1()
+            .when(is_gold, |el| {
+                el.bg(WARN_BG).border_color(WARN_FG).text_color(WARN_FG)
+            })
+            .when(!is_gold && (is_open || is_active), |el| {
+                el.bg(CARD).border_color(ACCENT).text_color(ACCENT)
+            })
+            .when(!is_gold && !is_open && !is_active, |el| {
+                el.bg(ROW_ALT).border_color(BORDER).text_color(TEXT)
+            })
+            .child(label)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.toggle_dropdown(AppDropdown::ChartTemplates);
+                cx.notify();
+            }));
+
+        let menu = is_open.then(|| {
+            let preset_row = [
+                (ChartStrategyTemplate::None, "None", "template-preset-none"),
+                (
+                    ChartStrategyTemplate::InitialBalance,
+                    "IB",
+                    "template-preset-ib",
+                ),
+                (
+                    ChartStrategyTemplate::VolatilityBreakout,
+                    "VB",
+                    "template-preset-vb",
+                ),
+                (
+                    ChartStrategyTemplate::GoldBox,
+                    "Gold Box",
+                    "template-preset-gold-box",
+                ),
+            ]
+            .into_iter()
+            .fold(
                 div()
                     .flex()
                     .flex_row()
-                    .items_center()
                     .gap_1()
-                    .child(
+                    .p_1()
+                    .rounded_md()
+                    .bg(ROW_ALT)
+                    .border_1()
+                    .border_color(BORDER),
+                |row, (preset, text, id)| {
+                    let selected = active == preset;
+                    let is_gb = preset == ChartStrategyTemplate::GoldBox;
+                    row.child(
                         div()
-                            .id("studies-rail-toggle")
-                            .px_2p5()
+                            .id(id)
+                            .flex_1()
+                            .px_2()
                             .py_1()
-                            .rounded_md()
+                            .rounded_sm()
                             .cursor_pointer()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .when(self.studies_open, |el| {
+                            .text_xs()
+                            .text_center()
+                            .whitespace_nowrap()
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .when(selected && is_gb, |el| {
+                                el.bg(WARN_BG)
+                                    .border_1()
+                                    .border_color(WARN_FG)
+                                    .text_color(WARN_FG)
+                            })
+                            .when(selected && !is_gb, |el| {
                                 el.bg(ACCENT).text_color(ACCENT_DARK)
                             })
-                            .when(!self.studies_open, |el| {
-                                el.bg(ROW_ALT)
-                                    .border_1()
-                                    .border_color(BORDER)
-                                    .text_color(MUTED)
+                            .when(!selected, |el| {
+                                el.text_color(MUTED).hover(|s| s.text_color(TEXT))
                             })
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .tooltip(|_window, cx| {
-                                cx.new(|_| SimpleTooltip("Session studies & chart overlays")).into()
-                            })
-                            .child("Studies ◧")
-                            .on_click(studies_listener),
+                            .child(text)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.apply_template_preset(preset);
+                                cx.notify();
+                            })),
                     )
-                    .child(
-                        div()
-                            .id("journal-drawer-toggle")
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .when(self.journal_open, |el| {
-                                el.bg(ACCENT).text_color(ACCENT_DARK)
-                            })
-                            .when(!self.journal_open, |el| {
-                                el.bg(ROW_ALT)
-                                    .border_1()
-                                    .border_color(BORDER)
-                                    .text_color(MUTED)
-                            })
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .tooltip(|_window, cx| {
-                                cx.new(|_| SimpleTooltip("Practice Journal — log trade outcomes in R & track rule adherence")).into()
-                            })
-                            .child("◨ Journal")
-                            .on_click(journal_listener),
-                    ),
-            )
-            .child(div().w(px(1.0)).h(px(24.0)).bg(BORDER))
-            .child(badge)
-    }
+                },
+            );
 
-    /// Left study rail: clickable study list + active overlays.
-    fn render_study_rail(&mut self, cx: &mut Context<Self>) -> Div {
-        self.normalize_active_study();
-        let active_stretch = if self.volatility_breakout {
-            self.vb_stretch
-        } else {
-            self.active_stretch
-        };
-        let items = self
-            .defs
-            .iter()
-            .enumerate()
-            .filter(|(_, def)| def.study.is_some() && !self.volatility_breakout)
-            .fold(div().flex().flex_col().gap_1(), |col, (index, def)| {
-                let title = def.label;
-                let session_enabled = match def.label {
-                    "London Open" => self.london_open_enabled,
-                    "New York Open" => self.ny_open_enabled,
-                    "Asian Range" => self.defs[self.active_study].label == "Asian Range",
-                    _ => index == self.active_study,
-                };
-                let active = if matches!(def.label, "London Open" | "New York Open") {
-                    session_enabled
-                } else {
-                    index == self.active_study
-                };
-                let (instrument, accent) = match &def.study {
-                    Some(study) => (
-                        if def.label == "New York Open" {
-                            "New York session".to_string()
-                        } else if def.label == "Asian Range" {
-                            "Asian session · full range".to_string()
-                        } else {
-                            "London session".to_string()
-                        },
-                        study_style(study).accent,
-                    ),
-                    None => (
-                        def.extra.map(|e| e.subtitle()).unwrap_or("").to_string(),
-                        def.extra.map(|e| e.accent()).unwrap_or(ACCENT),
-                    ),
-                };
-                let session_label = def.label;
-                let listener = cx.listener(
-                    move |this: &mut Self,
-                          _: &ClickEvent,
-                          _: &mut Window,
-                          cx: &mut Context<Self>| {
-                        this.chart.demarkers_open = false;
-                        if session_label == "London Open" {
-                            this.london_open_enabled = !this.london_open_enabled;
-                            if this.london_open_enabled {
-                                this.active_study = index;
-                            } else if this.ny_open_enabled {
-                                this.active_study =
-                                    study_index_for_session(&this.defs, IbSession::NewYork);
-                            }
-                        } else if session_label == "New York Open" {
-                            this.ny_open_enabled = !this.ny_open_enabled;
-                            if this.ny_open_enabled {
-                                this.active_study = index;
-                            } else if this.london_open_enabled {
-                                this.active_study =
-                                    study_index_for_session(&this.defs, IbSession::London);
-                            }
-                        } else {
-                            this.active_study = index;
-                            this.london_open_enabled = false;
-                            this.ny_open_enabled = false;
-                        }
-                        this.status = None;
-                        if let Some(study) = &this.defs[index].study {
-                            this.chart.on_study_changed(study);
-                        }
-                        cx.notify();
-                    },
-                );
-                col.child(
+            let mut panel = div()
+                .id("chart-templates-menu")
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .absolute()
+                .top_full()
+                .left_0()
+                .mt_1()
+                .w(px(336.))
+                .p_3()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .bg(CARD)
+                .border_1()
+                .border_color(BORDER)
+                .rounded_lg()
+                .shadow_lg()
+                .child(
                     div()
-                        .id(format!("rail-study-{index}"))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap_2()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .when(session_enabled, |el| {
-                            el.bg(CARD).border_l_2().border_color(accent)
-                        })
-                        .when(!session_enabled, |el| {
-                            el.text_color(MUTED).hover(|el| el.bg(ROW_ALT))
-                        })
+                        .justify_between()
                         .child(
                             div()
-                                .w(px(6.))
-                                .h(px(6.))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .when(active, |el| el.bg(accent))
-                                .when(!active, |el| el.bg(BORDER)),
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(MUTED)
+                                .child("CHART TEMPLATES"),
+                        )
+                        .child(
+                            div()
+                                .id("chart-templates-close")
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .text_xs()
+                                .text_color(MUTED)
+                                .hover(|s| s.text_color(TEXT))
+                                .child("Esc")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.chart.templates_open = false;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(preset_row);
+
+            match active {
+                ChartStrategyTemplate::None => {
+                    panel = panel.child(
+                        div()
+                            .text_xs()
+                            .text_color(MUTED)
+                            .child("Pure full-width chart — no strategy overlays active."),
+                    );
+                }
+                ChartStrategyTemplate::InitialBalance => {
+                    let toggles = self.chart.overlay_toggles;
+                    let dec = cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.chart.ib_bars = clamp_ib_bars(this.chart.ib_bars.saturating_sub(1));
+                        cx.notify();
+                    });
+                    let inc = cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.chart.ib_bars = clamp_ib_bars(this.chart.ib_bars.saturating_add(1));
+                        cx.notify();
+                    });
+                    let ib_row = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(div().text_xs().text_color(MUTED).child("Duration"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .id("tpl-ib-dec")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(ROW_ALT)
+                                        .border_1()
+                                        .border_color(BORDER)
+                                        .text_xs()
+                                        .text_color(TEXT)
+                                        .child("−")
+                                        .on_click(dec),
+                                )
+                                .child(
+                                    div()
+                                        .px_2()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(TEXT)
+                                        .child(format!("IB{ib_bars} · {}m", ib_bars * 5)),
+                                )
+                                .child(
+                                    div()
+                                        .id("tpl-ib-inc")
+                                        .px_2()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(ROW_ALT)
+                                        .border_1()
+                                        .border_color(BORDER)
+                                        .text_xs()
+                                        .text_color(TEXT)
+                                        .child("+")
+                                        .on_click(inc),
+                                ),
+                        );
+
+                    let sessions_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(MUTED).child("Sessions"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap_1()
+                                .child(tpl_toggle_chip(
+                                    "tpl-sess-asian",
+                                    "Asian",
+                                    self.asian_open_enabled,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.asian_open_enabled = !this.asian_open_enabled;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-sess-london",
+                                    "London",
+                                    self.london_open_enabled,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.london_open_enabled = !this.london_open_enabled;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-sess-ny",
+                                    "New York",
+                                    self.ny_open_enabled,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.ny_open_enabled = !this.ny_open_enabled;
+                                        cx.notify();
+                                    }),
+                                )),
+                        );
+
+                    let quad_all = toggles.levels.all_quadrants_selected();
+                    let overlays_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(MUTED).child("Overlays"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(tpl_toggle_chip(
+                                    "tpl-ib-box",
+                                    "Session Box",
+                                    toggles.session_box,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.session_box =
+                                            !this.chart.overlay_toggles.session_box;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-ib-levels",
+                                    "IBH / IBL",
+                                    toggles.ib_levels,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.ib_levels =
+                                            !this.chart.overlay_toggles.ib_levels;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-ib-quads",
+                                    "Quadrants (0.75/0.50/0.25)",
+                                    quad_all,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.levels.toggle_all_quadrants();
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-ib-markers",
+                                    "Break Markers",
+                                    toggles.break_markers,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.break_markers =
+                                            !this.chart.overlay_toggles.break_markers;
+                                        cx.notify();
+                                    }),
+                                )),
+                        );
+
+                    let ext_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(MUTED).child("Extensions"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(tpl_toggle_chip(
+                                    "tpl-ext-05",
+                                    "0.5x",
+                                    toggles.levels.ext_05,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.levels.ext_05 =
+                                            !this.chart.overlay_toggles.levels.ext_05;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-ext-10",
+                                    "1.0x",
+                                    toggles.levels.ext_10,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.levels.ext_10 =
+                                            !this.chart.overlay_toggles.levels.ext_10;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-ext-15",
+                                    "1.5x",
+                                    toggles.levels.ext_15,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.levels.ext_15 =
+                                            !this.chart.overlay_toggles.levels.ext_15;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-ext-20",
+                                    "2.0x",
+                                    toggles.levels.ext_20,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.levels.ext_20 =
+                                            !this.chart.overlay_toggles.levels.ext_20;
+                                        cx.notify();
+                                    }),
+                                )),
+                        );
+
+                    panel = panel
+                        .child(ib_row)
+                        .child(sessions_row)
+                        .child(overlays_row)
+                        .child(ext_row);
+                }
+                ChartStrategyTemplate::VolatilityBreakout => {
+                    let toggles = self.chart.overlay_toggles;
+                    let base_chips = [
+                        ReferenceAnchor::TodayOpen,
+                        ReferenceAnchor::PriorClose,
+                        ReferenceAnchor::PriorHigh,
+                        ReferenceAnchor::PriorLow,
+                        ReferenceAnchor::PriorHl2,
+                        ReferenceAnchor::PriorHlc3,
+                        ReferenceAnchor::PriorOhlc4,
+                        ReferenceAnchor::PriorHlcc4,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .fold(
+                        div().flex().flex_row().flex_wrap().gap_1(),
+                        |wrap, (idx, anchor)| {
+                            let selected = self.base_anchor == anchor;
+                            wrap.child(tpl_toggle_chip(
+                                format!("tpl-vb-base-{idx}"),
+                                base_anchor_name(anchor),
+                                selected,
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.base_anchor = anchor;
+                                    cx.notify();
+                                }),
+                            ))
+                        },
+                    );
+
+                    let offset_chips = [
+                        (StretchSpec::None, "None"),
+                        (
+                            StretchSpec::WilliamsPriorDayRange { multiple: 0.5 },
+                            "Williams Range",
+                        ),
+                        (
+                            StretchSpec::WilderAtr {
+                                period: 5,
+                                multiple: 0.25,
+                            },
+                            "ATR(5)",
+                        ),
+                        (
+                            StretchSpec::WilderAtr {
+                                period: 14,
+                                multiple: 0.25,
+                            },
+                            "ATR(14)",
+                        ),
+                        (
+                            StretchSpec::WilderAtr {
+                                period: 35,
+                                multiple: 0.25,
+                            },
+                            "ATR(35)",
+                        ),
+                        (
+                            StretchSpec::SheldonKnightThreeDayRange { multiple: 1.0 },
+                            "Knight 3D",
+                        ),
+                        (
+                            StretchSpec::TobyCrabelTenDayOpenExtreme { multiple: 1.0 },
+                            "Crabel 10D",
+                        ),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .fold(
+                        div().flex().flex_row().flex_wrap().gap_1(),
+                        |wrap, (idx, (spec, name))| {
+                            let selected = std::mem::discriminant(&self.vb_stretch)
+                                == std::mem::discriminant(&spec)
+                                && match (self.vb_stretch, spec) {
+                                    (
+                                        StretchSpec::WilderAtr { period: a, .. },
+                                        StretchSpec::WilderAtr { period: b, .. },
+                                    ) => a == b,
+                                    _ => true,
+                                };
+                            wrap.child(tpl_toggle_chip(
+                                format!("tpl-vb-offset-{idx}"),
+                                name,
+                                selected,
+                                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.vb_stretch = spec;
+                                    cx.notify();
+                                }),
+                            ))
+                        },
+                    );
+
+                    let k_val = stretch_multiple(self.vb_stretch);
+                    let k_stepper = (self.vb_stretch != StretchSpec::None).then(|| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().text_xs().text_color(MUTED).child("Offset k"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .id("tpl-vb-k-dec")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(ROW_ALT)
+                                            .border_1()
+                                            .border_color(BORDER)
+                                            .text_xs()
+                                            .text_color(TEXT)
+                                            .child("−")
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                let next =
+                                                    (stretch_multiple(this.vb_stretch) - 0.25)
+                                                        .max(0.0);
+                                                this.vb_stretch =
+                                                    stretch_with_multiple(this.vb_stretch, next);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(TEXT)
+                                            .child(format!("k = {k_val:.2}")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tpl-vb-k-inc")
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(ROW_ALT)
+                                            .border_1()
+                                            .border_color(BORDER)
+                                            .text_xs()
+                                            .text_color(TEXT)
+                                            .child("+")
+                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                let next =
+                                                    stretch_multiple(this.vb_stretch) + 0.25;
+                                                this.vb_stretch =
+                                                    stretch_with_multiple(this.vb_stretch, next);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                    });
+
+                    let overlays_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(MUTED).child("Overlays"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(tpl_toggle_chip(
+                                    "tpl-vb-base-line",
+                                    "Base Line",
+                                    toggles.session_box,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.session_box =
+                                            !this.chart.overlay_toggles.session_box;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-vb-bands",
+                                    "Breakout Bands",
+                                    toggles.ib_levels,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.ib_levels =
+                                            !this.chart.overlay_toggles.ib_levels;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-vb-markers",
+                                    "Break Markers",
+                                    toggles.break_markers,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.break_markers =
+                                            !this.chart.overlay_toggles.break_markers;
+                                        cx.notify();
+                                    }),
+                                )),
+                        );
+
+                    panel = panel
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(div().text_xs().text_color(MUTED).child("Base Price"))
+                                .child(base_chips),
                         )
                         .child(
                             div()
                                 .flex()
                                 .flex_col()
-                                .min_w_0()
+                                .gap_1()
                                 .child(
                                     div()
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .min_w_0()
-                                        .truncate()
-                                        .when(active, |el| el.text_color(TEXT))
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .text_sm()
+                                        .text_xs()
                                         .text_color(MUTED)
-                                        .truncate()
-                                        .child(instrument),
-                                ),
+                                        .child(format!(
+                                            "Offset · {}",
+                                            stretch_name(self.vb_stretch)
+                                        )),
+                                )
+                                .child(offset_chips),
                         )
-                        .on_click(listener),
-                )
-            });
-        let active_style = self.defs[self.active_study].study.as_ref().map(study_style);
-        let rail_accent = active_style
-            .map(|style| style.accent)
-            .or_else(|| {
-                self.defs[self.active_study]
-                    .extra
-                    .map(|extra| extra.accent())
-            })
-            .unwrap_or(ACCENT);
-        let toggles = self.chart.overlay_toggles;
-        let overlays = OverlayLayer::ALL.iter().enumerate().fold(
-            div().flex().flex_col().gap_1(),
-            |col, (i, &layer)| {
-                let enabled = layer.is_enabled(&toggles);
-                let listener = cx.listener(
-                    move |this: &mut Self,
-                          _: &ClickEvent,
-                          _: &mut Window,
-                          cx: &mut Context<Self>| {
-                        layer.toggle(&mut this.chart.overlay_toggles);
-                        cx.notify();
-                    },
-                );
-                col.child(
-                    div()
-                        .id(format!("overlay-toggle-{i}"))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .cursor_pointer()
-                        .text_sm()
-                        .border_1()
-                        .when(enabled, |el| {
-                            el.bg(active_style.map(|s| s.badge_bg).unwrap_or(ROW_ALT))
-                                .border_color(active_style.map(|s| s.box_border).unwrap_or(BORDER))
-                                .text_color(TEXT)
-                        })
-                        .when(!enabled, |el| {
-                            el.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
-                        })
-                        .child(
-                            div()
-                                .size(px(6.))
-                                .rounded_full()
-                                .when(enabled, |el| el.bg(rail_accent))
-                                .when(!enabled, |el| el.bg(BORDER)),
-                        )
-                        .child(if self.volatility_breakout {
-                            match layer {
-                                OverlayLayer::SessionBox => "Base Line",
-                                OverlayLayer::IbLevels => "Breakout Lines",
-                                OverlayLayer::BreakMarkers => "Break Markers",
-                            }
-                        } else {
-                            layer.label()
-                        })
-                        .on_click(listener),
-                )
-            },
-        );
-        let levels_button = self.defs[self.active_study].study.is_some().then(|| {
-            let count = if self.volatility_breakout {
-                [
-                    toggles.levels.ext_05,
-                    toggles.levels.ext_10,
-                    toggles.levels.ext_15,
-                    toggles.levels.ext_20,
-                ]
-                .into_iter()
-                .filter(|enabled| *enabled)
-                .count()
-            } else {
-                toggles.levels.active_count()
-            };
-            let listener = cx.listener(
-                |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                    this.toggle_dropdown(AppDropdown::OverlayLevels);
-                    cx.notify();
-                },
-            );
-            div()
-                .id("quadrants-extensions-toggle")
-                .w_full()
-                .px_2()
-                .py_2()
-                .rounded_md()
-                .cursor_pointer()
-                .whitespace_nowrap()
-                .text_xs()
-                .bg(ROW_ALT)
-                .border_1()
-                .border_color(BORDER)
-                .text_color(TEXT)
-                .child(if self.volatility_breakout {
-                    if count == 0 {
-                        "Extensions ▾".to_string()
-                    } else {
-                        format!("Extensions ({count}) ▾")
-                    }
-                } else if count == 0 {
-                    "Quadrants & Extensions ▾".to_string()
-                } else {
-                    format!("Quadrants & Extensions ({count}) ▾")
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(listener)
-        });
-        let levels_menu = (self.levels_dropdown_open
-            && self.defs[self.active_study].study.is_some())
-        .then(|| {
-            let specs = [
-                ("0.25", 0),
-                ("0.50", 1),
-                ("0.75", 2),
-                ("0.5x Ext", 3),
-                ("1.0x Ext", 4),
-                ("1.5x Ext", 5),
-                ("2.0x Ext", 6),
-            ];
-            let mut menu = div()
-                .id("quadrants-extensions-menu")
-                .occlude()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .p_2()
-                .rounded_md()
-                .bg(CARD)
-                .border_1()
-                .border_color(BORDER)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-            for (group, range) in [("Quadrants", 0..3), ("Extensions", 3..7)] {
-                let quadrants = group == "Quadrants";
-                if self.volatility_breakout && quadrants {
-                    continue;
+                        .when_some(k_stepper, |el, row| el.child(row))
+                        .child(overlays_row);
                 }
-                let all_selected = if quadrants {
-                    self.draft_overlay_levels.all_quadrants_selected()
-                } else {
-                    self.draft_overlay_levels.all_extensions_selected()
-                };
-                let toggle_all = cx.listener(
-                    move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                        if quadrants {
-                            this.draft_overlay_levels.toggle_all_quadrants();
-                        } else {
-                            this.draft_overlay_levels.toggle_all_extensions();
-                        }
-                        cx.notify();
-                    },
-                );
-                menu = menu.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .w_full()
-                        .text_xs()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(MUTED)
-                        .child(group)
-                        .child(
-                            div()
-                                .id(if quadrants {
-                                    "overlay-quadrants-all"
-                                } else {
-                                    "overlay-extensions-all"
-                                })
-                                .px_1()
-                                .py_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .whitespace_nowrap()
-                                .text_xs()
-                                .text_color(TEXT)
-                                .child(if all_selected { "Clear" } else { "Select all" })
-                                .on_click(toggle_all),
-                        ),
-                );
-                for (label, index) in specs[range].iter().copied() {
-                    let selected = match index {
-                        0 => self.draft_overlay_levels.quad_25,
-                        1 => self.draft_overlay_levels.quad_50,
-                        2 => self.draft_overlay_levels.quad_75,
-                        3 => self.draft_overlay_levels.ext_05,
-                        4 => self.draft_overlay_levels.ext_10,
-                        5 => self.draft_overlay_levels.ext_15,
-                        _ => self.draft_overlay_levels.ext_20,
-                    };
-                    let listener = cx.listener(
-                        move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                            let level = &mut this.draft_overlay_levels;
-                            match index {
-                                0 => level.quad_25 = !level.quad_25,
-                                1 => level.quad_50 = !level.quad_50,
-                                2 => level.quad_75 = !level.quad_75,
-                                3 => level.ext_05 = !level.ext_05,
-                                4 => level.ext_10 = !level.ext_10,
-                                5 => level.ext_15 = !level.ext_15,
-                                _ => level.ext_20 = !level.ext_20,
-                            }
-                            cx.notify();
-                        },
-                    );
-                    menu = menu.child(
+                ChartStrategyTemplate::GoldBox => {
+                    panel = panel.child(
                         div()
-                            .id(format!("overlay-level-{index}"))
                             .flex()
-                            .items_center()
+                            .flex_col()
                             .gap_2()
-                            .px_1()
-                            .py_1()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .text_color(if selected { TEXT } else { MUTED })
-                            .child(if selected { "☑" } else { "□" })
-                            .child(label)
-                            .on_click(listener),
+                            .p_2()
+                            .rounded_md()
+                            .bg(WARN_BG)
+                            .border_1()
+                            .border_color(WARN_FG)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(WARN_FG)
+                                    .child("Pre-London Amber Box (DST-aware NY+7)"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(TEXT)
+                                    .child("Box: 03:05–06:05 · Stop ref: 1% · Exit: 18:55"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(MUTED)
+                                    .child("Visual overlay available on any ticker. Quant backtest runner remains XAUUSD-only."),
+                            ),
                     );
                 }
             }
-            let cancel = cx.listener(
-                |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                    this.levels_dropdown_open = false;
-                    cx.notify();
-                },
-            );
-            let apply = cx.listener(
-                |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                    this.chart.overlay_toggles.levels = this.draft_overlay_levels;
-                    this.levels_dropdown_open = false;
-                    cx.notify();
-                },
-            );
-            menu.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_between()
-                    .gap_2()
-                    .pt_1()
-                    .child(
-                        div()
-                            .id("overlay-level-cancel")
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .text_xs()
-                            .whitespace_nowrap()
-                            .text_color(MUTED)
-                            .child("Cancel")
-                            .on_click(cancel),
-                    )
-                    .child(
-                        div()
-                            .id("overlay-level-ok")
-                            .px_3()
-                            .py_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_xs()
-                            .whitespace_nowrap()
-                            .bg(ACCENT)
-                            .text_color(ACCENT_DARK)
-                            .child("OK")
-                            .on_click(apply),
-                    ),
-            )
+
+            panel
         });
-        let ib_bars = clamp_ib_bars(self.chart.ib_bars);
-        let anchor_toggle = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                this.toggle_dropdown(AppDropdown::BaseAnchor);
-                cx.notify();
-            },
-        );
-        let anchor_button = div()
-            .id("base-price-dropdown-toggle")
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .whitespace_nowrap()
-            .text_xs()
-            .bg(ROW_ALT)
-            .border_1()
-            .border_color(BORDER)
-            .text_color(TEXT)
-            .child(format!(
-                "Base Price ▾ · {}",
-                base_anchor_name(self.base_anchor)
-            ))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(anchor_toggle);
-        let session_pair_toggle = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                this.toggle_dropdown(AppDropdown::SessionPair);
-                cx.notify();
-            },
-        );
-        let session_pair_button = div()
-            .id("session-pair-dropdown-toggle")
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .text_xs()
-            .whitespace_nowrap()
-            .bg(ROW_ALT)
-            .border_1()
-            .border_color(BORDER)
-            .text_color(TEXT)
-            .child(format!("Session · {} ▾", self.chart.session_pair.label()))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(session_pair_toggle);
-        let session_pair_menu = self.session_pair_open.then(|| {
-            bajang_core::sessions::SessionPair::ALL
-                .into_iter()
-                .enumerate()
-                .fold(
-                    div()
-                        .id("session-pair-dropdown")
-                        .occlude()
-                        .flex()
-                        .flex_col()
-                        .p_1()
-                        .bg(CARD)
-                        .border_1()
-                        .border_color(BORDER)
-                        .rounded_md()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                    |menu, (idx, pair)| {
-                        let selected = pair == self.chart.session_pair;
-                        let listener = cx.listener(
-                            move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                                this.chart.session_pair = pair;
-                                this.session_pair_open = false;
-                                cx.notify();
-                            },
-                        );
-                        menu.child(
-                            div()
-                                .id(format!("session-pair-option-{idx}"))
-                                .px_2()
-                                .py_1()
-                                .cursor_pointer()
-                                .text_xs()
-                                .whitespace_nowrap()
-                                .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
-                                .when(!selected, |el| el.text_color(TEXT))
-                                .child(pair.label())
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(listener),
-                        )
-                    },
-                )
-        });
-        let anchor_menu = self.base_anchor_open.then(|| {
-            [
-                ReferenceAnchor::TodayOpen,
-                ReferenceAnchor::PriorClose,
-                ReferenceAnchor::PriorHigh,
-                ReferenceAnchor::PriorLow,
-                ReferenceAnchor::PriorHl2,
-                ReferenceAnchor::PriorHlc3,
-                ReferenceAnchor::PriorOhlc4,
-                ReferenceAnchor::PriorHlcc4,
-            ]
-            .into_iter()
-            .enumerate()
-            .fold(
-                div()
-                    .id("base-price-dropdown")
-                    .occlude()
-                    .flex()
-                    .flex_col()
-                    .p_1()
-                    .bg(CARD)
-                    .border_1()
-                    .border_color(BORDER)
-                    .rounded_md()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                |menu, (idx, anchor)| {
-                    let label = base_anchor_name(anchor);
-                    let selected = anchor == self.base_anchor;
-                    let listener = cx.listener(
-                        move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                            this.base_anchor = anchor;
-                            this.base_anchor_open = false;
-                            cx.notify();
-                        },
-                    );
-                    menu.child(
-                        div()
-                            .id(format!("base-price-option-{idx}"))
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .text_xs()
-                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
-                            .when(!selected, |el| el.text_color(TEXT))
-                            .child(label)
-                            .on_click(listener),
-                    )
-                },
-            )
-        });
-        let ib_toggle = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.toggle_dropdown(AppDropdown::IbDuration);
-                cx.notify();
-            },
-        );
-        let ib_stepper = div()
-            .id("ib-bars-dropdown-toggle")
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .text_xs()
-            .bg(ROW_ALT)
-            .border_1()
-            .border_color(BORDER)
-            .text_color(TEXT)
-            .child(format!("IB{ib_bars} ({}m) ▾", ib_bars * 5))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(ib_toggle);
-        let ib_menu = self.ib_dropdown_open.then(|| {
-            (MIN_IB_BARS..=MAX_IB_BARS).fold(
-                div()
-                    .id("ib-bars-dropdown")
-                    .occlude()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_1()
-                    .p_1()
-                    .bg(CARD)
-                    .border_1()
-                    .border_color(BORDER)
-                    .rounded_md()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                |menu, value| {
-                    let selected = ib_bars == value;
-                    let listener = cx.listener(
-                        move |this: &mut Self,
-                              _: &ClickEvent,
-                              _: &mut Window,
-                              cx: &mut Context<Self>| {
-                            this.chart.ib_bars = value;
-                            this.ib_dropdown_open = false;
-                            cx.notify();
-                        },
-                    );
-                    menu.child(
-                        div()
-                            .id(format!("ib-bars-{value}"))
-                            .px_1p5()
-                            .py_1()
-                            .cursor_pointer()
-                            .text_xs()
-                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
-                            .when(!selected, |el| el.text_color(TEXT))
-                            .child(format!("{value} · {}m", value * 5))
-                            .on_click(listener),
-                    )
-                },
-            )
-        });
-        let stretch_toggle = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.toggle_dropdown(AppDropdown::Stretch);
-                cx.notify();
-            },
-        );
-        let stretch_button = div()
-            .id("stretch-dropdown-toggle")
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .whitespace_nowrap()
-            .text_xs()
-            .bg(ROW_ALT)
-            .border_1()
-            .border_color(BORDER)
-            .text_color(TEXT)
-            .child(format!("Offset Price ▾ · {}", stretch_name(active_stretch)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(stretch_toggle);
-        let stretch_menu = self.stretch_dropdown_open.then(|| {
-            let presets = if self.volatility_breakout {
-                vec![
-                    StretchSpec::None,
-                    StretchSpec::WilliamsPriorDayRange { multiple: 0.5 },
-                    StretchSpec::WilderAtr {
-                        period: 5,
-                        multiple: 0.25,
-                    },
-                    StretchSpec::WilderAtr {
-                        period: 14,
-                        multiple: 0.25,
-                    },
-                    StretchSpec::WilderAtr {
-                        period: 35,
-                        multiple: 0.25,
-                    },
-                    StretchSpec::SheldonKnightThreeDayRange { multiple: 1.0 },
-                    StretchSpec::TobyCrabelTenDayOpenExtreme { multiple: 1.0 },
-                ]
-            } else {
-                StretchSpec::default_presets().to_vec()
-            };
-            let menu = presets.into_iter().enumerate().fold(
-                div()
-                    .id("stretch-dropdown")
-                    .occlude()
-                    .flex()
-                    .flex_col()
-                    .gap_0()
-                    .p_1()
-                    .bg(CARD)
-                    .border_1()
-                    .border_color(BORDER)
-                    .rounded_md()
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                |menu, (idx, spec)| {
-                    let selected = active_stretch == spec;
-                    let label = stretch_name(spec);
-                    let listener = cx.listener(
-                        move |this: &mut Self,
-                              _: &ClickEvent,
-                              _: &mut Window,
-                              cx: &mut Context<Self>| {
-                            if this.volatility_breakout {
-                                this.vb_stretch = spec;
-                            } else {
-                                this.active_stretch = spec;
-                            }
-                            this.stretch_dropdown_open = false;
-                            cx.notify();
-                        },
-                    );
-                    menu.child(
-                        div()
-                            .id(format!("stretch-option-{idx}"))
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
-                            .when(!selected, |el| {
-                                el.text_color(TEXT).hover(|el| el.bg(ROW_ALT))
-                            })
-                            .child(label)
-                            .on_click(listener),
-                    )
-                },
-            );
-            if self.volatility_breakout && active_stretch != StretchSpec::None {
-                let decrement = cx.listener(
-                    |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                        let next = (stretch_multiple(this.vb_stretch) - 0.25).max(0.0);
-                        this.vb_stretch = stretch_with_multiple(this.vb_stretch, next);
-                        cx.notify();
-                    },
-                );
-                let increment = cx.listener(
-                    |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                        let next = stretch_multiple(this.vb_stretch) + 0.25;
-                        this.vb_stretch = stretch_with_multiple(this.vb_stretch, next);
-                        cx.notify();
-                    },
-                );
-                menu.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .text_color(TEXT)
-                        .child(
-                            div()
-                                .id("offset-k-decrement")
-                                .px_2()
-                                .cursor_pointer()
-                                .child("−")
-                                .on_click(decrement),
-                        )
-                        .child(format!("k × {:.2}", stretch_multiple(active_stretch)))
-                        .child(
-                            div()
-                                .id("offset-k-increment")
-                                .px_2()
-                                .cursor_pointer()
-                                .child("+")
-                                .on_click(increment),
-                        ),
-                )
-            } else {
-                menu
-            }
-        });
-        let filter_toggle = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                this.toggle_dropdown(AppDropdown::BreakoutFilter);
-                cx.notify();
-            },
-        );
-        let filter_button = div()
-            .id("breakout-filter-toggle")
-            .px_2()
-            .py_1()
-            .rounded_md()
-            .cursor_pointer()
-            .whitespace_nowrap()
-            .text_xs()
-            .bg(ROW_ALT)
-            .border_1()
-            .border_color(BORDER)
-            .text_color(TEXT)
-            .child("Filter ▾")
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(filter_toggle);
-        let filter_menu = self.filter_dropdown_open.then(|| {
-            [
-                BreakoutFilter::None,
-                BreakoutFilter::Nr4,
-                BreakoutFilter::Nr7,
-                BreakoutFilter::InsideDay,
-                BreakoutFilter::Adx14Above20,
-                BreakoutFilter::Adx14Below20,
-            ]
-            .into_iter()
-            .enumerate()
-            .fold(
-                div()
-                    .id("breakout-filter-dropdown")
-                    .occlude()
-                    .flex()
-                    .flex_col()
-                    .p_1()
-                    .bg(CARD)
-                    .border_1()
-                    .border_color(BORDER)
-                    .rounded_md()
-                    .shadow_lg()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
-                |menu, (idx, filter)| {
-                    let label = match filter {
-                        BreakoutFilter::None => "None",
-                        BreakoutFilter::Nr4 => "NR4",
-                        BreakoutFilter::Nr7 => "NR7",
-                        BreakoutFilter::InsideDay => "Inside Day",
-                        BreakoutFilter::Adx14Above20 => "ADX(14) > 20",
-                        BreakoutFilter::Adx14Below20 => "ADX(14) < 20",
-                    };
-                    let selected = filter == self.active_filter;
-                    let on_click = cx.listener(
-                        move |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                            this.active_filter = filter;
-                            this.filter_dropdown_open = false;
-                            cx.notify();
-                        },
-                    );
-                    menu.child(
-                        div()
-                            .id(format!("breakout-filter-{idx}"))
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
-                            .when(!selected, |el| el.text_color(TEXT))
-                            .child(label)
-                            .on_click(on_click),
-                    )
-                },
-            )
-        });
+
         div()
-            .w(px(210.))
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .gap_4()
-            .p_3()
-            .bg(BG)
-            .border_r_1()
-            .border_color(BORDER)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(MUTED)
-                            .child("Studies"),
-                    )
-                    .when(!self.volatility_breakout, |el| el.child(ib_stepper))
-                    .when(self.volatility_breakout, |el| {
-                        el.child(anchor_button).child(session_pair_button)
-                    }),
-            )
-            .when(!self.volatility_breakout, |el| {
-                el.when_some(ib_menu, |el, menu| {
-                    el.child(deferred(menu).with_priority(1))
-                })
-            })
-            .when_some(anchor_menu, |el, menu| {
-                el.when(self.volatility_breakout, |el| {
-                    el.child(deferred(menu).with_priority(1))
-                })
-            })
-            .when_some(session_pair_menu, |el, menu| {
-                el.when(self.volatility_breakout, |el| {
-                    el.child(deferred(menu).with_priority(1))
-                })
-            })
-            .when(self.volatility_breakout, |el| el.child(filter_button))
-            .when(self.volatility_breakout, |el| {
-                el.when_some(filter_menu, |el, menu| {
-                    el.child(deferred(menu).with_priority(1))
-                })
-            })
-            .child(
-                div()
-                    .id("studies-sidebar-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .overflow_y_scroll()
-                    .child(items)
-                    .child(
-                        div()
-                            .mt_3()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(MUTED)
-                            .child("Active overlays"),
-                    )
-                    .child(overlays)
-                    .child(
-                        div()
-                            .relative()
-                            .child(stretch_button)
-                            .when_some(stretch_menu, |el, menu| {
-                                el.child(deferred(menu).with_priority(1))
-                            }),
-                    )
-                    .when_some(levels_button, |el, button| el.child(button))
-                    .when_some(levels_menu, |el, menu| {
-                        el.child(deferred(menu).with_priority(1))
-                    }),
-            )
+            .id("chart-templates-wrap")
+            .relative()
+            .child(trigger)
+            .when_some(menu, |el, m| el.child(deferred(m).with_priority(1)))
     }
 
-    /// Center workspace: active strategy bar plus the selected view.
+    /// Center workspace: full-width active view without permanent strategy chrome.
     fn render_center(&mut self, cx: &mut Context<Self>) -> Div {
-        let ib_strategy = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                this.volatility_breakout = false;
-                this.session_pair_open = false;
-                this.filter_dropdown_open = false;
-                this.base_anchor_open = false;
-                this.stretch_dropdown_open = false;
-                cx.notify();
-            },
-        );
-        let breakout_strategy = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
-                this.volatility_breakout = true;
-                this.session_pair_open = false;
-                this.filter_dropdown_open = false;
-                this.base_anchor_open = false;
-                this.stretch_dropdown_open = false;
-                cx.notify();
-            },
-        );
-        let strategy_bar = div()
-            .flex()
-            .flex_row()
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            .items_center()
-            .gap_3()
-            .px_1()
-            .py_1()
-            .rounded_lg()
-            .bg(CARD)
-            .border_1()
-            .border_color(BORDER)
-            .child(
-                div()
-                    .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(MUTED)
-                    .child("STRATEGIES"),
-            )
-            .child(
-                div()
-                    .id("strategy-ib")
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .when(!self.volatility_breakout, |el| el.bg(ACCENT))
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(!self.volatility_breakout, |el| el.text_color(ACCENT_DARK))
-                    .when(self.volatility_breakout, |el| el.text_color(MUTED))
-                    .cursor_pointer()
-                    .child("Initial Balance (IB)")
-                    .on_click(ib_strategy),
-            )
-            .child(
-                div()
-                    .id("strategy-volatility-breakout")
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .when(self.volatility_breakout, |el| el.bg(ACCENT))
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(self.volatility_breakout, |el| el.text_color(ACCENT_DARK))
-                    .when(!self.volatility_breakout, |el| el.text_color(MUTED))
-                    .cursor_pointer()
-                    .child("Volatility Breakout")
-                    .on_click(breakout_strategy),
-            );
         if self.backtest_viewer.is_some() {
             return self.render_backtest_viewer(cx);
         }
@@ -2784,9 +2142,6 @@ impl BajangApp {
             .gap_3()
             .p_4()
             .overflow_hidden()
-            .when(self.center_view == AppView::Chart, |el| {
-                el.child(strategy_bar)
-            })
             .child(body)
     }
 
@@ -6513,21 +5868,9 @@ impl BajangApp {
                         view,
                         &mut this.backtest_viewer,
                         &mut this.center_view,
-                        &mut this.studies_open,
-                        &mut this.journal_open,
                     );
-                    this.ib_dropdown_open = false;
-                    this.session_pair_open = false;
-                    this.base_anchor_open = false;
-                    this.stretch_dropdown_open = false;
-                    this.filter_dropdown_open = false;
-                    this.symbol_dropdown_open = false;
-                    this.chart.indicators_open = false;
-                    this.chart.demarkers_open = false;
-                    this.news_state.tz_dropdown_open = false;
-                    this.news_state.sessions_dropdown_open = false;
+                    this.close_all_dropdowns();
                     this.news_state.search_focused = false;
-                    this.status = None;
                     if view == AppView::Home {
                         this.ensure_strategies_loaded(cx);
                     } else if view == AppView::News {
@@ -7646,44 +6989,39 @@ impl BajangApp {
                 .find_map(|d| d.study.as_ref())
                 .expect("at least one session study is always defined")
         });
-        let enabled_studies: Vec<&Study> = self
-            .defs
-            .iter()
-            .filter_map(|d| {
-                let enabled = match d.label {
-                    "London Open" => self.london_open_enabled,
-                    "New York Open" => self.ny_open_enabled,
-                    _ => false,
-                };
-                enabled.then_some(d.study.as_ref()).flatten()
-            })
-            .collect();
-        let enabled_studies = if self.volatility_breakout {
-            Vec::new()
+        let template = self.chart.active_template;
+        let is_vb = template == ChartStrategyTemplate::VolatilityBreakout;
+        let enabled_studies: Vec<&Study> = if template == ChartStrategyTemplate::InitialBalance {
+            self.defs
+                .iter()
+                .filter_map(|d| {
+                    let enabled = match d.label {
+                        "Asian Range" => self.asian_open_enabled,
+                        "London Open" => self.london_open_enabled,
+                        "New York Open" => self.ny_open_enabled,
+                        _ => false,
+                    };
+                    enabled.then_some(d.study.as_ref()).flatten()
+                })
+                .collect()
         } else {
-            let mut studies = enabled_studies;
-            if active_study.study_key == "asian-range"
-                && !studies
-                    .iter()
-                    .any(|study| study.study_key == active_study.study_key)
-            {
-                studies.push(active_study);
-            }
-            studies
+            Vec::new()
         };
+        let active_stretch = match template {
+            ChartStrategyTemplate::VolatilityBreakout => self.vb_stretch,
+            ChartStrategyTemplate::InitialBalance => self.active_stretch,
+            ChartStrategyTemplate::None | ChartStrategyTemplate::GoldBox => StretchSpec::None,
+        };
+        let templates_control = self.render_templates_control(cx);
         render_chart_panel(
             &self.chart,
             active_study,
             &enabled_studies,
             def.extra,
             self.symbol_dropdown_open,
-            if self.volatility_breakout {
-                self.vb_stretch
-            } else {
-                self.active_stretch
-            },
+            active_stretch,
             self.active_filter,
-            self.volatility_breakout,
+            is_vb,
             self.base_anchor,
             self.chart.session_pair,
             cx,
@@ -7692,7 +7030,6 @@ impl BajangApp {
                 cx.notify();
             },
             |this, idx, cx| {
-                this.ib_dropdown_open = false;
                 this.session_pair_open = false;
                 this.base_anchor_open = false;
                 this.stretch_dropdown_open = false;
@@ -7714,8 +7051,7 @@ impl BajangApp {
                     this.submit_ticker_search(cx);
                 }
                 TickerDropdownAction::SelectYahoo(sym) => {
-                    this.ib_dropdown_open = false;
-                    this.session_pair_open = false;
+                        this.session_pair_open = false;
                     this.base_anchor_open = false;
                     this.stretch_dropdown_open = false;
                     this.filter_dropdown_open = false;
@@ -7729,8 +7065,7 @@ impl BajangApp {
                     cx.notify();
                 }
                 TickerDropdownAction::SelectBinance(sym) => {
-                    this.ib_dropdown_open = false;
-                    this.session_pair_open = false;
+                        this.session_pair_open = false;
                     this.base_anchor_open = false;
                     this.stretch_dropdown_open = false;
                     this.filter_dropdown_open = false;
@@ -7748,7 +7083,6 @@ impl BajangApp {
                 }
             },
             |this, tf: Timeframe, cx| {
-                this.ib_dropdown_open = false;
                 this.session_pair_open = false;
                 this.base_anchor_open = false;
                 this.stretch_dropdown_open = false;
@@ -7811,17 +7145,17 @@ impl BajangApp {
             |this, cx| {
                 this.chart.demarkers_open = false;
                 this.chart.indicators_open = false;
+                this.chart.templates_open = false;
                 this.session_pair_open = false;
                 this.base_anchor_open = false;
-                this.ib_dropdown_open = false;
                 this.stretch_dropdown_open = false;
                 this.filter_dropdown_open = false;
                 this.symbol_dropdown_open = false;
                 this.drawing_drag = None;
                 if this.chart.clean_chart() {
+                    this.asian_open_enabled = false;
                     this.london_open_enabled = false;
                     this.ny_open_enabled = false;
-                    this.volatility_breakout = false;
                     this.save_chart_state();
                 }
                 cx.notify();
@@ -7932,9 +7266,9 @@ impl BajangApp {
             |this, pos, shift, alt, cx| {
                 this.chart.demarkers_open = false;
                 this.chart.indicators_open = false;
+                this.chart.templates_open = false;
                 this.session_pair_open = false;
                 this.base_anchor_open = false;
-                this.ib_dropdown_open = false;
                 this.stretch_dropdown_open = false;
                 this.filter_dropdown_open = false;
                 this.symbol_dropdown_open = false;
@@ -8361,302 +7695,44 @@ impl BajangApp {
             |this, cx| {
                 this.dismiss_chart_banner(cx);
             },
+            templates_control,
         )
     }
+}
 
-    fn render_journal_drawer(&mut self, cx: &mut Context<Self>) -> Div {
-        let stats = div()
-            .flex()
-            .flex_row()
-            .gap_2()
-            .child(kpi_card(
-                "Entries",
-                self.stats.total.to_string(),
-                Some(format!(
-                    "{} followed · {} broke",
-                    self.stats.followed, self.stats.broke
-                )),
-            ))
-            .child(kpi_card(
-                "Avg R",
-                if self.stats.total > 0 {
-                    format_r(self.stats.net_r / self.stats.total as f64)
-                } else {
-                    "—".to_string()
-                },
-                Some(format!("Net {}", self.stats.net_r_display)),
-            ));
-        let banner = self.status.clone().map(|status| match status {
-            Status::Ok(message) => status_banner(UP_BG, UP_FG, message),
-            Status::Err(message) => status_banner(DOWN_BG, DOWN_FG, message),
-        });
-        div()
-            .w(px(360.))
-            .min_w(px(360.))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_3()
-            .bg(BG)
-            .border_l_1()
-            .border_color(BORDER)
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(MUTED)
-                            .child("Practice Journal"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(MUTED)
-                            .whitespace_nowrap()
-                            .child("Log practice trades in R to track your rule adherence."),
-                    ),
-            )
-            .child(stats)
-            .child(self.render_log_form(cx))
-            .when_some(banner, |el, banner| el.child(banner))
-            .child(self.render_entries_list())
-    }
+fn tpl_toggle_chip(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .px_2()
+        .py_0p5()
+        .rounded_sm()
+        .cursor_pointer()
+        .whitespace_nowrap()
+        .text_xs()
+        .border_1()
+        .when(active, |el| {
+            el.bg(with_alpha_chip(ACCENT, 0.16))
+                .border_color(ACCENT)
+                .text_color(ACCENT)
+        })
+        .when(!active, |el| {
+            el.bg(ROW_ALT).border_color(BORDER).text_color(MUTED)
+        })
+        .child(label.into())
+        .on_click(on_click)
+}
 
-    fn render_log_form(&mut self, cx: &mut Context<Self>) -> Div {
-        let r_buttons =
-            R_PRESETS
-                .iter()
-                .fold(div().flex().flex_row().gap_2().flex_wrap(), |row, &r| {
-                    let selected = self.selected_r == Some(r);
-                    let label = format_r(r);
-                    let listener = cx.listener(
-                        move |this: &mut Self,
-                              _: &ClickEvent,
-                              _: &mut Window,
-                              cx: &mut Context<Self>| {
-                            this.selected_r = Some(r);
-                            this.status = None;
-                            cx.notify();
-                        },
-                    );
-                    row.child(
-                        div()
-                            .id(format!("r-preset-{}", r.to_bits()))
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
-                            .when(!selected, |el| {
-                                el.bg(ROW_ALT)
-                                    .border_1()
-                                    .border_color(BORDER)
-                                    .text_color(TEXT)
-                            })
-                            .child(label)
-                            .on_click(listener),
-                    )
-                });
-        let adherence_buttons =
-            [true, false]
-                .into_iter()
-                .fold(div().flex().flex_row().gap_2(), |row, followed| {
-                    let selected = self.adherence == Some(followed);
-                    let (label, id) = if followed {
-                        ("Followed Rules", "adherence-yes")
-                    } else {
-                        ("Broke Rules", "adherence-no")
-                    };
-                    let listener = cx.listener(
-                        move |this: &mut Self,
-                              _: &ClickEvent,
-                              _: &mut Window,
-                              cx: &mut Context<Self>| {
-                            this.adherence = Some(followed);
-                            this.status = None;
-                            cx.notify();
-                        },
-                    );
-                    row.child(
-                        div()
-                            .id(id)
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .when(selected, |el| el.bg(ACCENT).text_color(ACCENT_DARK))
-                            .when(!selected, |el| {
-                                el.bg(ROW_ALT)
-                                    .border_1()
-                                    .border_color(BORDER)
-                                    .text_color(TEXT)
-                            })
-                            .child(label)
-                            .on_click(listener),
-                    )
-                });
-        let storage_ready = self.storage_ready;
-        let save_listener = cx.listener(
-            |this: &mut Self, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                this.save_entry(cx);
-            },
-        );
-        let mut save_button = div()
-            .id("save-entry")
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .text_sm()
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(ACCENT_DARK)
-            .child("Save Entry");
-        if storage_ready {
-            save_button = save_button
-                .bg(ACCENT)
-                .cursor_pointer()
-                .on_click(save_listener);
-        } else {
-            save_button = save_button.bg(NEUTRAL_BG).text_color(MUTED).opacity(0.5);
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded_lg()
-            .bg(CARD)
-            .border_1()
-            .border_color(BORDER)
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(MUTED)
-                    .child("Quick log — result in R"),
-            )
-            .child(r_buttons)
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(MUTED)
-                    .child("Adherence"),
-            )
-            .child(adherence_buttons)
-            .child(save_button)
-    }
-
-    fn render_entries_list(&self) -> Div {
-        let rows = self.entries.iter().map(|entry| {
-            let r_color = if entry.r_value > 0.0 {
-                UP_FG
-            } else if entry.r_value < 0.0 {
-                DOWN_FG
-            } else {
-                MUTED
-            };
-            let (adherence_label, adherence_bg, adherence_fg) = if entry.followed_rule {
-                ("Followed", UP_BG, UP_FG)
-            } else {
-                ("Broke", DOWN_BG, DOWN_FG)
-            };
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .px_3()
-                .py_2()
-                .border_b_1()
-                .border_color(ROW_ALT)
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(FontWeight::MEDIUM)
-                                .child(entry.study_label.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(MUTED)
-                                .child(entry.created_at.clone()),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(r_color)
-                        .child(entry.r_display.clone()),
-                )
-                .child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .text_sm()
-                        .bg(adherence_bg)
-                        .text_color(adherence_fg)
-                        .child(adherence_label),
-                )
-                .when(!entry.note.is_empty(), |el| {
-                    el.child(div().text_sm().text_color(MUTED).child(entry.note.clone()))
-                })
-        });
-        let empty = div()
-            .p_4()
-            .text_sm()
-            .text_color(MUTED)
-            .child("No entries yet. Log your first practice session above.");
-        div()
-            .flex_1()
-            .flex()
-            .flex_col()
-            .rounded_lg()
-            .bg(CARD)
-            .border_1()
-            .border_color(BORDER)
-            .overflow_hidden()
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(MUTED)
-                    .child(format!("Saved entries ({})", self.entries.len())),
-            )
-            .child(
-                div()
-                    .id("entries-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .when(self.entries.is_empty(), |el| el.child(empty))
-                    .children(rows),
-            )
-    }
+fn with_alpha_chip(color: Rgba, alpha: f32) -> Rgba {
+    Rgba { a: alpha, ..color }
 }
 
 impl Render for BajangApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let show_studies_sidebar = self.backtest_viewer.is_none() && self.studies_open;
-        let show_journal_drawer = self.backtest_viewer.is_none() && self.journal_open;
         div()
             .relative()
             .size_full()
@@ -8817,13 +7893,7 @@ impl Render for BajangApp {
                     .min_h_0()
                     .overflow_hidden()
                     .child(self.render_nav_rail(cx))
-                    .when(show_studies_sidebar, |el| {
-                        el.child(self.render_study_rail(cx))
-                    })
-                    .child(self.render_center(cx))
-                    .when(show_journal_drawer, |el| {
-                        el.child(self.render_journal_drawer(cx))
-                    }),
+                    .child(self.render_center(cx)),
             )
     }
 }
@@ -8885,10 +7955,9 @@ fn main() {
 mod scanner_tests {
     use super::{
         build_study_defs, default_ib_offset, default_ib_study_for_symbol,
-        default_session_for_symbol, default_sidebars_for_view, default_vb_offset,
+        default_session_for_symbol, default_vb_offset,
         format_scanner_range, scanner_likely_outcome,
     };
-    use crate::nav_rail::AppView;
     use bajang_core::ib_stats::{IbSession, IbStatsReport};
     use bajang_core::stretch::StretchSpec;
 
@@ -8973,13 +8042,6 @@ mod scanner_tests {
             StretchSpec::None,
             "IB offset default remains None"
         );
-    }
-
-    #[test]
-    fn default_sidebars_match_each_view() {
-        assert_eq!(default_sidebars_for_view(AppView::Home), (false, false));
-        assert_eq!(default_sidebars_for_view(AppView::Chart), (true, false));
-        assert_eq!(default_sidebars_for_view(AppView::News), (false, false));
     }
 
     #[test]
@@ -9109,23 +8171,17 @@ mod scanner_tests {
             let handoff = sample_handoff("XAUUSD", "volatility_breakout", "Volatility Breakout");
             let mut viewer = Some(BacktestChartState::from_handoff(handoff, target, 1));
             let mut center_view = AppView::Home;
-            let mut studies_open = false;
-            let mut journal_open = false;
             let mut strategies_home = StrategiesHomeState::new(false, None);
 
             let returned = close_backtest_viewer_state(
                 &mut viewer,
                 &mut center_view,
-                &mut studies_open,
-                &mut journal_open,
                 &mut strategies_home,
             );
 
             assert!(viewer.is_none());
             assert_eq!(returned, Some(target));
             assert_eq!(center_view, AppView::Home);
-            assert!(!studies_open);
-            assert!(!journal_open);
         }
     }
 
@@ -9141,39 +8197,29 @@ mod scanner_tests {
             1,
         ));
         let mut center_view = AppView::Home;
-        let mut studies_open = false;
-        let mut journal_open = false;
-
         navigate_to_tab(
             AppView::Chart,
             &mut viewer,
             &mut center_view,
-            &mut studies_open,
-            &mut journal_open,
         );
 
         assert!(viewer.is_none());
         assert_eq!(center_view, AppView::Chart);
-        assert!(studies_open);
-        assert!(!journal_open);
     }
 
     #[test]
     fn close_all_dropdowns_clears_every_flag() {
-        use crate::{ib_report, news_view, AppDropdown, AppView, ChartState, DropdownRefs};
-        use crate::{OverlayLevels, StrategiesHomeState};
+        use crate::{ib_report, news_view, AppDropdown, AppView, ChartState, DropdownRefs, StrategiesHomeState};
 
         let mut base_anchor_open = true;
         let mut session_pair_open = true;
-        let mut ib_dropdown_open = true;
         let mut stretch_dropdown_open = true;
         let mut filter_dropdown_open = true;
-        let mut levels_dropdown_open = true;
         let mut symbol_dropdown_open = true;
-        let mut draft_overlay_levels = OverlayLevels::default();
         let mut chart = ChartState::new(&bajang_core::studies::august_london_study());
         chart.demarkers_open = true;
         chart.indicators_open = true;
+        chart.templates_open = true;
         chart.ticker_search_focused = true;
         chart.ticker_search_query = "AAPL".to_string();
         let mut strategies_home = StrategiesHomeState::new(true, None);
@@ -9193,12 +8239,9 @@ mod scanner_tests {
         let mut refs = DropdownRefs {
             base_anchor_open: &mut base_anchor_open,
             session_pair_open: &mut session_pair_open,
-            ib_dropdown_open: &mut ib_dropdown_open,
             stretch_dropdown_open: &mut stretch_dropdown_open,
             filter_dropdown_open: &mut filter_dropdown_open,
-            levels_dropdown_open: &mut levels_dropdown_open,
             symbol_dropdown_open: &mut symbol_dropdown_open,
-            draft_overlay_levels: &mut draft_overlay_levels,
             center_view: AppView::Chart,
             chart: &mut chart,
             strategies_home: &mut strategies_home,
@@ -9218,17 +8261,13 @@ mod scanner_tests {
 
     #[test]
     fn opening_dropdown_enforces_single_open_invariant() {
-        use crate::{ib_report, news_view, AppDropdown, AppView, ChartState, DropdownRefs};
-        use crate::{OverlayLevels, StrategiesHomeState};
+        use crate::{ib_report, news_view, AppDropdown, AppView, ChartState, DropdownRefs, StrategiesHomeState};
 
         let mut base_anchor_open = false;
         let mut session_pair_open = false;
-        let mut ib_dropdown_open = false;
         let mut stretch_dropdown_open = false;
         let mut filter_dropdown_open = false;
-        let mut levels_dropdown_open = false;
         let mut symbol_dropdown_open = false;
-        let mut draft_overlay_levels = OverlayLevels::default();
         let mut chart = ChartState::new(&bajang_core::studies::august_london_study());
         let mut strategies_home = StrategiesHomeState::new(true, None);
         let mut ib_report = ib_report::IbReportState::default();
@@ -9237,12 +8276,9 @@ mod scanner_tests {
         let mut refs = DropdownRefs {
             base_anchor_open: &mut base_anchor_open,
             session_pair_open: &mut session_pair_open,
-            ib_dropdown_open: &mut ib_dropdown_open,
             stretch_dropdown_open: &mut stretch_dropdown_open,
             filter_dropdown_open: &mut filter_dropdown_open,
-            levels_dropdown_open: &mut levels_dropdown_open,
             symbol_dropdown_open: &mut symbol_dropdown_open,
-            draft_overlay_levels: &mut draft_overlay_levels,
             center_view: AppView::Chart,
             chart: &mut chart,
             strategies_home: &mut strategies_home,
@@ -9267,17 +8303,13 @@ mod scanner_tests {
 
     #[test]
     fn escape_dismisses_open_dropdown_before_secondary_actions() {
-        use crate::{ib_report, news_view, AppDropdown, AppView, ChartState, DropdownRefs};
-        use crate::{OverlayLevels, StrategiesHomeState};
+        use crate::{ib_report, news_view, AppDropdown, AppView, ChartState, DropdownRefs, StrategiesHomeState};
 
         let mut base_anchor_open = false;
         let mut session_pair_open = false;
-        let mut ib_dropdown_open = false;
         let mut stretch_dropdown_open = false;
         let mut filter_dropdown_open = false;
-        let mut levels_dropdown_open = false;
         let mut symbol_dropdown_open = false;
-        let mut draft_overlay_levels = OverlayLevels::default();
         let mut chart = ChartState::new(&bajang_core::studies::august_london_study());
         chart.ruler_mode = true;
         let mut strategies_home = StrategiesHomeState::new(true, None);
@@ -9287,12 +8319,9 @@ mod scanner_tests {
         let mut refs = DropdownRefs {
             base_anchor_open: &mut base_anchor_open,
             session_pair_open: &mut session_pair_open,
-            ib_dropdown_open: &mut ib_dropdown_open,
             stretch_dropdown_open: &mut stretch_dropdown_open,
             filter_dropdown_open: &mut filter_dropdown_open,
-            levels_dropdown_open: &mut levels_dropdown_open,
             symbol_dropdown_open: &mut symbol_dropdown_open,
-            draft_overlay_levels: &mut draft_overlay_levels,
             center_view: AppView::Chart,
             chart: &mut chart,
             strategies_home: &mut strategies_home,
@@ -9335,5 +8364,144 @@ mod scanner_tests {
         assert!(!refs.news_state.tz_dropdown_open);
         assert!(refs.news_state.search_focused);
         assert_eq!(refs.news_state.search_query, "fed");
+    }
+
+    #[test]
+    fn templates_dropdown_registered_in_app_dropdown_and_esc_priority() {
+        use crate::{ib_report, news_view, AppDropdown, AppView, ChartState, DropdownRefs, StrategiesHomeState};
+
+        let mut base_anchor_open = false;
+        let mut session_pair_open = false;
+        let mut stretch_dropdown_open = false;
+        let mut filter_dropdown_open = false;
+        let mut symbol_dropdown_open = false;
+        let mut chart = ChartState::new(&bajang_core::studies::august_london_study());
+        chart.ruler_mode = true;
+        let mut strategies_home = StrategiesHomeState::new(true, None);
+        let mut ib_report = ib_report::IbReportState::default();
+        let mut news_state = news_view::NewsViewState::new(news_view::NewsPrefs::default());
+
+        let mut refs = DropdownRefs {
+            base_anchor_open: &mut base_anchor_open,
+            session_pair_open: &mut session_pair_open,
+            stretch_dropdown_open: &mut stretch_dropdown_open,
+            filter_dropdown_open: &mut filter_dropdown_open,
+            symbol_dropdown_open: &mut symbol_dropdown_open,
+            center_view: AppView::Chart,
+            chart: &mut chart,
+            strategies_home: &mut strategies_home,
+            ib_report: &mut ib_report,
+            news_state: &mut news_state,
+        };
+
+        refs.toggle(AppDropdown::ChartTemplates);
+        assert!(refs.is_open(AppDropdown::ChartTemplates));
+        assert!(refs.chart.templates_open);
+
+        // Esc closes Templates popover before canceling the armed ruler.
+        assert!(refs.handle_escape());
+        assert!(!refs.is_open(AppDropdown::ChartTemplates));
+        assert!(refs.chart.ruler_mode);
+
+        // close_all closes Templates popover cleanly.
+        refs.toggle(AppDropdown::ChartTemplates);
+        refs.close_all();
+        assert!(!refs.any_open());
+    }
+
+    #[test]
+    fn initial_balance_template_defaults_are_ib12_with_core_overlays_on() {
+        use crate::chart::ChartStrategyTemplate;
+        use crate::overlays::DEFAULT_IB_BARS;
+
+        assert_eq!(DEFAULT_IB_BARS, 12);
+        assert_eq!(
+            ChartStrategyTemplate::InitialBalance.trigger_label(DEFAULT_IB_BARS),
+            "Template: IB12 ▾"
+        );
+        let t = ChartStrategyTemplate::ib_default_toggles();
+        assert!(t.session_box);
+        assert!(t.ib_levels);
+        assert!(t.break_markers);
+        assert!(t.levels.quad_25);
+        assert!(t.levels.quad_50);
+        assert!(t.levels.quad_75);
+        assert!(!t.levels.ext_05);
+        assert!(!t.levels.ext_10);
+        assert!(!t.levels.ext_15);
+        assert!(!t.levels.ext_20);
+    }
+
+    #[test]
+    fn volatility_breakout_template_defaults_match_spec() {
+        use crate::chart::ChartStrategyTemplate;
+        use crate::default_vb_offset;
+        use bajang_core::stretch::{ReferenceAnchor, StretchSpec};
+
+        assert_eq!(
+            ChartStrategyTemplate::VolatilityBreakout.trigger_label(12),
+            "Template: VB ▾"
+        );
+        assert_eq!(crate::base_anchor_name(ReferenceAnchor::TodayOpen), "Open of Today");
+        assert_eq!(
+            default_vb_offset(),
+            StretchSpec::WilliamsPriorDayRange { multiple: 0.5 }
+        );
+        let t = ChartStrategyTemplate::vb_default_toggles();
+        assert!(t.session_box);
+        assert!(t.ib_levels);
+        assert!(t.break_markers);
+    }
+
+    #[test]
+    fn gold_box_template_is_allowed_on_any_ticker_with_expected_defaults() {
+        use crate::chart::ChartStrategyTemplate;
+        use crate::overlays::{
+            gold_box_bounds_utc, GOLD_BOX_END_LABEL, GOLD_BOX_EXIT_LABEL, GOLD_BOX_START_LABEL,
+            GOLD_BOX_STOP_PCT,
+        };
+
+        for sym in ["XAUUSD", "EURUSD", "US500", "BTCUSDT"] {
+            assert!(
+                ChartStrategyTemplate::GoldBox.is_allowed_for_symbol(sym),
+                "Gold Box visual template should be allowed on {sym}"
+            );
+        }
+        assert_eq!(
+            ChartStrategyTemplate::GoldBox.trigger_label(12),
+            "Template: Gold Box ▾"
+        );
+        assert_eq!(GOLD_BOX_START_LABEL, "03:05");
+        assert_eq!(GOLD_BOX_END_LABEL, "06:05");
+        assert_eq!(GOLD_BOX_EXIT_LABEL, "18:55");
+        assert_eq!(GOLD_BOX_STOP_PCT, 1.0);
+
+        // Verify DST-aware NY+7 bounds:
+        // Winter (2026-01-15, utc_day 20468): EST = UTC-5 -> NY+7 = UTC+2 -> 03:05 NY+7 = 01:05 UTC
+        let (ws, we, wx) = gold_box_bounds_utc(20468);
+        assert_eq!(ws.rem_euclid(86_400), (60 + 5) * 60);
+        assert_eq!(we.rem_euclid(86_400), (4 * 60 + 5) * 60);
+        assert_eq!(wx.rem_euclid(86_400), (16 * 60 + 55) * 60);
+        // Summer (2026-07-15, utc_day 20649): EDT = UTC-4 -> NY+7 = UTC+3 -> 03:05 NY+7 = 00:05 UTC
+        let (ss, se, sx) = gold_box_bounds_utc(20649);
+        assert_eq!(ss.rem_euclid(86_400), 5 * 60);
+        assert_eq!(se.rem_euclid(86_400), (3 * 60 + 5) * 60);
+        assert_eq!(sx.rem_euclid(86_400), (15 * 60 + 55) * 60);
+    }
+
+    #[test]
+    fn clean_chart_resets_active_template_to_none() {
+        use crate::chart::{ChartState, ChartStrategyTemplate};
+
+        let mut chart = ChartState::new(&bajang_core::studies::august_london_study());
+        chart.active_template = ChartStrategyTemplate::InitialBalance;
+        chart.templates_open = true;
+        chart.overlay_toggles = ChartStrategyTemplate::ib_default_toggles();
+        assert!(chart.clean_chart());
+        assert_eq!(chart.active_template, ChartStrategyTemplate::None);
+        assert!(!chart.templates_open);
+        assert!(!chart.overlay_toggles.session_box);
+        assert!(!chart.overlay_toggles.ib_levels);
+        assert!(!chart.overlay_toggles.break_markers);
     }
 }

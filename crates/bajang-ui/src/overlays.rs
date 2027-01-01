@@ -13,7 +13,7 @@ use bajang_core::studies::{measure_ib12, Outcome, SessionRow, Study, IB_BARS};
 use bajang_data::{Bar, Timeframe};
 use gpui::*;
 
-use crate::theme::{c, DOWN_FG, MAROON, NEUTRAL_FG, UP_FG};
+use crate::theme::{c, DOWN_FG, MAROON, NEUTRAL_FG, UP_FG, WARN_FG};
 
 pub const MIN_IB_BARS: usize = 1;
 pub const MAX_IB_BARS: usize = 25;
@@ -62,10 +62,12 @@ impl OverlayLevels {
         self.quad_75 = selected;
     }
 
+    #[cfg(test)]
     pub fn all_extensions_selected(&self) -> bool {
         self.ext_05 && self.ext_10 && self.ext_15 && self.ext_20
     }
 
+    #[cfg(test)]
     pub fn toggle_all_extensions(&mut self) {
         let selected = !self.all_extensions_selected();
         self.ext_05 = selected;
@@ -91,45 +93,6 @@ impl OverlayLevels {
 
     pub fn is_empty(&self) -> bool {
         self.active_count() == 0
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverlayLayer {
-    SessionBox,
-    IbLevels,
-    BreakMarkers,
-}
-
-impl OverlayLayer {
-    pub const ALL: [OverlayLayer; 3] = [
-        OverlayLayer::SessionBox,
-        OverlayLayer::IbLevels,
-        OverlayLayer::BreakMarkers,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            OverlayLayer::SessionBox => "Session Box",
-            OverlayLayer::IbLevels => "IB High/Low",
-            OverlayLayer::BreakMarkers => "Break Markers",
-        }
-    }
-
-    pub fn is_enabled(self, toggles: &OverlayToggles) -> bool {
-        match self {
-            OverlayLayer::SessionBox => toggles.session_box,
-            OverlayLayer::IbLevels => toggles.ib_levels,
-            OverlayLayer::BreakMarkers => toggles.break_markers,
-        }
-    }
-
-    pub fn toggle(self, toggles: &mut OverlayToggles) {
-        match self {
-            OverlayLayer::SessionBox => toggles.session_box = !toggles.session_box,
-            OverlayLayer::IbLevels => toggles.ib_levels = !toggles.ib_levels,
-            OverlayLayer::BreakMarkers => toggles.break_markers = !toggles.break_markers,
-        }
     }
 }
 
@@ -1454,6 +1417,199 @@ pub fn paint_selected_overlay_levels(
                 window,
                 cx,
             );
+        }
+    }
+}
+
+// -------------------------------------------------------------- gold box ---
+
+/// Pre-London Gold Box fixed rule parameters (NY+7 DST-aware server time).
+pub const GOLD_BOX_START_LABEL: &str = "03:05";
+pub const GOLD_BOX_END_LABEL: &str = "06:05";
+pub const GOLD_BOX_EXIT_LABEL: &str = "18:55";
+pub const GOLD_BOX_STOP_PCT: f64 = 1.0;
+
+/// Returns `true` for all symbols (visual Gold Box template can be placed on any ticker).
+#[allow(dead_code)]
+pub fn is_xauusd_symbol(symbol: &str) -> bool {
+    symbol.trim().eq_ignore_ascii_case("XAUUSD")
+}
+
+/// Computes `(box_start_utc, box_end_utc, exit_utc)` for the given UTC day in
+/// DST-aware NY+7 server time:
+/// - `03:05–06:05` pre-London amber box
+/// - `18:55` server time-exit marker
+///
+/// Winter (EST, UTC-5) -> NY+7 = UTC+2; Summer (EDT, UTC-4) -> NY+7 = UTC+3.
+pub fn gold_box_bounds_utc(utc_day: i64) -> (i64, i64, i64) {
+    let (year, _, _) = civil_from_days(utc_day);
+    let midday_utc = utc_day * 86_400 + 12 * 3_600;
+    let ny_plus_7_offset = if is_us_dst(year, midday_utc) {
+        3 * 3_600
+    } else {
+        2 * 3_600
+    };
+    let day_start_utc = utc_day * 86_400;
+    let box_start = day_start_utc + (3 * 60 + 5) * 60 - ny_plus_7_offset;
+    let box_end = day_start_utc + (6 * 60 + 5) * 60 - ny_plus_7_offset;
+    let exit_ts = day_start_utc + (18 * 60 + 55) * 60 - ny_plus_7_offset;
+    (box_start, box_end, exit_ts)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GoldBoxWindow {
+    pub utc_day: i64,
+    pub start_idx: usize,
+    pub end_idx: usize,
+    pub exit_idx: Option<usize>,
+    pub high: f64,
+    pub low: f64,
+    pub stop_ref_pct: f64,
+}
+
+/// Computes daily `03:05–06:05` NY+7 pre-London Gold Box windows from bar data.
+pub fn compute_gold_box_windows(bars: &[Bar]) -> Vec<GoldBoxWindow> {
+    if bars.is_empty() {
+        return Vec::new();
+    }
+    let mut days: Vec<i64> = bars.iter().map(|b| b.timestamp.div_euclid(86_400)).collect();
+    days.dedup();
+    let mut out = Vec::new();
+    for utc_day in days {
+        let (box_start, box_end, exit_ts) = gold_box_bounds_utc(utc_day);
+        let mut start_idx: Option<usize> = None;
+        let mut end_idx: Option<usize> = None;
+        let mut high = f64::NEG_INFINITY;
+        let mut low = f64::INFINITY;
+        let mut exit_idx: Option<usize> = None;
+        for (i, bar) in bars.iter().enumerate() {
+            if bar.timestamp >= box_start && bar.timestamp < box_end {
+                if start_idx.is_none() {
+                    start_idx = Some(i);
+                }
+                end_idx = Some(i);
+                if bar.high > high {
+                    high = bar.high;
+                }
+                if bar.low < low {
+                    low = bar.low;
+                }
+            }
+            if bar.timestamp >= box_end && bar.timestamp <= exit_ts {
+                exit_idx = Some(i);
+            }
+        }
+        if let (Some(s), Some(e)) = (start_idx, end_idx) {
+            if high.is_finite() && low.is_finite() {
+                out.push(GoldBoxWindow {
+                    utc_day,
+                    start_idx: s,
+                    end_idx: e,
+                    exit_idx,
+                    high,
+                    low,
+                    stop_ref_pct: GOLD_BOX_STOP_PCT,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Paints amber pre-London Gold Box regions (`WARN_FG`), dashed high/low
+/// reference lines, and vertical `18:55` NY+7 time-exit markers.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_gold_boxes(
+    boxes: &[GoldBoxWindow],
+    vis_start: usize,
+    vis_len: usize,
+    origin_x: f32,
+    width: f32,
+    top: f32,
+    height: f32,
+    price_to_y: impl Fn(f64) -> f32,
+    window: &mut Window,
+) {
+    if boxes.is_empty() || vis_len == 0 || width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let vis_end = vis_start + vis_len;
+    let slot_w = width / vis_len as f32;
+    let bottom = top + height;
+    let fill = with_alpha(WARN_FG, 0.14);
+    let border = with_alpha(WARN_FG, 0.55);
+    let line_color = with_alpha(WARN_FG, 0.85);
+    let exit_color = with_alpha(WARN_FG, 0.55);
+
+    for bx in boxes {
+        if bx.end_idx < vis_start {
+            if let Some(ex) = bx.exit_idx {
+                if ex < vis_start {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        if bx.start_idx >= vis_end {
+            continue;
+        }
+        let clipped_start = bx.start_idx.max(vis_start);
+        let clipped_end = bx.end_idx.min(vis_end.saturating_sub(1));
+        if clipped_start <= clipped_end {
+            let x0 = origin_x + (clipped_start - vis_start) as f32 * slot_w;
+            let x1 = origin_x + (clipped_end - vis_start + 1) as f32 * slot_w;
+            let y_high = price_to_y(bx.high).clamp(top, bottom);
+            let y_low = price_to_y(bx.low).clamp(top, bottom);
+            let box_y = y_high.min(y_low);
+            let box_h = (y_low - y_high).abs().max(1.0);
+            window.paint_quad(quad(
+                Bounds::new(point(px(x0), px(box_y)), size(px((x1 - x0).max(1.0)), px(box_h))),
+                Corners::default(),
+                fill,
+                Edges::all(px(1.0)),
+                border,
+                BorderStyle::Solid,
+            ));
+
+            // Extend dashed box high/low lines until the 18:55 exit marker (or visible edge).
+            let ext_end_idx = bx
+                .exit_idx
+                .unwrap_or(vis_end.saturating_sub(1))
+                .min(vis_end.saturating_sub(1));
+            if ext_end_idx >= clipped_start {
+                let lx0 = x1.min(origin_x + width);
+                let lx1 = origin_x + (ext_end_idx - vis_start + 1) as f32 * slot_w;
+                if lx1 > lx0 {
+                    for y_line in [y_high, y_low] {
+                        let mut x = lx0;
+                        while x < lx1 {
+                            let seg_w = (lx1 - x).min(6.0);
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(point(px(x), px(y_line - 0.5)), size(px(seg_w), px(1.0))),
+                                line_color,
+                            ));
+                            x += 10.0;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Vertical dashed 18:55 NY+7 time-exit marker.
+        if let Some(ex) = bx.exit_idx {
+            if ex >= vis_start && ex < vis_end {
+                let ex_x = origin_x + (ex - vis_start) as f32 * slot_w + slot_w * 0.5;
+                let mut y = top;
+                while y < bottom {
+                    let seg_h = (bottom - y).min(5.0);
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(point(px(ex_x - 0.5), px(y)), size(px(1.0), px(seg_h))),
+                        exit_color,
+                    ));
+                    y += 10.0;
+                }
+            }
         }
     }
 }

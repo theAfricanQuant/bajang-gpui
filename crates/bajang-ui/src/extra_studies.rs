@@ -103,34 +103,6 @@ impl ExtraStudy {
         }
     }
 
-    pub fn subtitle(self) -> &'static str {
-        match self {
-            ExtraStudy::GapFill => "Gap → prior close retracement",
-            ExtraStudy::MidnightOpen => "00:00 ET session open",
-            ExtraStudy::WeeklyOpen => "ISO week open",
-            ExtraStudy::SessionPivots => "Prior-day PP / R1 / S1 / R2 / S2",
-            ExtraStudy::InsideBars => "Contained candle ranges",
-            ExtraStudy::OutsideDay => "Prior-day range breaks",
-            ExtraStudy::OpeningCandle => "Opening range continuation",
-            ExtraStudy::MarketSessions => "Asian / London / NY ranges",
-            ExtraStudy::PowerHour => "15:00–16:00 ET breakout",
-        }
-    }
-
-    pub fn key(self) -> &'static str {
-        match self {
-            ExtraStudy::GapFill => "gap-fill",
-            ExtraStudy::MidnightOpen => "midnight-open",
-            ExtraStudy::WeeklyOpen => "weekly-open",
-            ExtraStudy::SessionPivots => "session-pivots",
-            ExtraStudy::InsideBars => "inside-bars",
-            ExtraStudy::OutsideDay => "outside-day",
-            ExtraStudy::OpeningCandle => "opening-candle",
-            ExtraStudy::MarketSessions => "market-sessions",
-            ExtraStudy::PowerHour => "power-hour",
-        }
-    }
-
     pub fn accent(self) -> Rgba {
         match self {
             ExtraStudy::GapFill => GAP_PC_COLOR,
