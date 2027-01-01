@@ -516,10 +516,7 @@ impl DrawingStore {
             redo.push(current);
             return true;
         }
-        if state.pending.take().is_some() {
-            return true;
-        }
-        false
+        state.pending.take().is_some()
     }
     /// Redo the most recently undone drawing state for `symbol`, pushing current back onto undo.
     /// Returns `true` when state changed.

@@ -426,7 +426,9 @@ pub fn write_bars_parquet_atomic(path: &Path, bars: &[Bar]) -> Result<(), String
             .close()
             .map_err(|e| format!("close parquet file: {e}"))?;
 
-        let sync_file = File::open(&tmp_path)
+        let sync_file = OpenOptions::new()
+            .write(true)
+            .open(&tmp_path)
             .map_err(|e| format!("reopen temp parquet {}: {e}", tmp_path.display()))?;
         sync_file
             .sync_all()
