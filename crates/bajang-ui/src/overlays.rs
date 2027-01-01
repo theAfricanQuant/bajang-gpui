@@ -1474,36 +1474,41 @@ pub struct GoldBoxWindow {
     pub stop_ref_pct: f64,
 }
 
-/// Computes daily `03:05–06:05` NY+7 pre-London Gold Box windows from bar data.
+/// Computes daily `03:05–06:05` NY+7 pre-London Gold Box windows from bar data
+/// in a single O(N) pass over chronologically ordered bars.
 pub fn compute_gold_box_windows(bars: &[Bar]) -> Vec<GoldBoxWindow> {
     if bars.is_empty() {
         return Vec::new();
     }
-    let mut days: Vec<i64> = bars.iter().map(|b| b.timestamp.div_euclid(86_400)).collect();
-    days.dedup();
     let mut out = Vec::new();
-    for utc_day in days {
+    let mut i = 0;
+    while i < bars.len() {
+        let utc_day = bars[i].timestamp.div_euclid(86_400);
+        let run_start = i;
+        i += 1;
+        while i < bars.len() && bars[i].timestamp.div_euclid(86_400) == utc_day {
+            i += 1;
+        }
         let (box_start, box_end, exit_ts) = gold_box_bounds_utc(utc_day);
         let mut start_idx: Option<usize> = None;
         let mut end_idx: Option<usize> = None;
         let mut high = f64::NEG_INFINITY;
         let mut low = f64::INFINITY;
         let mut exit_idx: Option<usize> = None;
-        for (i, bar) in bars.iter().enumerate() {
+        for (idx, bar) in bars.iter().enumerate().take(i).skip(run_start) {
             if bar.timestamp >= box_start && bar.timestamp < box_end {
                 if start_idx.is_none() {
-                    start_idx = Some(i);
+                    start_idx = Some(idx);
                 }
-                end_idx = Some(i);
+                end_idx = Some(idx);
                 if bar.high > high {
                     high = bar.high;
                 }
                 if bar.low < low {
                     low = bar.low;
                 }
-            }
-            if bar.timestamp >= box_end && bar.timestamp <= exit_ts {
-                exit_idx = Some(i);
+            } else if bar.timestamp >= box_end && bar.timestamp <= exit_ts {
+                exit_idx = Some(idx);
             }
         }
         if let (Some(s), Some(e)) = (start_idx, end_idx) {
@@ -1521,6 +1526,24 @@ pub fn compute_gold_box_windows(bars: &[Bar]) -> Vec<GoldBoxWindow> {
         }
     }
     out
+}
+
+/// Returns the contiguous slice of Gold Box windows whose box body or
+/// `18:55` exit marker intersects `[vis_start, vis_end)`.
+///
+/// Assumes `boxes` is sorted chronologically and non-overlapping (as produced
+/// by [`compute_gold_box_windows`]).
+pub fn visible_gold_box_windows(
+    boxes: &[GoldBoxWindow],
+    vis_start: usize,
+    vis_end: usize,
+) -> &[GoldBoxWindow] {
+    if boxes.is_empty() || vis_start >= vis_end {
+        return &[];
+    }
+    let first = boxes.partition_point(|bx| bx.exit_idx.unwrap_or(bx.end_idx) < vis_start);
+    let len = boxes[first..].partition_point(|bx| bx.start_idx < vis_end);
+    &boxes[first..first + len]
 }
 
 /// Paints amber pre-London Gold Box regions (`WARN_FG`), dashed high/low
@@ -1541,6 +1564,10 @@ pub fn paint_gold_boxes(
         return;
     }
     let vis_end = vis_start + vis_len;
+    let visible_boxes = visible_gold_box_windows(boxes, vis_start, vis_end);
+    if visible_boxes.is_empty() {
+        return;
+    }
     let slot_w = width / vis_len as f32;
     let bottom = top + height;
     let fill = with_alpha(WARN_FG, 0.14);
@@ -1548,19 +1575,7 @@ pub fn paint_gold_boxes(
     let line_color = with_alpha(WARN_FG, 0.85);
     let exit_color = with_alpha(WARN_FG, 0.55);
 
-    for bx in boxes {
-        if bx.end_idx < vis_start {
-            if let Some(ex) = bx.exit_idx {
-                if ex < vis_start {
-                    continue;
-                }
-            } else {
-                continue;
-            }
-        }
-        if bx.start_idx >= vis_end {
-            continue;
-        }
+    for bx in visible_boxes {
         let clipped_start = bx.start_idx.max(vis_start);
         let clipped_end = bx.end_idx.min(vis_end.saturating_sub(1));
         if clipped_start <= clipped_end {
@@ -2627,5 +2642,80 @@ mod tests {
         assert_eq!(fb_start.rem_euclid(86_400), 5 * 60); // 00:05 UTC
         assert_eq!(fb_end.rem_euclid(86_400), (3 * 60 + 5) * 60); // 03:05 UTC
         assert_eq!(fb_exit.rem_euclid(86_400), (16 * 60 + 55) * 60); // 16:55 UTC
+    }
+
+    #[::core::prelude::v1::test]
+    fn gold_box_viewport_culling_returns_only_intersecting_windows() {
+        let mk = |utc_day: i64, start_idx: usize, end_idx: usize, exit_idx: Option<usize>| {
+            GoldBoxWindow {
+                utc_day,
+                start_idx,
+                end_idx,
+                exit_idx,
+                high: 2010.0,
+                low: 2000.0,
+                stop_ref_pct: GOLD_BOX_STOP_PCT,
+            }
+        };
+        let boxes = vec![
+            mk(1, 10, 45, Some(180)), // wholly before vis_start=200
+            mk(2, 200, 235, None),    // no exit_idx; body ends at 235 (included when vis_start <= 235)
+            mk(3, 250, 285, Some(420)), // body before vis_start=400, exit inside [400, 600)
+            mk(4, 430, 465, Some(590)), // wholly inside [400, 600)
+            mk(5, 595, 630, Some(750)), // starts inside [400, 600), extends past vis_end
+            mk(6, 600, 635, Some(780)), // starts at vis_end (excluded)
+            mk(7, 900, 935, Some(1080)), // wholly after vis_end
+        ];
+
+        let vis = visible_gold_box_windows(&boxes, 400, 600);
+        let days: Vec<i64> = vis.iter().map(|b| b.utc_day).collect();
+        assert_eq!(days, vec![3, 4, 5]);
+
+        let vis_early = visible_gold_box_windows(&boxes, 220, 240);
+        let early_days: Vec<i64> = vis_early.iter().map(|b| b.utc_day).collect();
+        assert_eq!(early_days, vec![2]);
+
+        assert!(visible_gold_box_windows(&boxes, 600, 600).is_empty());
+        assert!(visible_gold_box_windows(&boxes, 800, 850).is_empty());
+        assert!(visible_gold_box_windows(&[], 0, 100).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn compute_gold_box_windows_single_pass_handles_100k_bars_fast() {
+        let start_day = days_from_civil(2026, 1, 1);
+        let start_ts = start_day * 86_400;
+        let bar_count = 100_000usize;
+        let bars: Vec<Bar> = (0..bar_count)
+            .map(|i| {
+                let ts = start_ts + (i as i64) * 300;
+                let base = 2000.0 + (i % 100) as f64 * 0.25;
+                make_bar(ts, base, base + 2.0, base - 1.5, base + 0.5)
+            })
+            .collect();
+
+        let t0 = std::time::Instant::now();
+        let boxes = compute_gold_box_windows(&bars);
+        let elapsed = t0.elapsed();
+
+        // 100,000 / 288 = 347 full days + 64 bars (5h20m, covers 01:05–04:05 UTC on day 348).
+        assert_eq!(boxes.len(), bar_count.div_ceil(288));
+        eprintln!(
+            "compute_gold_box_windows({bar_count} bars -> {} windows): {elapsed:?}",
+            boxes.len()
+        );
+        assert!(
+            elapsed.as_millis() < 250,
+            "compute_gold_box_windows on {bar_count} bars took {elapsed:?}"
+        );
+        // Verify first day (winter, EST -> NY+7 = UTC+2): 03:05 NY+7 = 01:05 UTC, 06:05 NY+7 = 04:05 UTC.
+        let first = &boxes[0];
+        assert_eq!(bars[first.start_idx].timestamp.rem_euclid(86_400), 65 * 60);
+        assert_eq!(bars[first.end_idx].timestamp.rem_euclid(86_400), 4 * 3_600);
+        assert_eq!(
+            bars[first.exit_idx.expect("exit idx")]
+                .timestamp
+                .rem_euclid(86_400),
+            (16 * 60 + 55) * 60
+        );
     }
 }

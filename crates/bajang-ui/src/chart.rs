@@ -1463,6 +1463,7 @@ struct ChartRenderCache {
     indicators: RenderCacheMap<IndicatorRenderData>,
     stretches: RenderCacheMap<Vec<(i64, Option<f64>)>>,
     breakouts: RenderCacheMap<Vec<crate::overlays::BreakoutSegment>>,
+    gold_boxes: Option<(String, Rc<Vec<crate::overlays::GoldBoxWindow>>)>,
     session_vwap: Option<(String, Rc<VwapResult>)>,
     volume_profile: Option<(String, Rc<VolumeProfile>)>,
     macdv: Option<(u64, Rc<MacdVSeries>)>,
@@ -1738,6 +1739,21 @@ fn cached_chart_breakouts(
         cache.breakouts.clear();
     }
     cache.breakouts.insert(key, Rc::clone(&value));
+    value
+}
+
+fn cached_gold_box_windows(
+    state: &ChartState,
+    tf: Timeframe,
+) -> Rc<Vec<crate::overlays::GoldBoxWindow>> {
+    let key = format!("{}:{}:{tf:?}", state.data_revision, state.active_symbol());
+    if let Some((cached_key, value)) = state.render_cache.borrow().gold_boxes.as_ref() {
+        if cached_key == &key {
+            return Rc::clone(value);
+        }
+    }
+    let value = Rc::new(compute_gold_box_windows(&state.bars));
+    state.render_cache.borrow_mut().gold_boxes = Some((key, Rc::clone(&value)));
     value
 }
 
@@ -4300,9 +4316,9 @@ pub fn render_chart_panel<V: 'static>(
     };
     let gold_box_active = state.active_template == ChartStrategyTemplate::GoldBox;
     let gold_boxes_for_canvas = if gold_box_active && studies_allowed_for_tf(tf) {
-        compute_gold_box_windows(&state.bars)
+        cached_gold_box_windows(state, tf)
     } else {
-        Vec::new()
+        Rc::new(Vec::new())
     };
     let breakout_for_canvas = if volatility_breakout {
         cached_chart_breakouts(
@@ -7583,6 +7599,13 @@ mod tests {
         chart.indicators_open = !chart.indicators_open;
         let indicator_after_dropdown = cached_indicator_data(&chart);
         assert!(Rc::ptr_eq(&indicator_first, &indicator_after_dropdown));
+
+        let gold_box_first = cached_gold_box_windows(&chart, Timeframe::M5);
+        chart.demarkers_open = !chart.demarkers_open;
+        let gold_box_after_dropdown = cached_gold_box_windows(&chart, Timeframe::M5);
+        assert!(Rc::ptr_eq(&gold_box_first, &gold_box_after_dropdown));
+        let gold_box_other_tf = cached_gold_box_windows(&chart, Timeframe::M15);
+        assert!(!Rc::ptr_eq(&gold_box_first, &gold_box_other_tf));
 
         chart.raw_m5 = Some(vec![sample_bar(0, 10.0, 12.0, 9.0, 11.0, 1.0)]);
         let stretch_before_clear =
