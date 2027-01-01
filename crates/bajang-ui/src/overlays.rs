@@ -1529,7 +1529,10 @@ pub fn compute_gold_box_windows(bars: &[Bar]) -> Vec<GoldBoxWindow> {
 }
 
 /// Returns the contiguous slice of Gold Box windows whose box body or
-/// `18:55` exit marker intersects `[vis_start, vis_end)`.
+/// `18:55` exit marker intersects `[vis_start, vis_end)`. When the final
+/// window has `exit_idx == None` (an in-progress day before `18:55` NY+7), it
+/// remains visible through the right edge of the viewport so its dashed
+/// High/Low rays stay pinned to `origin_x` after the box body scrolls off.
 ///
 /// Assumes `boxes` is sorted chronologically and non-overlapping (as produced
 /// by [`compute_gold_box_windows`]).
@@ -1541,7 +1544,13 @@ pub fn visible_gold_box_windows(
     if boxes.is_empty() || vis_start >= vis_end {
         return &[];
     }
+    let last_idx = boxes.len() - 1;
     let first = boxes.partition_point(|bx| bx.exit_idx.unwrap_or(bx.end_idx) < vis_start);
+    let first = if first == boxes.len() && boxes[last_idx].exit_idx.is_none() {
+        last_idx
+    } else {
+        first
+    };
     let len = boxes[first..].partition_point(|bx| bx.start_idx < vis_end);
     &boxes[first..first + len]
 }
@@ -1562,7 +1571,7 @@ pub struct GoldBoxDrawGeometry {
 ///
 /// Dashed High/Low rays remain pinned to `origin_x` even after the box body
 /// (`bx.end_idx`) scrolls off the left edge, all the way until `bx.exit_idx`
-/// (or the box end when `exit_idx` is `None`) exits the viewport.
+/// exits the viewport (or to the right edge when `exit_idx` is `None`).
 pub fn gold_box_draw_geometry(
     bx: &GoldBoxWindow,
     vis_start: usize,
@@ -2822,6 +2831,20 @@ mod tests {
         let vis_start = 204;
         let vis_len = 80;
         assert!(visible_gold_box_windows(&boxes, vis_start, vis_start + vis_len).is_empty());
+
+        // Case 5: In-progress day (exit_idx == None) after box body scrolled off left edge.
+        let in_progress = vec![GoldBoxWindow {
+            exit_idx: None,
+            ..bx
+        }];
+        let vis_start = 49;
+        let vis_len = 144;
+        let vis = visible_gold_box_windows(&in_progress, vis_start, vis_start + vis_len);
+        assert_eq!(vis.len(), 1);
+        let g = gold_box_draw_geometry(&vis[0], vis_start, vis_len, origin_x, width);
+        assert_eq!(g.box_span, None);
+        assert_eq!(g.ray_span, Some((origin_x, origin_x + width)));
+        assert_eq!(g.exit_x, None);
     }
 
     #[::core::prelude::v1::test]
