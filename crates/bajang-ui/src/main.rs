@@ -5063,60 +5063,165 @@ impl BajangApp {
                     )
                 },
             );
-            let base_price_pills = BasePrice::ALL.iter().copied().fold(
-                div().flex().flex_row().flex_wrap().items_center().gap_1(),
-                |row, base_price| {
-                    let selected = cur_base == base_price;
-                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                        this.strategies_home.set_base_price(base_price);
-                        cx.notify();
-                    });
-                    row.child(
-                        div()
-                            .id(format!("param-base-{}", base_price.as_str()))
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if selected { ACCENT } else { ROW_ALT })
-                            .border_1()
-                            .border_color(if selected { ACCENT } else { BORDER })
-                            .text_color(if selected { ACCENT_DARK } else { MUTED })
-                            .child(base_price.label())
-                            .on_click(listener),
-                    )
-                },
-            );
-            let offset_mode_pills = OffsetMode::ALL.iter().copied().fold(
-                div().flex().flex_row().flex_wrap().items_center().gap_1(),
-                |row, offset_mode| {
-                    let selected = cur_offset_mode == offset_mode;
-                    let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
-                        this.strategies_home.set_offset_mode(offset_mode);
-                        cx.notify();
-                    });
-                    row.child(
-                        div()
-                            .id(format!("param-offset-mode-{}", offset_mode.as_str()))
-                            .px_2()
-                            .py_0p5()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .whitespace_nowrap()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .bg(if selected { ACCENT } else { ROW_ALT })
-                            .border_1()
-                            .border_color(if selected { ACCENT } else { BORDER })
-                            .text_color(if selected { ACCENT_DARK } else { MUTED })
-                            .child(offset_mode.label())
-                            .on_click(listener),
-                    )
-                },
-            );
+            let base_price_menu_open = self.strategies_home.base_price_dropdown_open;
+            let base_price_toggle_listener =
+                cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.strategies_home.toggle_base_price_dropdown();
+                    cx.notify();
+                });
+            let base_price_menu = base_price_menu_open.then(|| {
+                BasePrice::ALL.iter().copied().fold(
+                    div()
+                        .id("param-base-price-menu")
+                        .occlude()
+                        .absolute()
+                        .top_full()
+                        .left_0()
+                        .mt_1()
+                        .min_w(px(196.))
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .p_1()
+                        .bg(CARD)
+                        .border_1()
+                        .border_color(BORDER)
+                        .rounded_md()
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    |menu, base_price| {
+                        let selected = cur_base == base_price;
+                        let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                            this.strategies_home.select_base_price(base_price);
+                            cx.notify();
+                        });
+                        menu.child(
+                            div()
+                                .id(format!("param-base-{}", base_price.as_str()))
+                                .px_2p5()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_weight(if selected {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .bg(if selected { ACCENT } else { CARD })
+                                .text_color(if selected { ACCENT_DARK } else { TEXT })
+                                .hover(|s| if selected { s } else { s.bg(ROW_ALT) })
+                                .child(base_price.label())
+                                .on_click(listener),
+                        )
+                    },
+                )
+            });
+            let base_price_dropdown = div()
+                .relative()
+                .child(
+                    div()
+                        .id("param-base-price-dropdown")
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .bg(ROW_ALT)
+                        .border_1()
+                        .border_color(if base_price_menu_open { ACCENT } else { BORDER })
+                        .text_color(TEXT)
+                        .hover(|s| s.border_color(ACCENT))
+                        .child(format!("{} ▾", cur_base.label()))
+                        .on_click(base_price_toggle_listener),
+                )
+                .when_some(base_price_menu, |el, menu| el.child(deferred(menu)));
+
+            let offset_mode_menu_open = self.strategies_home.offset_mode_dropdown_open;
+            let offset_mode_toggle_listener =
+                cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+                    this.strategies_home.toggle_offset_mode_dropdown();
+                    cx.notify();
+                });
+            let offset_mode_menu = offset_mode_menu_open.then(|| {
+                OffsetMode::ALL.iter().copied().fold(
+                    div()
+                        .id("param-offset-mode-menu")
+                        .occlude()
+                        .absolute()
+                        .top_full()
+                        .left_0()
+                        .mt_1()
+                        .min_w(px(164.))
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .p_1()
+                        .bg(CARD)
+                        .border_1()
+                        .border_color(BORDER)
+                        .rounded_md()
+                        .shadow_lg()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
+                    |menu, offset_mode| {
+                        let selected = cur_offset_mode == offset_mode;
+                        let listener = cx.listener(move |this: &mut Self, _: &ClickEvent, _, cx| {
+                            this.strategies_home.select_offset_mode(offset_mode);
+                            cx.notify();
+                        });
+                        menu.child(
+                            div()
+                                .id(format!("param-offset-mode-{}", offset_mode.as_str()))
+                                .px_2p5()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .whitespace_nowrap()
+                                .text_xs()
+                                .font_weight(if selected {
+                                    FontWeight::BOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .bg(if selected { ACCENT } else { CARD })
+                                .text_color(if selected { ACCENT_DARK } else { TEXT })
+                                .hover(|s| if selected { s } else { s.bg(ROW_ALT) })
+                                .child(offset_mode.label())
+                                .on_click(listener),
+                        )
+                    },
+                )
+            });
+            let offset_mode_dropdown = div()
+                .relative()
+                .child(
+                    div()
+                        .id("param-offset-mode-dropdown")
+                        .px_2p5()
+                        .py_0p5()
+                        .rounded_md()
+                        .cursor_pointer()
+                        .whitespace_nowrap()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .bg(ROW_ALT)
+                        .border_1()
+                        .border_color(if offset_mode_menu_open {
+                            ACCENT
+                        } else {
+                            BORDER
+                        })
+                        .text_color(TEXT)
+                        .hover(|s| s.border_color(ACCENT))
+                        .child(format!("{} ▾", cur_offset_mode.label()))
+                        .on_click(offset_mode_toggle_listener),
+                )
+                .when_some(offset_mode_menu, |el, menu| el.child(deferred(menu)));
             let atr_pills = ATR_WINDOWS.iter().copied().fold(
                 div().flex().flex_row().flex_wrap().items_center().gap_1(),
                 |row, window| {
@@ -5296,7 +5401,7 @@ impl BajangApp {
                                 .whitespace_nowrap()
                                 .child("Base Price"),
                         )
-                        .child(base_price_pills),
+                        .child(base_price_dropdown),
                 )
                 .child(
                     div()
@@ -5309,9 +5414,9 @@ impl BajangApp {
                                 .text_xs()
                                 .text_color(MUTED)
                                 .whitespace_nowrap()
-                                .child("Offset Mode"),
+                                .child("Offset"),
                         )
-                        .child(offset_mode_pills),
+                        .child(offset_mode_dropdown),
                 )
                 .child(
                     div()
