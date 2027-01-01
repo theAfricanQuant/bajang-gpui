@@ -1435,24 +1435,31 @@ pub fn is_xauusd_symbol(symbol: &str) -> bool {
     symbol.trim().eq_ignore_ascii_case("XAUUSD")
 }
 
+/// Converts a single NY+7 wall-clock timestamp `(hour, minute)` on `utc_day`
+/// to UTC using its own DST offset against `America/New_York` transition rules.
+///
+/// Winter (EST, UTC-5) -> NY+7 = UTC+2; Summer (EDT, UTC-4) -> NY+7 = UTC+3.
+fn ny_plus_7_wall_to_utc(utc_day: i64, hour: i64, minute: i64) -> i64 {
+    let (year, _, _) = civil_from_days(utc_day);
+    let wall_ts = utc_day * 86_400 + (hour * 60 + minute) * 60;
+    let ts_edt = wall_ts - 3 * 3_600;
+    if is_us_dst(year, ts_edt) {
+        ts_edt
+    } else {
+        wall_ts - 2 * 3_600
+    }
+}
+
 /// Computes `(box_start_utc, box_end_utc, exit_utc)` for the given UTC day in
-/// DST-aware NY+7 server time:
+/// DST-aware NY+7 server time, resolving each wall-clock timestamp individually:
 /// - `03:05–06:05` pre-London amber box
 /// - `18:55` server time-exit marker
 ///
 /// Winter (EST, UTC-5) -> NY+7 = UTC+2; Summer (EDT, UTC-4) -> NY+7 = UTC+3.
 pub fn gold_box_bounds_utc(utc_day: i64) -> (i64, i64, i64) {
-    let (year, _, _) = civil_from_days(utc_day);
-    let midday_utc = utc_day * 86_400 + 12 * 3_600;
-    let ny_plus_7_offset = if is_us_dst(year, midday_utc) {
-        3 * 3_600
-    } else {
-        2 * 3_600
-    };
-    let day_start_utc = utc_day * 86_400;
-    let box_start = day_start_utc + (3 * 60 + 5) * 60 - ny_plus_7_offset;
-    let box_end = day_start_utc + (6 * 60 + 5) * 60 - ny_plus_7_offset;
-    let exit_ts = day_start_utc + (18 * 60 + 55) * 60 - ny_plus_7_offset;
+    let box_start = ny_plus_7_wall_to_utc(utc_day, 3, 5);
+    let box_end = ny_plus_7_wall_to_utc(utc_day, 6, 5);
+    let exit_ts = ny_plus_7_wall_to_utc(utc_day, 18, 55);
     (box_start, box_end, exit_ts)
 }
 
@@ -2601,5 +2608,24 @@ mod tests {
         assert_eq!(base_for(ReferenceAnchor::PriorHigh), 130.0);
         assert_eq!(base_for(ReferenceAnchor::PriorLow), 85.0);
         assert_eq!(base_for(ReferenceAnchor::PriorHl2), 107.5);
+    }
+
+    #[::core::prelude::v1::test]
+    fn gold_box_bounds_resolve_each_timestamp_on_us_dst_transition_sundays() {
+        // 2026-03-08: US spring forward at 07:00 UTC (EST UTC-5 -> EDT UTC-4; NY+7: UTC+2 -> UTC+3).
+        // 03:05 and 06:05 NY+7 occur before 07:00 UTC (use UTC+2), 18:55 NY+7 occurs after (use UTC+3).
+        let spring_forward_day = nth_sunday_day(2026, 3, 2);
+        let (sf_start, sf_end, sf_exit) = gold_box_bounds_utc(spring_forward_day);
+        assert_eq!(sf_start.rem_euclid(86_400), (60 + 5) * 60); // 01:05 UTC
+        assert_eq!(sf_end.rem_euclid(86_400), (4 * 60 + 5) * 60); // 04:05 UTC
+        assert_eq!(sf_exit.rem_euclid(86_400), (15 * 60 + 55) * 60); // 15:55 UTC
+
+        // 2026-11-01: US fall back at 06:00 UTC (EDT UTC-4 -> EST UTC-5; NY+7: UTC+3 -> UTC+2).
+        // 03:05 and 06:05 NY+7 occur before 06:00 UTC (use UTC+3), 18:55 NY+7 occurs after (use UTC+2).
+        let fall_back_day = nth_sunday_day(2026, 11, 1);
+        let (fb_start, fb_end, fb_exit) = gold_box_bounds_utc(fall_back_day);
+        assert_eq!(fb_start.rem_euclid(86_400), 5 * 60); // 00:05 UTC
+        assert_eq!(fb_end.rem_euclid(86_400), (3 * 60 + 5) * 60); // 03:05 UTC
+        assert_eq!(fb_exit.rem_euclid(86_400), (16 * 60 + 55) * 60); // 16:55 UTC
     }
 }
