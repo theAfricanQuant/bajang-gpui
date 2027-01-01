@@ -1631,8 +1631,25 @@ pub fn gold_box_draw_geometry(
     }
 }
 
+/// Returns the `(25%, 50%, 75%)` quadrant price levels inside a Gold Box range:
+/// `low + 0.25 * range`, `low + 0.50 * range`, `low + 0.75 * range`.
+///
+/// Returns `None` for degenerate/zero-range, inverted, or non-finite windows.
+pub fn gold_box_quadrants(bx: &GoldBoxWindow) -> Option<[(f64, &'static str); 3]> {
+    let range = bx.high - bx.low;
+    if !bx.high.is_finite() || !bx.low.is_finite() || !range.is_finite() || range <= 0.0 {
+        return None;
+    }
+    Some([
+        (bx.low + 0.25 * range, "25%"),
+        (bx.low + 0.50 * range, "50%"),
+        (bx.low + 0.75 * range, "75%"),
+    ])
+}
+
 /// Paints amber pre-London Gold Box regions (`WARN_FG`), dashed high/low
-/// reference lines, and vertical `18:55` NY+7 time-exit markers.
+/// reference lines, optional 25%/50%/75% quadrant rays, and vertical `18:55`
+/// NY+7 time-exit markers.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_gold_boxes(
     boxes: &[GoldBoxWindow],
@@ -1642,8 +1659,10 @@ pub fn paint_gold_boxes(
     width: f32,
     top: f32,
     height: f32,
+    show_quadrants: bool,
     price_to_y: impl Fn(f64) -> f32,
     window: &mut Window,
+    cx: &mut App,
 ) {
     if boxes.is_empty() || vis_len == 0 || width <= 0.0 || height <= 0.0 {
         return;
@@ -1658,6 +1677,10 @@ pub fn paint_gold_boxes(
     let border = with_alpha(WARN_FG, 0.55);
     let line_color = with_alpha(WARN_FG, 0.85);
     let exit_color = with_alpha(WARN_FG, 0.55);
+    let quad_mid_color = with_alpha(WARN_FG, 0.58);
+    let quad_edge_color = with_alpha(WARN_FG, 0.34);
+    let quad_mid_label = with_alpha(WARN_FG, 0.85);
+    let quad_edge_label = with_alpha(WARN_FG, 0.60);
 
     for bx in visible_boxes {
         let geom = gold_box_draw_geometry(bx, vis_start, vis_len, origin_x, width);
@@ -1682,14 +1705,50 @@ pub fn paint_gold_boxes(
 
         if let Some((lx0, lx1)) = geom.ray_span {
             for y_line in [y_high, y_low] {
-                let mut x = lx0;
-                while x < lx1 {
-                    let seg_w = (lx1 - x).min(6.0);
-                    window.paint_quad(gpui::fill(
-                        Bounds::new(point(px(x), px(y_line - 0.5)), size(px(seg_w), px(1.0))),
-                        line_color,
-                    ));
-                    x += 10.0;
+                paint_dashed_hline(window, lx0, lx1, y_line - 0.5, 1.0, 6.0, 4.0, line_color);
+            }
+
+            if show_quadrants {
+                if let Some(quads) = gold_box_quadrants(bx) {
+                    let show_labels = (lx1 - lx0) >= 38.0 && (y_low - y_high).abs() >= 48.0;
+                    for (idx, (price, label)) in quads.into_iter().enumerate() {
+                        let y_q = price_to_y(price);
+                        if y_q < top || y_q > bottom {
+                            continue;
+                        }
+                        let is_mid = idx == 1;
+                        let (dash_w, gap_w, color, label_color) = if is_mid {
+                            (5.0, 4.0, quad_mid_color, quad_mid_label)
+                        } else {
+                            (3.0, 5.0, quad_edge_color, quad_edge_label)
+                        };
+                        paint_dashed_hline(window, lx0, lx1, y_q - 0.5, 1.0, dash_w, gap_w, color);
+
+                        if show_labels {
+                            let text = SharedString::from(label);
+                            let run = TextRun {
+                                len: text.len(),
+                                font: font("sans-serif"),
+                                color: label_color.into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            };
+                            let shaped =
+                                window
+                                    .text_system()
+                                    .shape_line(text, px(9.0), &[run], None);
+                            let label_y = (y_q - 10.5).max(top + 1.0);
+                            let _ = shaped.paint(
+                                point(px(lx0 + 4.0), px(label_y)),
+                                px(10.0),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -2751,6 +2810,59 @@ mod tests {
         assert!(visible_gold_box_windows(&boxes, 600, 600).is_empty());
         assert!(visible_gold_box_windows(&boxes, 800, 850).is_empty());
         assert!(visible_gold_box_windows(&[], 0, 100).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn gold_box_quadrants_computes_exact_25_50_75_and_handles_degenerate() {
+        let bx = GoldBoxWindow {
+            utc_day: 20_468,
+            start_idx: 13,
+            end_idx: 48,
+            exit_idx: Some(203),
+            high: 2605.0,
+            low: 2595.0,
+            stop_ref_pct: GOLD_BOX_STOP_PCT,
+        };
+        let quads = gold_box_quadrants(&bx).expect("valid range should yield quadrants");
+        assert_eq!(quads[0], (2597.5, "25%"));
+        assert_eq!(quads[1], (2600.0, "50%"));
+        assert_eq!(quads[2], (2602.5, "75%"));
+
+        // Zero-range, inverted, and non-finite boxes return None without crashing.
+        assert_eq!(gold_box_quadrants(&GoldBoxWindow { high: 2600.0, low: 2600.0, ..bx }), None);
+        assert_eq!(gold_box_quadrants(&GoldBoxWindow { high: 2590.0, low: 2600.0, ..bx }), None);
+        assert_eq!(gold_box_quadrants(&GoldBoxWindow { high: f64::NAN, ..bx }), None);
+        assert_eq!(gold_box_quadrants(&GoldBoxWindow { low: f64::NEG_INFINITY, ..bx }), None);
+    }
+
+    #[::core::prelude::v1::test]
+    fn gold_box_quadrants_reuse_ray_span_when_box_scrolls_off_left() {
+        let bx = GoldBoxWindow {
+            utc_day: 20_468,
+            start_idx: 13,
+            end_idx: 48,
+            exit_idx: Some(203),
+            high: 2620.0,
+            low: 2600.0,
+            stop_ref_pct: GOLD_BOX_STOP_PCT,
+        };
+        let boxes = [bx];
+        let origin_x = 100.0;
+        let width = 1000.0;
+        let vis_start = 60; // past box end_idx (48), before exit_idx (203)
+        let vis_len = 160;
+        let slot_w = width / vis_len as f32;
+
+        let vis = visible_gold_box_windows(&boxes, vis_start, vis_start + vis_len);
+        assert_eq!(vis.len(), 1);
+        let geom = gold_box_draw_geometry(&vis[0], vis_start, vis_len, origin_x, width);
+        assert_eq!(geom.box_span, None);
+        assert_eq!(
+            geom.ray_span,
+            Some((origin_x, origin_x + (203 - 60 + 1) as f32 * slot_w))
+        );
+        let quads = gold_box_quadrants(&vis[0]).expect("quadrants available off-left");
+        assert_eq!(quads, [(2605.0, "25%"), (2610.0, "50%"), (2615.0, "75%")]);
     }
 
     #[::core::prelude::v1::test]
