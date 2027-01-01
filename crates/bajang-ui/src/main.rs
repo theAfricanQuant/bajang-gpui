@@ -32,9 +32,10 @@ use bajang_data::fortress::{
 use bajang_data::Timeframe;
 use chart::{
     fetch_bars_task, index_from_x, render_chart_panel, render_readonly_backtest_chart,
-    resolve_ticker_submit, sync_symbol_task, ChartState, ChartViewport, FetchOutcome,
-    IndicatorAction, PlotGeometry, ReadOnlyBacktestChartProps, SyncOutcome, TemplateAction,
-    TickerDropdownAction, TickerSubmitResult,
+    resolve_ticker_submit, sync_banner_opacity, sync_symbol_task, ChartState, ChartViewport,
+    FetchOutcome, IndicatorAction, PlotGeometry, ReadOnlyBacktestChartProps, SyncBanner,
+    SyncBannerKind, SyncOutcome, TemplateAction, TickerDropdownAction, TickerSubmitResult,
+    SYNC_BANNER_HOLD_SECS, SYNC_BANNER_TOTAL_SECS,
 };
 use drawings::DrawingTool;
 use extra_studies::ExtraStudy;
@@ -1087,19 +1088,128 @@ impl BajangApp {
         .detach();
     }
 
+    fn show_sync_banner(&mut self, message: String, kind: SyncBannerKind, cx: &mut Context<Self>) {
+        self.chart.sync_banner_timer_gen = self.chart.sync_banner_timer_gen.wrapping_add(1);
+        let timer_gen = self.chart.sync_banner_timer_gen;
+        let is_success = kind == SyncBannerKind::Success;
+        self.chart.sync_banner = Some(SyncBanner {
+            message,
+            kind,
+            started_at: is_success.then(std::time::Instant::now),
+        });
+        cx.notify();
+
+        if !is_success {
+            return;
+        }
+
+        // Sleep silently during the 4s hold window, then tick only while fading (~30 FPS for 1s).
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs_f32(SYNC_BANNER_HOLD_SECS))
+                .await;
+
+            loop {
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.chart.sync_banner_timer_gen != timer_gen {
+                            return false;
+                        }
+                        let Some(banner) = app.chart.sync_banner.as_ref() else {
+                            return false;
+                        };
+                        let elapsed = banner
+                            .started_at
+                            .map(|t| t.elapsed().as_secs_f32())
+                            .unwrap_or(SYNC_BANNER_TOTAL_SECS);
+                        if sync_banner_opacity(elapsed) <= 0.0 {
+                            app.chart.sync_banner = None;
+                            cx.notify();
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(33))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    fn dismiss_chart_banner(&mut self, cx: &mut Context<Self>) {
+        self.chart.sync_banner_timer_gen = self.chart.sync_banner_timer_gen.wrapping_add(1);
+        self.chart.sync_banner = None;
+        if self.chart.is_error {
+            self.chart.is_error = false;
+            self.chart.status_message = None;
+        }
+        cx.notify();
+    }
+
+    fn trigger_yahoo_sync(&mut self, symbol: String, cx: &mut Context<Self>) {
+        self.normalize_active_study();
+        let prev_len = self.chart.bars.len();
+        let prev_last_ts = self.chart.bars.last().map(|b| b.timestamp);
+        let (gen, fetch_symbol, tf) = self.chart.begin_fetch();
+        self.chart.status_message = Some(format!("Syncing {symbol}…"));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { fetch_bars_task(fetch_symbol, tf, true) })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let study = app.defs[app.active_study]
+                    .study
+                    .as_ref()
+                    .or_else(|| app.defs.iter().find_map(|d| d.study.as_ref()))
+                    .expect("at least one session study is always defined");
+                let fetch_failed = matches!(&outcome, FetchOutcome::Failed { .. });
+                let err_msg = match &outcome {
+                    FetchOutcome::Failed { message, .. } => Some(message.clone()),
+                    FetchOutcome::Bars { .. } => None,
+                };
+                app.chart.apply_fetch_outcome(gen, outcome, study);
+                if fetch_failed {
+                    let msg = err_msg.unwrap_or_else(|| "fetch failed".to_string());
+                    app.show_sync_banner(format!("Sync failed: {msg}"), SyncBannerKind::Error, cx);
+                } else {
+                    let unchanged = app.chart.bars.len() == prev_len
+                        && app.chart.bars.last().map(|b| b.timestamp) == prev_last_ts;
+                    let msg = if unchanged {
+                        format!("Up to date · {symbol}")
+                    } else {
+                        format!("Synced {symbol}")
+                    };
+                    app.show_sync_banner(msg, SyncBannerKind::Success, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn trigger_chart_sync(&mut self, cx: &mut Context<Self>) {
         if self.chart.syncing {
             return;
         }
         let symbol = self.chart.active_symbol().to_string();
         self.chart.syncing = true;
+        self.chart.sync_banner_timer_gen = self.chart.sync_banner_timer_gen.wrapping_add(1);
+        self.chart.sync_banner = None;
         self.chart.is_error = false;
         self.chart.status_message = Some(format!("Syncing {symbol}…"));
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let task_symbol = symbol.clone();
             let outcome = cx
                 .background_executor()
-                .spawn(async move { sync_symbol_task(symbol) })
+                .spawn(async move { sync_symbol_task(task_symbol) })
                 .await;
             let _ = this.update(cx, |app, cx| {
                 app.chart.syncing = false;
@@ -1107,16 +1217,21 @@ impl BajangApp {
                     SyncOutcome::Synced(msg) => {
                         app.chart.refresh_presets();
                         app.chart.is_error = false;
-                        app.chart.status_message = Some(msg);
+                        app.chart.status_message = None;
                         app.trigger_chart_fetch(true, cx);
+                        app.show_sync_banner(msg, SyncBannerKind::Success, cx);
                     }
                     SyncOutcome::RefreshYahoo => {
-                        app.trigger_chart_fetch(true, cx);
+                        app.trigger_yahoo_sync(symbol, cx);
                     }
                     SyncOutcome::Failed(err) => {
                         app.chart.is_error = true;
-                        app.chart.status_message = Some(format!("Sync failed: {err}"));
-                        cx.notify();
+                        app.chart.status_message = None;
+                        app.show_sync_banner(
+                            format!("Sync failed: {err}"),
+                            SyncBannerKind::Error,
+                            cx,
+                        );
                     }
                 }
             });
@@ -8242,6 +8357,9 @@ impl BajangApp {
                 }
                 this.save_chart_state();
                 cx.notify();
+            },
+            |this, cx| {
+                this.dismiss_chart_banner(cx);
             },
         )
     }

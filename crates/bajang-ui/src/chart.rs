@@ -1179,6 +1179,58 @@ pub fn fetch_bars_task(symbol: String, tf: Timeframe, _force_refresh: bool) -> F
     }
 }
 
+pub const SYNC_BANNER_HOLD_SECS: f32 = 4.0;
+pub const SYNC_BANNER_FADE_SECS: f32 = 1.0;
+pub const SYNC_BANNER_TOTAL_SECS: f32 = SYNC_BANNER_HOLD_SECS + SYNC_BANNER_FADE_SECS;
+
+/// Visual state for a transient Manual Chart `Sync` status banner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncBannerKind {
+    Success,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncBanner {
+    pub message: String,
+    pub kind: SyncBannerKind,
+    pub started_at: Option<std::time::Instant>,
+}
+
+/// Opacity curve for a clean Manual Chart `Sync` status banner.
+/// Holds at `1.0` for `0.0..=4.0s`, linearly fades `1.0 -> 0.0` over `4.0..=5.0s`,
+/// and returns `0.0` after `5.0s`.
+pub fn sync_banner_opacity(elapsed_secs: f32) -> f32 {
+    if !elapsed_secs.is_finite() || elapsed_secs <= 0.0 {
+        return 1.0;
+    }
+    if elapsed_secs <= SYNC_BANNER_HOLD_SECS {
+        1.0
+    } else if elapsed_secs < SYNC_BANNER_TOTAL_SECS {
+        1.0 - (elapsed_secs - SYNC_BANNER_HOLD_SECS) / SYNC_BANNER_FADE_SECS
+    } else {
+        0.0
+    }
+}
+
+/// Format a clean `fortress-updater` result concisely, collapsing "up to date" /
+/// zero-new-bar output into `"Up to date · <SYMBOL>"`.
+pub fn format_fortress_sync_message(symbol: &str, stdout: &str, stderr: &str) -> String {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    let up_to_date = combined.contains("up to date")
+        || combined.contains("up-to-date")
+        || combined.contains("0 new bars")
+        || combined.contains("0 bars added")
+        || combined.contains("no new bars")
+        || combined.contains("no new data")
+        || combined.contains("already current");
+    if up_to_date {
+        format!("Up to date · {symbol}")
+    } else {
+        format!("Synced {symbol}")
+    }
+}
+
 /// Outcome of a non-blocking Manual Chart `Sync` action.
 pub enum SyncOutcome {
     /// Local Fortress/Dukascopy or Binance dataset was synced; caller should reload bars.
@@ -1203,10 +1255,14 @@ pub fn sync_symbol_task(symbol: String) -> SyncOutcome {
             BINANCE_SYNC_MAX_PAGES,
             BINANCE_REQUEST_TIMEOUT_MS,
         ) {
-            Ok(summary) => SyncOutcome::Synced(format!(
-                "Synced {symbol} ({} bars)",
-                summary.total_bars
-            )),
+            Ok(summary) => {
+                let added = summary.total_bars.saturating_sub(summary.existing_bars);
+                if summary.fetched_bars == 0 || added == 0 {
+                    SyncOutcome::Synced(format!("Up to date · {symbol}"))
+                } else {
+                    SyncOutcome::Synced(format!("Synced {symbol} (+{added} bars)"))
+                }
+            }
             Err(err) => SyncOutcome::Failed(err),
         };
     }
@@ -1235,11 +1291,11 @@ pub fn sync_symbol_task(symbol: String) -> SyncOutcome {
         Err(err) => return SyncOutcome::Failed(format!("failed to start sync: {err}")),
     };
 
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.success() {
-        SyncOutcome::Synced(format!("Synced {symbol}"))
+        SyncOutcome::Synced(format_fortress_sync_message(&symbol, &stdout, &stderr))
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
         let snippet = stderr
             .lines()
             .rev()
@@ -1306,6 +1362,8 @@ pub struct ChartState {
     pub source: DataSource,
     pub loading: bool,
     pub syncing: bool,
+    pub sync_banner: Option<SyncBanner>,
+    pub sync_banner_timer_gen: u64,
     pub presets: Vec<SymbolPreset>,
     pub status_message: Option<String>,
     pub is_error: bool,
@@ -1967,6 +2025,8 @@ impl ChartState {
             source,
             loading: false,
             syncing: false,
+            sync_banner: None,
+            sync_banner_timer_gen: 0,
             presets,
             status_message,
             is_error,
@@ -2126,6 +2186,7 @@ impl ChartState {
                 self.viewport.reset();
                 self.viewport.clamp(self.bars.len());
                 self.is_error = true;
+                self.sync_banner = None;
                 let prefix = if rate_limited {
                     "Rate limited"
                 } else {
@@ -2377,6 +2438,7 @@ pub fn render_chart_panel<V: 'static>(
     on_toggle_weekly_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_toggle_demarkers: impl Fn(&mut V, &mut Context<V>) + 'static,
     on_template_action: impl Fn(&mut V, TemplateAction, &mut Context<V>) + 'static + Clone,
+    on_dismiss_banner: impl Fn(&mut V, &mut Context<V>) + 'static,
 ) -> Div {
     let symbol = state.active_symbol();
     let tf = state.timeframe;
@@ -6386,32 +6448,113 @@ pub fn render_chart_panel<V: 'static>(
                 }))
         });
 
-    // Bottom status bar
-    let status_text = state.status_message.clone().unwrap_or_else(|| {
-        format!(
-            "{} bars loaded · {} · Scroll to zoom, drag or ‹/› to pan",
-            state.bars.len(),
-            badge_label
-        )
-    });
-    let status_color = if state.is_error {
-        DOWN_FG
-    } else if state.source == DataSource::OfflineFixture {
-        WARN_FG
+    // Bottom status / sync banner (hidden when idle so it takes zero vertical space)
+    let status_line: Option<Div> = if let Some(banner) = state.sync_banner.as_ref() {
+        match banner.kind {
+            SyncBannerKind::Success => {
+                let opacity = banner
+                    .started_at
+                    .map(|t| sync_banner_opacity(t.elapsed().as_secs_f32()))
+                    .unwrap_or(1.0);
+                if opacity > 0.0 {
+                    Some(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_3()
+                            .py_1p5()
+                            .border_t_1()
+                            .border_color(UP_FG.opacity(0.35))
+                            .bg(UP_BG)
+                            .opacity(opacity)
+                            .text_xs()
+                            .text_color(UP_FG)
+                            .child(banner.message.clone()),
+                    )
+                } else {
+                    None
+                }
+            }
+            SyncBannerKind::Error => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(DOWN_FG.opacity(0.35))
+                    .bg(DOWN_BG)
+                    .text_xs()
+                    .text_color(DOWN_FG)
+                    .child(div().flex_1().child(banner.message.clone()))
+                    .child(
+                        div()
+                            .id("chart-sync-banner-dismiss")
+                            .px_1p5()
+                            .py(px(1.))
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_color(DOWN_FG.opacity(0.85))
+                            .hover(|s| s.bg(DOWN_FG.opacity(0.15)).text_color(DOWN_FG))
+                            .child("×")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                on_dismiss_banner(this, cx);
+                            })),
+                    ),
+            ),
+        }
+    } else if state.is_error || state.status_message.is_some() || state.source == DataSource::OfflineFixture {
+        let status_text = state.status_message.clone().unwrap_or_else(|| {
+            format!(
+                "{} bars loaded · {} · Scroll to zoom, drag or ‹/› to pan",
+                state.bars.len(),
+                badge_label
+            )
+        });
+        let status_color = if state.is_error {
+            DOWN_FG
+        } else if state.source == DataSource::OfflineFixture {
+            WARN_FG
+        } else {
+            MUTED
+        };
+        let status_bg = if state.is_error { DOWN_BG } else { ROW_ALT };
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .border_t_1()
+            .border_color(BORDER)
+            .bg(status_bg)
+            .text_xs()
+            .text_color(status_color)
+            .child(div().flex_1().child(status_text));
+        if state.is_error {
+            bar = bar.child(
+                div()
+                    .id("chart-status-error-dismiss")
+                    .px_1p5()
+                    .py(px(1.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .text_color(DOWN_FG.opacity(0.85))
+                    .hover(|s| s.bg(DOWN_FG.opacity(0.15)).text_color(DOWN_FG))
+                    .child("×")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        on_dismiss_banner(this, cx);
+                    })),
+            );
+        }
+        Some(bar)
     } else {
-        MUTED
+        None
     };
-    let status_bg = if state.is_error { DOWN_BG } else { ROW_ALT };
-
-    let status_line = div()
-        .px_3()
-        .py_1p5()
-        .border_t_1()
-        .border_color(BORDER)
-        .bg(status_bg)
-        .text_xs()
-        .text_color(status_color)
-        .child(status_text);
 
     let drill_breadcrumb = state
         .drill_context
@@ -6588,7 +6731,7 @@ pub fn render_chart_panel<V: 'static>(
                 .child(drawing_strip)
                 .child(interactive_canvas),
         )
-        .child(status_line)
+        .when_some(status_line, |el, bar| el.child(bar))
 }
 
 // -------------------------------------------- shared stateless painters ---
@@ -8323,6 +8466,46 @@ mod tests {
         assert_eq!(
             resolve_binance_parquet_path(root, "sol-usd"),
             root.join("binance").join("m5").join("solusdt_m5.parquet")
+        );
+    }
+
+    #[::core::prelude::v1::test]
+    fn sync_banner_opacity_holds_fades_and_clears() {
+        // Hold phase (0.0..=4.0s)
+        assert_eq!(sync_banner_opacity(-0.5), 1.0);
+        assert_eq!(sync_banner_opacity(0.0), 1.0);
+        assert_eq!(sync_banner_opacity(2.5), 1.0);
+        assert_eq!(sync_banner_opacity(4.0), 1.0);
+        assert_eq!(sync_banner_opacity(f32::NAN), 1.0);
+
+        // Linear fade phase (4.0..=5.0s)
+        assert!((sync_banner_opacity(4.25) - 0.75).abs() < 1e-5);
+        assert!((sync_banner_opacity(4.5) - 0.5).abs() < 1e-5);
+        assert!((sync_banner_opacity(4.75) - 0.25).abs() < 1e-5);
+
+        // Gone after 5.0s
+        assert_eq!(sync_banner_opacity(5.0), 0.0);
+        assert_eq!(sync_banner_opacity(5.5), 0.0);
+        assert_eq!(sync_banner_opacity(60.0), 0.0);
+    }
+
+    #[::core::prelude::v1::test]
+    fn format_fortress_sync_message_collapses_up_to_date() {
+        assert_eq!(
+            format_fortress_sync_message("XAUUSD", "XAUUSD: already up to date\n", ""),
+            "Up to date · XAUUSD"
+        );
+        assert_eq!(
+            format_fortress_sync_message("EURUSD", "", "0 new bars added"),
+            "Up to date · EURUSD"
+        );
+        assert_eq!(
+            format_fortress_sync_message("US500", "no new bars available", ""),
+            "Up to date · US500"
+        );
+        assert_eq!(
+            format_fortress_sync_message("XAUUSD", "appended 42 bars", ""),
+            "Synced XAUUSD"
         );
     }
 }
