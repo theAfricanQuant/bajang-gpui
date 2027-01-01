@@ -1431,7 +1431,7 @@ impl BajangApp {
                 self.asian_open_enabled = false;
                 self.london_open_enabled = false;
                 self.ny_open_enabled = false;
-                self.chart.overlay_toggles = overlays::OverlayToggles::default();
+                self.chart.overlay_toggles = ChartStrategyTemplate::gold_box_default_toggles();
             }
         }
     }
@@ -2081,36 +2081,58 @@ impl BajangApp {
                         .child(overlays_row);
                 }
                 ChartStrategyTemplate::GoldBox => {
-                    panel = panel.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .p_2()
-                            .rounded_md()
-                            .bg(WARN_BG)
-                            .border_1()
-                            .border_color(WARN_FG)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(WARN_FG)
-                                    .child("Pre-London Amber Box (DST-aware NY+7)"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(TEXT)
-                                    .child("Box: 03:05–06:05 · Stop ref: 1% · Exit: 18:55"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(MUTED)
-                                    .child("Visual overlay available on any ticker. Quant backtest runner remains XAUUSD-only."),
+                    let quad_all = self.chart.overlay_toggles.levels.all_quadrants_selected();
+                    let overlays_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(MUTED).child("Overlays"))
+                        .child(
+                            div().flex().flex_row().flex_wrap().gap_1().child(
+                                tpl_toggle_chip(
+                                    "tpl-gb-quads",
+                                    "Quadrants (25% / 50% / 75%)",
+                                    quad_all,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.levels.toggle_all_quadrants();
+                                        cx.notify();
+                                    }),
+                                ),
                             ),
-                    );
+                        );
+
+                    panel = panel
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .p_2()
+                                .rounded_md()
+                                .bg(WARN_BG)
+                                .border_1()
+                                .border_color(WARN_FG)
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(WARN_FG)
+                                        .child("Pre-London Amber Box (DST-aware NY+7)"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(TEXT)
+                                        .child("Box: 03:05–06:05 · Stop ref: 1% · Exit: 18:55"),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(MUTED)
+                                        .child("Visual overlay available on any ticker. Quant backtest runner remains XAUUSD-only."),
+                                ),
+                        )
+                        .child(overlays_row);
                 }
             }
 
@@ -8521,6 +8543,60 @@ mod scanner_tests {
         assert!(!chart.overlay_toggles.session_box);
         assert!(!chart.overlay_toggles.ib_levels);
         assert!(!chart.overlay_toggles.break_markers);
+        assert!(!chart.overlay_toggles.levels.all_quadrants_selected());
+    }
+
+    #[test]
+    fn gold_box_quadrants_default_on_toggle_and_survive_ok_close() {
+        use crate::chart::{ChartState, ChartStrategyTemplate};
+        use crate::{ib_report, news_view, AppDropdown, AppView, DropdownRefs, StrategiesHomeState};
+
+        let mut base_anchor_open = false;
+        let mut session_pair_open = false;
+        let mut stretch_dropdown_open = false;
+        let mut filter_dropdown_open = false;
+        let mut symbol_dropdown_open = false;
+        let mut chart = ChartState::new(&bajang_core::studies::august_london_study());
+        chart.active_template = ChartStrategyTemplate::GoldBox;
+        chart.overlay_toggles = ChartStrategyTemplate::gold_box_default_toggles();
+        assert!(chart.overlay_toggles.levels.all_quadrants_selected());
+        assert!(!chart.overlay_toggles.session_box);
+        assert!(!chart.overlay_toggles.ib_levels);
+
+        let mut strategies_home = StrategiesHomeState::new(true, None);
+        let mut ib_report = ib_report::IbReportState::default();
+        let mut news_state = news_view::NewsViewState::new(news_view::NewsPrefs::default());
+
+        let mut refs = DropdownRefs {
+            base_anchor_open: &mut base_anchor_open,
+            session_pair_open: &mut session_pair_open,
+            stretch_dropdown_open: &mut stretch_dropdown_open,
+            filter_dropdown_open: &mut filter_dropdown_open,
+            symbol_dropdown_open: &mut symbol_dropdown_open,
+            center_view: AppView::Chart,
+            chart: &mut chart,
+            strategies_home: &mut strategies_home,
+            ib_report: &mut ib_report,
+            news_state: &mut news_state,
+        };
+
+        refs.toggle(AppDropdown::ChartTemplates);
+        assert!(refs.chart.templates_open);
+        // Toggle off while popover remains open.
+        refs.chart.overlay_toggles.levels.toggle_all_quadrants();
+        assert!(!refs.chart.overlay_toggles.levels.all_quadrants_selected());
+        assert!(refs.chart.templates_open);
+        // OK button path (close_all) closes popover and preserves toggle state.
+        refs.close_all();
+        assert!(!refs.chart.templates_open);
+        assert!(!refs.chart.overlay_toggles.levels.all_quadrants_selected());
+
+        // Toggle back on and verify Clean resets both template and quadrants.
+        refs.chart.overlay_toggles.levels.toggle_all_quadrants();
+        assert!(refs.chart.overlay_toggles.levels.all_quadrants_selected());
+        assert!(refs.chart.clean_chart());
+        assert_eq!(refs.chart.active_template, ChartStrategyTemplate::None);
+        assert!(!refs.chart.overlay_toggles.levels.all_quadrants_selected());
     }
 
     #[test]
