@@ -3112,6 +3112,7 @@ pub fn render_chart_panel<V: 'static>(
                         || state.demarkers_open,
                     |e| e.text_color(ACCENT),
                 )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| on_toggle_demarkers(this, cx)),
                 );
@@ -3281,6 +3282,7 @@ pub fn render_chart_panel<V: 'static>(
                         } else {
                             "Indicators ▾".to_string()
                         })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             on_toggle_indicators_panel(this, cx);
                         })),
@@ -3351,6 +3353,7 @@ pub fn render_chart_panel<V: 'static>(
         .border_color(BORDER)
         .text_color(ACCENT)
         .child(format!("{symbol} ▾"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| symbol_toggle(this, cx)));
     let header = div()
         .relative()

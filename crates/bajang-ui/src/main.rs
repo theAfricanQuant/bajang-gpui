@@ -669,15 +669,6 @@ impl DropdownRefs<'_> {
     }
 
     fn handle_escape(&mut self) -> bool {
-        if self.center_view == AppView::Chart
-            && *self.symbol_dropdown_open
-            && self.chart.ticker_search_focused
-            && !self.chart.ticker_search_query.is_empty()
-        {
-            self.chart.ticker_search_query.clear();
-            self.chart.ticker_search_error = None;
-            return true;
-        }
         if self.any_open() {
             self.close_all();
             return true;
@@ -1920,6 +1911,7 @@ impl BajangApp {
                 } else {
                     format!("Quadrants & Extensions ({count}) ▾")
                 })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(listener)
         });
         let levels_menu = (self.levels_dropdown_open
@@ -2109,6 +2101,7 @@ impl BajangApp {
                 "Base Price ▾ · {}",
                 base_anchor_name(self.base_anchor)
             ))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(anchor_toggle);
         let session_pair_toggle = cx.listener(
             |this: &mut Self, _: &ClickEvent, _, cx: &mut Context<Self>| {
@@ -2129,6 +2122,7 @@ impl BajangApp {
             .border_color(BORDER)
             .text_color(TEXT)
             .child(format!("Session · {} ▾", self.chart.session_pair.label()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(session_pair_toggle);
         let session_pair_menu = self.session_pair_open.then(|| {
             bajang_core::sessions::SessionPair::ALL
@@ -2240,6 +2234,7 @@ impl BajangApp {
             .border_color(BORDER)
             .text_color(TEXT)
             .child(format!("IB{ib_bars} ({}m) ▾", ib_bars * 5))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(ib_toggle);
         let ib_menu = self.ib_dropdown_open.then(|| {
             (MIN_IB_BARS..=MAX_IB_BARS).fold(
@@ -2302,6 +2297,7 @@ impl BajangApp {
             .border_color(BORDER)
             .text_color(TEXT)
             .child(format!("Offset Price ▾ · {}", stretch_name(active_stretch)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(stretch_toggle);
         let stretch_menu = self.stretch_dropdown_open.then(|| {
             let presets = if self.volatility_breakout {
@@ -4671,6 +4667,7 @@ impl BajangApp {
                     .text_color(TEXT)
                     .hover(|s| s.border_color(ACCENT))
                     .child(format!("{active_ticker} ▾"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(ticker_toggle_listener),
             )
             .when_some(ticker_menu, |el, menu| {
@@ -4963,6 +4960,7 @@ impl BajangApp {
                             .text_color(TEXT)
                             .hover(|s| s.border_color(ACCENT))
                             .child(format!("Sort: {} ▾", cur_sort.label()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(sort_toggle_listener),
                     )
                     .when_some(sort_menu, |el, menu| {
@@ -5373,6 +5371,7 @@ impl BajangApp {
                         .text_color(TEXT)
                         .hover(|s| s.border_color(ACCENT))
                         .child(format!("{} ▾", cur_base.label()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(base_price_toggle_listener),
                 )
                 .when_some(base_price_menu, |el, menu| {
@@ -5457,6 +5456,7 @@ impl BajangApp {
                         .text_color(TEXT)
                         .hover(|s| s.border_color(ACCENT))
                         .child(format!("{} ▾", cur_offset_mode.label()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(offset_mode_toggle_listener),
                 )
                 .when_some(offset_mode_menu, |el, menu| {
@@ -6780,6 +6780,7 @@ impl BajangApp {
             .border_color(BORDER)
             .text_color(TEXT)
             .child(format!("{} ▾", current_asset.symbol))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.toggle_dropdown(AppDropdown::Symbol);
                 cx.notify();
@@ -8546,6 +8547,19 @@ impl Render for BajangApp {
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus_handle, cx);
+                    if this.any_dropdown_open() {
+                        this.close_all_dropdowns();
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                    if this.any_dropdown_open() {
+                        this.close_all_dropdowns();
+                        cx.notify();
+                    }
                 }),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -8559,15 +8573,9 @@ impl Render for BajangApp {
                     && this.chart.ticker_search_focused
                 {
                     if key == "escape" {
-                        if !this.chart.ticker_search_query.is_empty() {
-                            this.chart.ticker_search_query.clear();
-                            this.chart.ticker_search_error = None;
-                        } else {
-                            this.symbol_dropdown_open = false;
-                            this.chart.ticker_search_focused = false;
-                            this.chart.ticker_search_error = None;
+                        if this.handle_escape() {
+                            cx.notify();
                         }
-                        cx.notify();
                     } else if key == "enter" {
                         this.submit_ticker_search(cx);
                     } else if key == "backspace" {
@@ -8699,36 +8707,6 @@ impl Render for BajangApp {
                         el.child(self.render_journal_drawer(cx))
                     }),
             )
-            .when(self.any_dropdown_open(), |el| {
-                el.child(
-                    deferred(
-                        div()
-                            .id("dropdown-click-outside-backdrop")
-                            .occlude()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this: &mut Self, _: &MouseDownEvent, _, cx| {
-                                    this.close_all_dropdowns();
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|this: &mut Self, _: &MouseDownEvent, _, cx| {
-                                    this.close_all_dropdowns();
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }),
-                            ),
-                    )
-                    .with_priority(0),
-                )
-            })
     }
 }
 
@@ -9204,8 +9182,24 @@ mod scanner_tests {
             news_state: &mut news_state,
         };
 
-        // First Esc closes the open dropdown and leaves the armed ruler intact.
+        // In Chart with Symbol dropdown open AND non-empty ticker search query,
+        // Esc closes the dropdown immediately on the first press.
+        refs.toggle(AppDropdown::Symbol);
+        refs.chart.ticker_search_focused = true;
+        refs.chart.ticker_search_query = "AAPL".to_string();
+        assert!(refs.handle_escape());
+        assert!(!*refs.symbol_dropdown_open);
+        assert!(!refs.any_open());
+        assert!(refs.chart.ruler_mode);
+
+        // One-click switch: toggling a different dropdown closes the previous one and opens the new one.
         refs.toggle(AppDropdown::ChartIndicators);
+        assert!(refs.is_open(AppDropdown::ChartIndicators));
+        refs.toggle(AppDropdown::ChartDemarkers);
+        assert!(!refs.is_open(AppDropdown::ChartIndicators));
+        assert!(refs.is_open(AppDropdown::ChartDemarkers));
+
+        // First Esc closes the open dropdown and leaves the armed ruler intact.
         assert!(refs.handle_escape());
         assert!(!refs.any_open());
         assert!(refs.chart.ruler_mode);

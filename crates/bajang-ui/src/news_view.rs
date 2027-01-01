@@ -722,6 +722,7 @@ fn render_clocks_card(
                 .text_color(TEXT)
                 .hover(|s| s.border_color(ACCENT))
                 .child(format!("Sessions ({}) ▾", enabled.len()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, w, cx| {
                     on_sessions_toggle(NewsAction::ToggleSessionsDropdown, w, cx)
                 }),
@@ -799,6 +800,7 @@ fn render_clocks_card(
                 .text_color(TEXT)
                 .hover(|s| s.border_color(ACCENT))
                 .child(format!("TZ: {tz_code} ▾"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, w, cx| on_tz_toggle(NewsAction::ToggleTzDropdown, w, cx)),
         )
         .when_some(tz_menu, |el, menu| el.child(deferred(menu).with_priority(2)));
