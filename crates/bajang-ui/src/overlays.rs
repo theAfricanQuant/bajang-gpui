@@ -1631,15 +1631,18 @@ pub fn gold_box_draw_geometry(
     }
 }
 
+/// Computes the valid positive finite range (`high - low`) of a Gold Box window.
+fn gold_box_valid_range(bx: &GoldBoxWindow) -> Option<f64> {
+    let range = bx.high - bx.low;
+    (bx.high.is_finite() && bx.low.is_finite() && range.is_finite() && range > 0.0).then_some(range)
+}
+
 /// Returns the `(25%, 50%, 75%)` quadrant price levels inside a Gold Box range:
 /// `low + 0.25 * range`, `low + 0.50 * range`, `low + 0.75 * range`.
 ///
 /// Returns `None` for degenerate/zero-range, inverted, or non-finite windows.
 pub fn gold_box_quadrants(bx: &GoldBoxWindow) -> Option<[(f64, &'static str); 3]> {
-    let range = bx.high - bx.low;
-    if !bx.high.is_finite() || !bx.low.is_finite() || !range.is_finite() || range <= 0.0 {
-        return None;
-    }
+    let range = gold_box_valid_range(bx)?;
     Some([
         (bx.low + 0.25 * range, "25%"),
         (bx.low + 0.50 * range, "50%"),
@@ -1647,9 +1650,39 @@ pub fn gold_box_quadrants(bx: &GoldBoxWindow) -> Option<[(f64, &'static str); 3]
     ])
 }
 
+/// Returns enabled upside/downside Gold Box extension levels using the exact
+/// same `OverlayLevels` toggles and multipliers as IB studies (`0.5R`, `1.0R`,
+/// `1.5R`, `2.0R`), with zero heap allocation.
+///
+/// Upside levels are `high + range * mult`; downside levels are `low - range * mult`.
+/// Returns all `None` entries for degenerate/zero-range, inverted, or non-finite windows.
+pub fn gold_box_extensions(
+    bx: &GoldBoxWindow,
+    levels: OverlayLevels,
+) -> [Option<(f64, &'static str)>; 8] {
+    let mut out = [None; 8];
+    let Some(range) = gold_box_valid_range(bx) else {
+        return out;
+    };
+    let mut i = 0;
+    for (enabled, up_label, down_label, multiple) in [
+        (levels.ext_05, "+0.5R", "-0.5R", 0.5),
+        (levels.ext_10, "+1.0R", "-1.0R", 1.0),
+        (levels.ext_15, "+1.5R", "-1.5R", 1.5),
+        (levels.ext_20, "+2.0R", "-2.0R", 2.0),
+    ] {
+        if enabled {
+            out[i] = Some((bx.high + range * multiple, up_label));
+            out[i + 1] = Some((bx.low - range * multiple, down_label));
+            i += 2;
+        }
+    }
+    out
+}
+
 /// Paints amber pre-London Gold Box regions (`WARN_FG`), dashed high/low
-/// reference lines, optional 25%/50%/75% quadrant rays, and vertical `18:55`
-/// NY+7 time-exit markers.
+/// reference lines, optional 25%/50%/75% quadrant rays, optional IB-matching
+/// upside/downside extension rays, and vertical `18:55` NY+7 time-exit markers.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_gold_boxes(
     boxes: &[GoldBoxWindow],
@@ -1659,7 +1692,7 @@ pub fn paint_gold_boxes(
     width: f32,
     top: f32,
     height: f32,
-    show_quadrants: bool,
+    levels: OverlayLevels,
     price_to_y: impl Fn(f64) -> f32,
     window: &mut Window,
     cx: &mut App,
@@ -1681,6 +1714,10 @@ pub fn paint_gold_boxes(
     let quad_edge_color = with_alpha(WARN_FG, 0.34);
     let quad_mid_label = with_alpha(WARN_FG, 0.85);
     let quad_edge_label = with_alpha(WARN_FG, 0.60);
+    let ext_line_color = with_alpha(WARN_FG, 0.48);
+    let ext_label_color = with_alpha(WARN_FG, 0.72);
+    let any_quad = levels.quad_25 || levels.quad_50 || levels.quad_75;
+    let any_ext = levels.ext_05 || levels.ext_10 || levels.ext_15 || levels.ext_20;
 
     for bx in visible_boxes {
         let geom = gold_box_draw_geometry(bx, vis_start, vis_len, origin_x, width);
@@ -1708,10 +1745,17 @@ pub fn paint_gold_boxes(
                 paint_dashed_hline(window, lx0, lx1, y_line - 0.5, 1.0, 6.0, 4.0, line_color);
             }
 
-            if show_quadrants {
+            let box_h = (y_low - y_high).abs();
+            let span_w = lx1 - lx0;
+
+            if any_quad {
                 if let Some(quads) = gold_box_quadrants(bx) {
-                    let show_labels = (lx1 - lx0) >= 38.0 && (y_low - y_high).abs() >= 48.0;
+                    let show_labels = span_w >= 38.0 && box_h >= 48.0;
+                    let enabled = [levels.quad_25, levels.quad_50, levels.quad_75];
                     for (idx, (price, label)) in quads.into_iter().enumerate() {
+                        if !enabled[idx] {
+                            continue;
+                        }
                         let y_q = price_to_y(price);
                         if y_q < top || y_q > bottom {
                             continue;
@@ -1748,6 +1792,51 @@ pub fn paint_gold_boxes(
                                 cx,
                             );
                         }
+                    }
+                }
+            }
+
+            if any_ext {
+                let show_ext_labels = span_w >= 38.0 && box_h >= 24.0;
+                for (price, label) in gold_box_extensions(bx, levels).into_iter().flatten() {
+                    let y_ext = price_to_y(price);
+                    if y_ext < top || y_ext > bottom {
+                        continue;
+                    }
+                    paint_dashed_hline(
+                        window,
+                        lx0,
+                        lx1,
+                        y_ext - 0.5,
+                        1.0,
+                        2.0,
+                        4.0,
+                        ext_line_color,
+                    );
+
+                    if show_ext_labels {
+                        let text = SharedString::from(label);
+                        let run = TextRun {
+                            len: text.len(),
+                            font: font("sans-serif"),
+                            color: ext_label_color.into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let shaped =
+                            window
+                                .text_system()
+                                .shape_line(text, px(9.0), &[run], None);
+                        let label_y = (y_ext - 10.5).max(top + 1.0);
+                        let _ = shaped.paint(
+                            point(px(lx0 + 4.0), px(label_y)),
+                            px(10.0),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
                     }
                 }
             }
@@ -2863,6 +2952,124 @@ mod tests {
         );
         let quads = gold_box_quadrants(&vis[0]).expect("quadrants available off-left");
         assert_eq!(quads, [(2605.0, "25%"), (2610.0, "50%"), (2615.0, "75%")]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn gold_box_extensions_match_ib_math_and_handle_degenerate() {
+        let bx = GoldBoxWindow {
+            utc_day: 20_468,
+            start_idx: 13,
+            end_idx: 48,
+            exit_idx: Some(203),
+            high: 2610.0,
+            low: 2600.0,
+            stop_ref_pct: GOLD_BOX_STOP_PCT,
+        };
+        let all_on = OverlayLevels {
+            ext_05: true,
+            ext_10: true,
+            ext_15: true,
+            ext_20: true,
+            ..OverlayLevels::default()
+        };
+        let got: Vec<(f64, &'static str)> = gold_box_extensions(&bx, all_on)
+            .into_iter()
+            .flatten()
+            .collect();
+        let ib = IbOverlay {
+            date: String::new(),
+            study_label: "IB",
+            is_fixture: false,
+            ib_start_idx: 0,
+            ib_end_idx: 0,
+            session_end_idx: 0,
+            session_end_ts: 0,
+            ib_high: bx.high,
+            ib_low: bx.low,
+            half_ext_up: bx.high + 0.5 * (bx.high - bx.low),
+            half_ext_down: bx.low - 0.5 * (bx.high - bx.low),
+            outcome: Outcome::NoBreak,
+            reached_half_ib_ext: false,
+            first_break_up_idx: None,
+            first_break_down_idx: None,
+        };
+        let expected: Vec<(f64, &'static str)> = selected_overlay_entries(&ib, all_on)
+            .into_iter()
+            .map(|e| (e.price, e.label))
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(
+            got,
+            vec![
+                (2615.0, "+0.5R"),
+                (2595.0, "-0.5R"),
+                (2620.0, "+1.0R"),
+                (2590.0, "-1.0R"),
+                (2625.0, "+1.5R"),
+                (2585.0, "-1.5R"),
+                (2630.0, "+2.0R"),
+                (2580.0, "-2.0R"),
+            ]
+        );
+
+        // Zero-range, inverted, and non-finite boxes return no extensions without panicking.
+        for bad in [
+            GoldBoxWindow { high: 2600.0, low: 2600.0, ..bx },
+            GoldBoxWindow { high: 2590.0, low: 2600.0, ..bx },
+            GoldBoxWindow { high: f64::NAN, ..bx },
+            GoldBoxWindow { low: f64::NEG_INFINITY, ..bx },
+        ] {
+            assert!(gold_box_extensions(&bad, all_on).into_iter().all(|e| e.is_none()));
+        }
+
+        // Disabled toggles produce no entries.
+        assert!(gold_box_extensions(&bx, OverlayLevels::default())
+            .into_iter()
+            .all(|e| e.is_none()));
+    }
+
+    #[::core::prelude::v1::test]
+    fn gold_box_extensions_reuse_ray_span_off_left_including_trailing_day() {
+        let bx = GoldBoxWindow {
+            utc_day: 20_468,
+            start_idx: 13,
+            end_idx: 48,
+            exit_idx: None, // trailing in-progress day
+            high: 2620.0,
+            low: 2600.0,
+            stop_ref_pct: GOLD_BOX_STOP_PCT,
+        };
+        let boxes = [bx];
+        let origin_x = 100.0;
+        let width = 1000.0;
+        let vis_start = 60;
+        let vis_len = 160;
+
+        let vis = visible_gold_box_windows(&boxes, vis_start, vis_start + vis_len);
+        assert_eq!(vis.len(), 1);
+        let geom = gold_box_draw_geometry(&vis[0], vis_start, vis_len, origin_x, width);
+        assert_eq!(geom.box_span, None);
+        assert_eq!(geom.ray_span, Some((origin_x, origin_x + width)));
+        assert_eq!(geom.exit_x, None);
+
+        let levels = OverlayLevels {
+            ext_10: true,
+            ext_20: true,
+            ..OverlayLevels::default()
+        };
+        let exts: Vec<(f64, &'static str)> = gold_box_extensions(&vis[0], levels)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(
+            exts,
+            vec![
+                (2640.0, "+1.0R"),
+                (2580.0, "-1.0R"),
+                (2660.0, "+2.0R"),
+                (2560.0, "-2.0R"),
+            ]
+        );
     }
 
     #[::core::prelude::v1::test]

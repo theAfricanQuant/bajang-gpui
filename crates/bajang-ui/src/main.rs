@@ -2081,7 +2081,8 @@ impl BajangApp {
                         .child(overlays_row);
                 }
                 ChartStrategyTemplate::GoldBox => {
-                    let quad_all = self.chart.overlay_toggles.levels.all_quadrants_selected();
+                    let levels = self.chart.overlay_toggles.levels;
+                    let quad_all = levels.all_quadrants_selected();
                     let overlays_row = div()
                         .flex()
                         .flex_col()
@@ -2099,6 +2100,59 @@ impl BajangApp {
                                     }),
                                 ),
                             ),
+                        );
+
+                    let ext_row = div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().text_color(MUTED).child("Extensions"))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(tpl_toggle_chip(
+                                    "tpl-gb-ext-05",
+                                    "0.5x",
+                                    levels.ext_05,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.levels.ext_05 =
+                                            !this.chart.overlay_toggles.levels.ext_05;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-gb-ext-10",
+                                    "1.0x",
+                                    levels.ext_10,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.levels.ext_10 =
+                                            !this.chart.overlay_toggles.levels.ext_10;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-gb-ext-15",
+                                    "1.5x",
+                                    levels.ext_15,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.levels.ext_15 =
+                                            !this.chart.overlay_toggles.levels.ext_15;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(tpl_toggle_chip(
+                                    "tpl-gb-ext-20",
+                                    "2.0x",
+                                    levels.ext_20,
+                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                        this.chart.overlay_toggles.levels.ext_20 =
+                                            !this.chart.overlay_toggles.levels.ext_20;
+                                        cx.notify();
+                                    }),
+                                )),
                         );
 
                     panel = panel
@@ -2132,7 +2186,8 @@ impl BajangApp {
                                         .child("Visual overlay available on any ticker. Quant backtest runner remains XAUUSD-only."),
                                 ),
                         )
-                        .child(overlays_row);
+                        .child(overlays_row)
+                        .child(ext_row);
                 }
             }
 
@@ -8547,7 +8602,7 @@ mod scanner_tests {
     }
 
     #[test]
-    fn gold_box_quadrants_default_on_toggle_and_survive_ok_close() {
+    fn gold_box_quadrants_and_extensions_default_off_toggle_and_survive_ok_close() {
         use crate::chart::{ChartState, ChartStrategyTemplate};
         use crate::{ib_report, news_view, AppDropdown, AppView, DropdownRefs, StrategiesHomeState};
 
@@ -8559,7 +8614,14 @@ mod scanner_tests {
         let mut chart = ChartState::new(&bajang_core::studies::august_london_study());
         chart.active_template = ChartStrategyTemplate::GoldBox;
         chart.overlay_toggles = ChartStrategyTemplate::gold_box_default_toggles();
-        assert!(chart.overlay_toggles.levels.all_quadrants_selected());
+        assert!(!chart.overlay_toggles.levels.quad_25);
+        assert!(!chart.overlay_toggles.levels.quad_50);
+        assert!(!chart.overlay_toggles.levels.quad_75);
+        assert!(!chart.overlay_toggles.levels.ext_05);
+        assert!(!chart.overlay_toggles.levels.ext_10);
+        assert!(!chart.overlay_toggles.levels.ext_15);
+        assert!(!chart.overlay_toggles.levels.ext_20);
+        assert!(chart.overlay_toggles.levels.is_empty());
         assert!(!chart.overlay_toggles.session_box);
         assert!(!chart.overlay_toggles.ib_levels);
 
@@ -8582,21 +8644,26 @@ mod scanner_tests {
 
         refs.toggle(AppDropdown::ChartTemplates);
         assert!(refs.chart.templates_open);
-        // Toggle off while popover remains open.
+        // Toggle quadrants and extensions on while popover remains open.
         refs.chart.overlay_toggles.levels.toggle_all_quadrants();
-        assert!(!refs.chart.overlay_toggles.levels.all_quadrants_selected());
+        refs.chart.overlay_toggles.levels.ext_05 = true;
+        refs.chart.overlay_toggles.levels.ext_15 = true;
+        assert!(refs.chart.overlay_toggles.levels.all_quadrants_selected());
+        assert!(refs.chart.overlay_toggles.levels.ext_05);
+        assert!(refs.chart.overlay_toggles.levels.ext_15);
         assert!(refs.chart.templates_open);
         // OK button path (close_all) closes popover and preserves toggle state.
         refs.close_all();
         assert!(!refs.chart.templates_open);
-        assert!(!refs.chart.overlay_toggles.levels.all_quadrants_selected());
-
-        // Toggle back on and verify Clean resets both template and quadrants.
-        refs.chart.overlay_toggles.levels.toggle_all_quadrants();
         assert!(refs.chart.overlay_toggles.levels.all_quadrants_selected());
+        assert!(refs.chart.overlay_toggles.levels.ext_05);
+        assert!(refs.chart.overlay_toggles.levels.ext_15);
+
+        // Verify Clean resets template, quadrants, and extensions.
         assert!(refs.chart.clean_chart());
         assert_eq!(refs.chart.active_template, ChartStrategyTemplate::None);
         assert!(!refs.chart.overlay_toggles.levels.all_quadrants_selected());
+        assert!(refs.chart.overlay_toggles.levels.is_empty());
     }
 
     #[test]

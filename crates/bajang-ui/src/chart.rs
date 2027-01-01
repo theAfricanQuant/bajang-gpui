@@ -1395,15 +1395,7 @@ impl ChartStrategyTemplate {
     }
 
     pub fn gold_box_default_toggles() -> OverlayToggles {
-        OverlayToggles {
-            levels: OverlayLevels {
-                quad_25: true,
-                quad_50: true,
-                quad_75: true,
-                ..OverlayLevels::default()
-            },
-            ..OverlayToggles::default()
-        }
+        OverlayToggles::default()
     }
 }
 
@@ -5032,7 +5024,7 @@ pub fn render_chart_panel<V: 'static>(
                     plot_width,
                     plot_top,
                     price_area_h,
-                    toggles_for_canvas.levels.all_quadrants_selected(),
+                    toggles_for_canvas.levels,
                     |p| scale.price_to_y(p),
                     window,
                     cx,
