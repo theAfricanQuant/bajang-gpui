@@ -6503,7 +6503,6 @@ impl BajangApp {
                                 } else {
                                     this.active_stretch = spec;
                                 }
-                                this.stretch_dropdown_open = false;
                                 cx.notify();
                             },
                         );
