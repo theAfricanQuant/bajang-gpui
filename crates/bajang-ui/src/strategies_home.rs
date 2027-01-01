@@ -162,6 +162,22 @@ pub enum BasePrice {
     PrevClose,
     PrevHigh,
     PrevLow,
+    HlLastDay,
+    HlToday,
+    HlTodayReverse,
+    HighestHigh,
+    LowestLow,
+    OpeningBar,
+    OpeningGap,
+    PrevBarHigh,
+    PrevBarLow,
+    Midpoint,
+    PivotPoints,
+    BollingerBands,
+    Sma,
+    Ema,
+    MaMedian,
+    EmaMedian,
 }
 
 impl BasePrice {
@@ -170,7 +186,49 @@ impl BasePrice {
         Self::PrevClose,
         Self::PrevHigh,
         Self::PrevLow,
+        Self::HlLastDay,
+        Self::HlToday,
+        Self::HlTodayReverse,
+        Self::HighestHigh,
+        Self::LowestLow,
+        Self::OpeningBar,
+        Self::OpeningGap,
+        Self::PrevBarHigh,
+        Self::PrevBarLow,
+        Self::Midpoint,
+        Self::PivotPoints,
+        Self::BollingerBands,
+        Self::Sma,
+        Self::Ema,
+        Self::MaMedian,
+        Self::EmaMedian,
     ];
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "session_open" => Some(Self::SessionOpen),
+            "prev_close" => Some(Self::PrevClose),
+            "prev_high" => Some(Self::PrevHigh),
+            "prev_low" => Some(Self::PrevLow),
+            "hl_last_day" => Some(Self::HlLastDay),
+            "hl_today" => Some(Self::HlToday),
+            "hl_today_reverse" => Some(Self::HlTodayReverse),
+            "highest_high" => Some(Self::HighestHigh),
+            "lowest_low" => Some(Self::LowestLow),
+            "opening_bar" => Some(Self::OpeningBar),
+            "opening_gap" => Some(Self::OpeningGap),
+            "prev_bar_high" => Some(Self::PrevBarHigh),
+            "prev_bar_low" => Some(Self::PrevBarLow),
+            "midpoint" => Some(Self::Midpoint),
+            "pivot_points" => Some(Self::PivotPoints),
+            "bollinger_bands" => Some(Self::BollingerBands),
+            "sma" => Some(Self::Sma),
+            "ema" => Some(Self::Ema),
+            "ma_median" => Some(Self::MaMedian),
+            "ema_median" => Some(Self::EmaMedian),
+            _ => None,
+        }
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -178,6 +236,22 @@ impl BasePrice {
             Self::PrevClose => "prev_close",
             Self::PrevHigh => "prev_high",
             Self::PrevLow => "prev_low",
+            Self::HlLastDay => "hl_last_day",
+            Self::HlToday => "hl_today",
+            Self::HlTodayReverse => "hl_today_reverse",
+            Self::HighestHigh => "highest_high",
+            Self::LowestLow => "lowest_low",
+            Self::OpeningBar => "opening_bar",
+            Self::OpeningGap => "opening_gap",
+            Self::PrevBarHigh => "prev_bar_high",
+            Self::PrevBarLow => "prev_bar_low",
+            Self::Midpoint => "midpoint",
+            Self::PivotPoints => "pivot_points",
+            Self::BollingerBands => "bollinger_bands",
+            Self::Sma => "sma",
+            Self::Ema => "ema",
+            Self::MaMedian => "ma_median",
+            Self::EmaMedian => "ema_median",
         }
     }
 
@@ -187,6 +261,22 @@ impl BasePrice {
             Self::PrevClose => "Prev Close",
             Self::PrevHigh => "Prev High",
             Self::PrevLow => "Prev Low",
+            Self::HlLastDay => "Last Day H/L",
+            Self::HlToday => "Today H/L",
+            Self::HlTodayReverse => "Today H/L (Rev)",
+            Self::HighestHigh => "Highest High",
+            Self::LowestLow => "Lowest Low",
+            Self::OpeningBar => "Opening Bar",
+            Self::OpeningGap => "Opening Gap",
+            Self::PrevBarHigh => "Prev Bar High",
+            Self::PrevBarLow => "Prev Bar Low",
+            Self::Midpoint => "Midpoint",
+            Self::PivotPoints => "Pivot Points",
+            Self::BollingerBands => "Bollinger Bands",
+            Self::Sma => "SMA",
+            Self::Ema => "EMA",
+            Self::MaMedian => "SMA Median",
+            Self::EmaMedian => "EMA Median",
         }
     }
 }
@@ -198,10 +288,34 @@ pub enum OffsetMode {
     PrevRange,
     Sheldon,
     Crabel,
+    TrueRange,
+    StddevCloses,
+    ChannelWidth,
 }
 
 impl OffsetMode {
-    pub const ALL: &'static [Self] = &[Self::Atr, Self::PrevRange, Self::Sheldon, Self::Crabel];
+    pub const ALL: &'static [Self] = &[
+        Self::Atr,
+        Self::PrevRange,
+        Self::Sheldon,
+        Self::Crabel,
+        Self::TrueRange,
+        Self::StddevCloses,
+        Self::ChannelWidth,
+    ];
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "atr" => Some(Self::Atr),
+            "prev_range" => Some(Self::PrevRange),
+            "sheldon" => Some(Self::Sheldon),
+            "crabel" => Some(Self::Crabel),
+            "true_range" => Some(Self::TrueRange),
+            "stddev_closes" => Some(Self::StddevCloses),
+            "channel_width" => Some(Self::ChannelWidth),
+            _ => None,
+        }
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -209,6 +323,9 @@ impl OffsetMode {
             Self::PrevRange => "prev_range",
             Self::Sheldon => "sheldon",
             Self::Crabel => "crabel",
+            Self::TrueRange => "true_range",
+            Self::StddevCloses => "stddev_closes",
+            Self::ChannelWidth => "channel_width",
         }
     }
 
@@ -218,6 +335,9 @@ impl OffsetMode {
             Self::PrevRange => "Prev Range",
             Self::Sheldon => "Sheldon",
             Self::Crabel => "Crabel",
+            Self::TrueRange => "True Range",
+            Self::StddevCloses => "StdDev Closes",
+            Self::ChannelWidth => "Channel Width",
         }
     }
 }
@@ -905,6 +1025,8 @@ pub struct StrategiesHomeState {
     pub show_manual_params: bool,
     pub ticker_dropdown_open: bool,
     pub sort_dropdown_open: bool,
+    pub base_price_dropdown_open: bool,
+    pub offset_mode_dropdown_open: bool,
     pub profitable_only: bool,
     pub sort_by: ReportSort,
     pub equity_view: EquityView,
@@ -936,6 +1058,8 @@ impl StrategiesHomeState {
             show_manual_params: false,
             ticker_dropdown_open: false,
             sort_dropdown_open: false,
+            base_price_dropdown_open: false,
+            offset_mode_dropdown_open: false,
             profitable_only: true,
             sort_by: ReportSort::default(),
             equity_view: EquityView::default(),
@@ -989,8 +1113,7 @@ impl StrategiesHomeState {
         let changed = self.active_strategy() != Some(id) || self.selected_strategies.len() != 1;
         self.selected_strategies.clear();
         self.selected_strategies.insert(id.to_string());
-        self.ticker_dropdown_open = false;
-        self.sort_dropdown_open = false;
+        self.close_dropdowns();
         if changed {
             self.show_manual_params = false;
             self.run_state = RunState::Idle;
@@ -1002,8 +1125,7 @@ impl StrategiesHomeState {
     pub fn back_to_strategies(&mut self) {
         self.selected_strategies.clear();
         self.show_manual_params = false;
-        self.ticker_dropdown_open = false;
-        self.sort_dropdown_open = false;
+        self.close_dropdowns();
         self.picked_lab = None;
     }
 
@@ -1172,20 +1294,56 @@ impl StrategiesHomeState {
         self.ticker_dropdown_open = false;
     }
 
-    /// Toggle the ticker dropdown menu (closing the sort dropdown).
+    /// Toggle the ticker dropdown menu (closing other dropdowns).
     pub fn toggle_ticker_dropdown(&mut self) {
         self.ticker_dropdown_open = !self.ticker_dropdown_open;
         if self.ticker_dropdown_open {
             self.sort_dropdown_open = false;
+            self.base_price_dropdown_open = false;
+            self.offset_mode_dropdown_open = false;
         }
     }
 
-    /// Toggle the sort dropdown menu (closing the ticker dropdown).
+    /// Toggle the sort dropdown menu (closing other dropdowns).
     pub fn toggle_sort_dropdown(&mut self) {
         self.sort_dropdown_open = !self.sort_dropdown_open;
         if self.sort_dropdown_open {
             self.ticker_dropdown_open = false;
+            self.base_price_dropdown_open = false;
+            self.offset_mode_dropdown_open = false;
         }
+    }
+
+    /// Toggle the Base Price dropdown menu (closing other dropdowns).
+    pub fn toggle_base_price_dropdown(&mut self) {
+        self.base_price_dropdown_open = !self.base_price_dropdown_open;
+        if self.base_price_dropdown_open {
+            self.ticker_dropdown_open = false;
+            self.sort_dropdown_open = false;
+            self.offset_mode_dropdown_open = false;
+        }
+    }
+
+    /// Select a `Base Price` from the dropdown and close the menu.
+    pub fn select_base_price(&mut self, base_price: BasePrice) {
+        self.breakout_params.base_price = base_price;
+        self.base_price_dropdown_open = false;
+    }
+
+    /// Toggle the Offset dropdown menu (closing other dropdowns).
+    pub fn toggle_offset_mode_dropdown(&mut self) {
+        self.offset_mode_dropdown_open = !self.offset_mode_dropdown_open;
+        if self.offset_mode_dropdown_open {
+            self.ticker_dropdown_open = false;
+            self.sort_dropdown_open = false;
+            self.base_price_dropdown_open = false;
+        }
+    }
+
+    /// Select an `Offset` from the dropdown and close the menu.
+    pub fn select_offset_mode(&mut self, offset_mode: OffsetMode) {
+        self.breakout_params.offset_mode = offset_mode;
+        self.offset_mode_dropdown_open = false;
     }
 
     /// Select a sort order from the dropdown and close the menu.
@@ -1198,6 +1356,8 @@ impl StrategiesHomeState {
     pub fn close_dropdowns(&mut self) {
         self.ticker_dropdown_open = false;
         self.sort_dropdown_open = false;
+        self.base_price_dropdown_open = false;
+        self.offset_mode_dropdown_open = false;
     }
 
     /// Returns `true` when a report run can be started.
@@ -1233,11 +1393,13 @@ impl StrategiesHomeState {
     }
 
     /// Set `Base Price` for Volatility Breakout.
+    #[cfg(test)]
     pub fn set_base_price(&mut self, base_price: BasePrice) {
         self.breakout_params.base_price = base_price;
     }
 
     /// Set `Offset Mode` for Volatility Breakout.
+    #[cfg(test)]
     pub fn set_offset_mode(&mut self, offset_mode: OffsetMode) {
         self.breakout_params.offset_mode = offset_mode;
     }
@@ -3137,25 +3299,20 @@ pub fn format_param_chips(strategy_id: &str, params: Option<&Value>) -> Vec<Stri
     if is_breakout {
         let mut parts = Vec::new();
         if let Some(base) = obj.get("base_price").and_then(Value::as_str) {
-            let label = match base {
-                "session_open" => "Session Open",
-                "prev_close" => "Prev Close",
-                "prev_high" => "Prev High",
-                "prev_low" => "Prev Low",
-                other => other,
+            let label = match BasePrice::from_id(base) {
+                Some(bp) => bp.label().to_string(),
+                None => format_strategy_category_label(base),
             };
-            parts.push(label.to_string());
+            parts.push(label);
         }
         if let Some(mode) = obj.get("offset_mode").and_then(Value::as_str) {
-            let label = match mode {
-                "atr" => match obj.get("atr_window").and_then(Value::as_u64) {
+            let label = match OffsetMode::from_id(mode) {
+                Some(OffsetMode::Atr) => match obj.get("atr_window").and_then(Value::as_u64) {
                     Some(w) => format!("ATR({w})"),
                     None => "ATR".to_string(),
                 },
-                "prev_range" => "Prev Range".to_string(),
-                "sheldon" => "Sheldon".to_string(),
-                "crabel" => "Crabel".to_string(),
-                other => format_strategy_category_label(other),
+                Some(om) => om.label().to_string(),
+                None => format_strategy_category_label(mode),
             };
             parts.push(label);
         }
@@ -3512,25 +3669,20 @@ pub fn format_param_pills(strategy_id: &str, params: Option<&Value>) -> Vec<Para
 
     if is_breakout {
         if let Some(base) = obj.get("base_price").and_then(Value::as_str) {
-            let label = match base {
-                "session_open" => "Session Open",
-                "prev_close" => "Prev Close",
-                "prev_high" => "Prev High",
-                "prev_low" => "Prev Low",
-                other => other,
+            let label = match BasePrice::from_id(base) {
+                Some(bp) => bp.label().to_string(),
+                None => format_strategy_category_label(base),
             };
             pills.push(ParamPill::labeled("Base:", label));
         }
         if let Some(mode) = obj.get("offset_mode").and_then(Value::as_str) {
-            let label = match mode {
-                "atr" => match obj.get("atr_window").and_then(Value::as_u64) {
+            let label = match OffsetMode::from_id(mode) {
+                Some(OffsetMode::Atr) => match obj.get("atr_window").and_then(Value::as_u64) {
                     Some(w) => format!("ATR({w})"),
                     None => "ATR".to_string(),
                 },
-                "prev_range" => "Prev Range".to_string(),
-                "sheldon" => "Sheldon".to_string(),
-                "crabel" => "Crabel".to_string(),
-                other => format_strategy_category_label(other),
+                Some(om) => om.label().to_string(),
+                None => format_strategy_category_label(mode),
             };
             pills.push(ParamPill::labeled("Offset:", label));
         }
@@ -6490,5 +6642,167 @@ mod tests {
         assert_eq!(gb_handoff.study_match, StudyMatch::GoldBox);
         assert!(!gb_handoff.volatility_breakout);
         assert!(!gb_handoff.enable_ib_overlays);
+    }
+
+    fn assert_no_forbidden_terms(label: &str) {
+        let words: Vec<String> = label
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+            .collect();
+        for forbidden in ["poi", "stretch", "sfb", "dow"] {
+            assert!(
+                !words.iter().any(|w| w == forbidden),
+                "forbidden term '{forbidden}' in '{label}'"
+            );
+        }
+    }
+
+    #[test]
+    fn all_base_price_and_offset_ids_match_backend_and_have_clean_labels() {
+        let expected_base_ids = [
+            "session_open",
+            "prev_close",
+            "prev_high",
+            "prev_low",
+            "hl_last_day",
+            "hl_today",
+            "hl_today_reverse",
+            "highest_high",
+            "lowest_low",
+            "opening_bar",
+            "opening_gap",
+            "prev_bar_high",
+            "prev_bar_low",
+            "midpoint",
+            "pivot_points",
+            "bollinger_bands",
+            "sma",
+            "ema",
+            "ma_median",
+            "ema_median",
+        ];
+        assert_eq!(BasePrice::ALL.len(), expected_base_ids.len());
+        for (variant, expected_id) in BasePrice::ALL.iter().copied().zip(expected_base_ids) {
+            assert_eq!(variant.as_str(), expected_id);
+            assert_eq!(BasePrice::from_id(expected_id), Some(variant));
+            assert_no_forbidden_terms(variant.label());
+        }
+
+        let expected_offset_ids = [
+            "atr",
+            "prev_range",
+            "sheldon",
+            "crabel",
+            "true_range",
+            "stddev_closes",
+            "channel_width",
+        ];
+        assert_eq!(OffsetMode::ALL.len(), expected_offset_ids.len());
+        for (variant, expected_id) in OffsetMode::ALL.iter().copied().zip(expected_offset_ids) {
+            assert_eq!(variant.as_str(), expected_id);
+            assert_eq!(OffsetMode::from_id(expected_id), Some(variant));
+            assert_no_forbidden_terms(variant.label());
+        }
+    }
+
+    #[test]
+    fn engine_request_and_pills_emit_all_new_base_price_and_offset_blocks() {
+        let mut state = StrategiesHomeState::new(true, Some("US500"));
+        state.focus_strategy("breakout");
+
+        for base in BasePrice::ALL.iter().copied() {
+            state.set_base_price(base);
+            let req = state.build_request().unwrap();
+            let serialized = serde_json::to_value(&req).unwrap();
+            assert_eq!(
+                serialized["params"]["base_price"],
+                json!(base.as_str()),
+                "EngineRequest must serialize base_price={}",
+                base.as_str()
+            );
+
+            let pills = format_param_pills("breakout", Some(&serialized["params"]));
+            let base_pill = pills
+                .iter()
+                .find(|p| p.key == Some("Base:"))
+                .expect("expected Base: pill");
+            assert_eq!(base_pill.value, base.label());
+
+            let chips = format_param_chips("breakout", Some(&serialized["params"]));
+            assert!(chips[0].contains(base.label()));
+        }
+
+        for offset in OffsetMode::ALL.iter().copied() {
+            state.set_offset_mode(offset);
+            let req = state.build_request().unwrap();
+            let serialized = serde_json::to_value(&req).unwrap();
+            assert_eq!(
+                serialized["params"]["offset_mode"],
+                json!(offset.as_str()),
+                "EngineRequest must serialize offset_mode={}",
+                offset.as_str()
+            );
+
+            let pills = format_param_pills("breakout", Some(&serialized["params"]));
+            let offset_pill = pills
+                .iter()
+                .find(|p| p.key == Some("Offset:"))
+                .expect("expected Offset: pill");
+            if offset == OffsetMode::Atr {
+                assert_eq!(offset_pill.value, "ATR(5)");
+            } else {
+                assert_eq!(offset_pill.value, offset.label());
+            }
+        }
+
+        // Spot-check example from spec: Base: Pivot Points, Offset: True Range.
+        let sample = json!({
+            "base_price": "pivot_points",
+            "offset_mode": "true_range",
+            "k": 0.5,
+            "direction": "both",
+            "exit_mode": "eod"
+        });
+        let pills = format_param_pills("breakout", Some(&sample));
+        assert!(pills.iter().any(|p| p.key == Some("Base:") && p.value == "Pivot Points"));
+        assert!(pills.iter().any(|p| p.key == Some("Offset:") && p.value == "True Range"));
+    }
+
+    #[test]
+    fn base_price_and_offset_dropdowns_are_mutually_exclusive_and_close_on_select() {
+        let mut state = StrategiesHomeState::new(true, Some("US500"));
+        assert!(!state.base_price_dropdown_open);
+        assert!(!state.offset_mode_dropdown_open);
+
+        state.toggle_base_price_dropdown();
+        assert!(state.base_price_dropdown_open);
+        assert!(!state.offset_mode_dropdown_open);
+
+        state.toggle_offset_mode_dropdown();
+        assert!(!state.base_price_dropdown_open);
+        assert!(state.offset_mode_dropdown_open);
+
+        state.toggle_sort_dropdown();
+        assert!(state.sort_dropdown_open);
+        assert!(!state.offset_mode_dropdown_open);
+
+        state.toggle_base_price_dropdown();
+        assert!(state.base_price_dropdown_open);
+        assert!(!state.sort_dropdown_open);
+
+        state.select_base_price(BasePrice::PivotPoints);
+        assert_eq!(state.breakout_params.base_price, BasePrice::PivotPoints);
+        assert!(!state.base_price_dropdown_open);
+
+        state.toggle_offset_mode_dropdown();
+        state.select_offset_mode(OffsetMode::TrueRange);
+        assert_eq!(state.breakout_params.offset_mode, OffsetMode::TrueRange);
+        assert!(!state.offset_mode_dropdown_open);
+
+        state.toggle_base_price_dropdown();
+        state.close_dropdowns();
+        assert!(!state.base_price_dropdown_open);
+        assert!(!state.offset_mode_dropdown_open);
     }
 }
