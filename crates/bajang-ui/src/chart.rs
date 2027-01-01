@@ -104,8 +104,8 @@ fn compute_chart_breakouts(
 
 use crate::persist::ChartTemplate;
 use crate::theme::{
-    c, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG, NEUTRAL_FG,
-    ROW_ALT, SCREENED_BG, SCREENED_FG, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
+    c, dropdown_ok_footer, ACCENT, ACCENT_DARK, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG,
+    NEUTRAL_FG, ROW_ALT, SCREENED_BG, SCREENED_FG, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
 };
 
 // ---------------------------------------------------------------- palette ---
@@ -2855,6 +2855,9 @@ pub fn render_chart_panel<V: 'static>(
             .child(label)
     };
 
+    let on_toggle_indicators_panel = Rc::new(on_toggle_indicators_panel);
+    let on_toggle_demarkers = Rc::new(on_toggle_demarkers);
+
     // Floating Indicators menu anchored to its toolbar button.
     let indicators_menu = state.indicators_open.then(|| {
         let picker = |label: &'static str, action: IndicatorAction, id: &'static str| {
@@ -3174,7 +3177,13 @@ pub fn render_chart_panel<V: 'static>(
                     ),
             );
         }
-        row
+        let ok_ind_cb = on_toggle_indicators_panel.clone();
+        row.child(dropdown_ok_footer(
+            "chart-indicators-ok",
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                ok_ind_cb(this, cx);
+            }),
+        ))
     });
 
     let controls = div()
@@ -3245,9 +3254,10 @@ pub fn render_chart_panel<V: 'static>(
                     |e| e.text_color(ACCENT),
                 )
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(
-                    cx.listener(move |this, _: &ClickEvent, _, cx| on_toggle_demarkers(this, cx)),
-                );
+                .on_click({
+                    let toggle_demarkers_cb = on_toggle_demarkers.clone();
+                    cx.listener(move |this, _: &ClickEvent, _, cx| toggle_demarkers_cb(this, cx))
+                });
             let wrapper = div()
                 .id("chart-demarkers-wrap")
                 .relative()
@@ -3381,7 +3391,13 @@ pub fn render_chart_panel<V: 'static>(
                                         on_toggle_weekly_demarkers(this, cx)
                                     }))
                                 }),
-                        ),
+                        )
+                        .child(dropdown_ok_footer(
+                            "chart-demarkers-ok",
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                on_toggle_demarkers(this, cx);
+                            }),
+                        )),
                     )
                     .with_priority(1),
                 )
