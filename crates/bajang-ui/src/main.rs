@@ -2114,6 +2114,14 @@ impl BajangApp {
                 }
             }
 
+            panel = panel.child(dropdown_ok_footer(
+                "chart-templates-ok",
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.close_all_dropdowns();
+                    cx.notify();
+                }),
+            ));
+
             panel
         });
 
@@ -6109,6 +6117,10 @@ impl BajangApp {
                     this.toggle_dropdown(AppDropdown::NewsSessions);
                     cx.notify();
                 }
+                news_view::NewsAction::CloseSessionsDropdown => {
+                    this.close_all_dropdowns();
+                    cx.notify();
+                }
                 news_view::NewsAction::ToggleSession(id) => {
                     this.news_state.prefs.toggle_session(id);
                     this.save_chart_state();
@@ -6491,7 +6503,6 @@ impl BajangApp {
                                 } else {
                                     this.active_stretch = spec;
                                 }
-                                this.stretch_dropdown_open = false;
                                 cx.notify();
                             },
                         );
@@ -6579,6 +6590,13 @@ impl BajangApp {
                                 .on_click(increment),
                         ),
                 )
+                .child(dropdown_ok_footer(
+                    "stats-stretch-ok",
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.close_all_dropdowns();
+                        cx.notify();
+                    }),
+                ))
             });
             div()
                 .relative()
@@ -8503,5 +8521,68 @@ mod scanner_tests {
         assert!(!chart.overlay_toggles.session_box);
         assert!(!chart.overlay_toggles.ib_levels);
         assert!(!chart.overlay_toggles.break_markers);
+    }
+
+    #[test]
+    fn ok_close_preserves_selected_template_indicator_demarker_and_session_state() {
+        use crate::chart::ChartStrategyTemplate;
+        use crate::{ib_report, news_view, AppDropdown, AppView, ChartState, DropdownRefs, StrategiesHomeState};
+
+        let mut base_anchor_open = false;
+        let mut session_pair_open = false;
+        let mut stretch_dropdown_open = false;
+        let mut filter_dropdown_open = false;
+        let mut symbol_dropdown_open = false;
+        let mut chart = ChartState::new(&bajang_core::studies::august_london_study());
+        chart.active_template = ChartStrategyTemplate::InitialBalance;
+        chart.ib_bars = 18;
+        chart.show_session_vwap = true;
+        chart.show_daily_demarkers = true;
+        chart.indicators.add_ma();
+        let ind_count = chart.indicators.items.len();
+
+        let mut strategies_home = StrategiesHomeState::new(true, None);
+        let mut ib_report = ib_report::IbReportState::default();
+        let mut news_state = news_view::NewsViewState::new(news_view::NewsPrefs::default());
+        let first_session = news_view::NewsPrefs::SESSION_ORDER[0];
+        let initial_enabled = news_state.prefs.is_session_enabled(first_session);
+        news_state.prefs.toggle_session(first_session);
+
+        let mut refs = DropdownRefs {
+            base_anchor_open: &mut base_anchor_open,
+            session_pair_open: &mut session_pair_open,
+            stretch_dropdown_open: &mut stretch_dropdown_open,
+            filter_dropdown_open: &mut filter_dropdown_open,
+            symbol_dropdown_open: &mut symbol_dropdown_open,
+            center_view: AppView::Chart,
+            chart: &mut chart,
+            strategies_home: &mut strategies_home,
+            ib_report: &mut ib_report,
+            news_state: &mut news_state,
+        };
+
+        for target in [
+            AppDropdown::ChartTemplates,
+            AppDropdown::ChartIndicators,
+            AppDropdown::ChartDemarkers,
+            AppDropdown::NewsSessions,
+            AppDropdown::Stretch,
+        ] {
+            refs.toggle(target);
+            assert!(refs.is_open(target));
+            refs.close_all();
+            assert!(!refs.any_open());
+        }
+
+        // All user selections stay intact after OK / close_all().
+        assert_eq!(refs.chart.active_template, ChartStrategyTemplate::InitialBalance);
+        assert_eq!(refs.chart.ib_bars, 18);
+        assert!(refs.chart.show_session_vwap);
+        assert!(refs.chart.show_daily_demarkers);
+        assert_eq!(refs.chart.indicators.items.len(), ind_count);
+        assert_eq!(
+            refs.news_state.prefs.is_session_enabled(first_session),
+            !initial_enabled
+        );
     }
 }

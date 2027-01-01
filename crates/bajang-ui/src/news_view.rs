@@ -23,8 +23,9 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 
 use crate::theme::{
-    c, status_banner, ACCENT, ACCENT_DARK, BG, BORDER, CARD, DOWN_BG, DOWN_FG, MUTED, NEUTRAL_BG,
-    NEUTRAL_FG, ROW_ALT, SCREENED_BG, SCREENED_FG, TEXT, UP_BG, UP_FG, WARN_BG, WARN_FG,
+    c, dropdown_ok_footer, status_banner, ACCENT, ACCENT_DARK, BG, BORDER, CARD, DOWN_BG, DOWN_FG,
+    MUTED, NEUTRAL_BG, NEUTRAL_FG, ROW_ALT, SCREENED_BG, SCREENED_FG, TEXT, UP_BG, UP_FG, WARN_BG,
+    WARN_FG,
 };
 
 const DIAL_SIZE: f32 = 224.0;
@@ -547,6 +548,7 @@ fn group_pill_label(group: NewsGroup) -> &'static str {
 /// Callback bundle emitted by `render_news_view` to mutate `BajangApp`.
 pub enum NewsAction {
     ToggleSessionsDropdown,
+    CloseSessionsDropdown,
     ToggleSession(SessionId),
     ToggleTzDropdown,
     SelectDisplayTz(DisplayTz),
@@ -697,7 +699,10 @@ fn render_clocks_card(
                     ),
             );
         }
-        menu
+        let on_ok = on_action.clone();
+        menu.child(dropdown_ok_footer("news-sessions-ok", move |_, w, cx| {
+            on_ok(NewsAction::CloseSessionsDropdown, w, cx)
+        }))
     });
 
     let sessions_dropdown = div()
